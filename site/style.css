@@ -74,7 +74,7 @@ input { width: 100%; min-width: 0; background: #0c1517; color: var(--ink); paddi
 input::placeholder { color: #93a6a3 }
 .secret-row { display: grid; grid-template-columns: 1fr auto; gap: 6px; margin-top: 14px }
 .secret-row label { grid-column: 1/-1; margin: 0; font: 12px/1.4 var(--mono) }
-.field-button { color: var(--ink); padding: 8px 12px; background: #263936 }
+.field-button { min-inline-size: 5.25rem; color: var(--ink); padding: 8px 12px; background: #263936 }
 .secret-tools { display: flex; gap: 18px; margin-top: 14px }
 .text-button { border: 0; background: transparent; padding: 3px 0; color: var(--mint); text-decoration: underline; text-underline-offset: 3px }
 .feedback, #source-hint { font-size: 13px; line-height: 1.5; color: var(--soft); margin-top: 8px }

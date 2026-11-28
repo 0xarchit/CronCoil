@@ -68,8 +68,12 @@ fields.addEventListener('click', async event => {
   const label = input === owner ? 'Owner token' : 'Encryption key';
   try {
     await navigator.clipboard.writeText(input.value);
+    button.textContent = 'Copied';
+    button.setAttribute('aria-label', 'Copied ' + label.toLowerCase());
     status.textContent = label + ' copied.';
   } catch {
+    button.textContent = 'Copy';
+    button.setAttribute('aria-label', 'Copy ' + label.toLowerCase());
     showValues(true);
     input.focus();
     input.select();
