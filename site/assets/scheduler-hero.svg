@@ -1,0 +1,179 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 570" width="720" height="570" role="img" aria-labelledby="title description">
+  <title id="title">An exploded view of the CronCoil clock</title>
+  <desc id="description">A mint clock face floats above an amber alarm circuit and a navy storage chassis, all aligned on the same vertical axis.</desc>
+  <style>
+    @media (prefers-reduced-motion: no-preference) {
+      .second-hand { animation: second-tick 4s steps(4, end) forwards; transform-origin: 0 0; }
+      .clock-signal { animation: wake .85s .25s ease-out both; }
+      .alarm-signal { animation: wake .85s .8s ease-out both; }
+      .storage-signal { animation: wake .85s 1.35s ease-out both; }
+    }
+    @keyframes second-tick { to { transform: rotate(24deg); } }
+    @keyframes wake {
+      0%, 100% { opacity: 1; }
+      42% { opacity: .38; }
+      64% { opacity: 1; }
+      78% { opacity: .62; }
+    }
+  </style>
+  <defs>
+    <linearGradient id="dial" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#2b5551"/>
+      <stop offset="1" stop-color="#102527"/>
+    </linearGradient>
+    <linearGradient id="top" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#2c464e"/>
+      <stop offset="1" stop-color="#15272f"/>
+    </linearGradient>
+    <linearGradient id="front" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#142e34"/>
+      <stop offset="1" stop-color="#0c1d27"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="1" y2="0">
+      <stop stop-color="#72d7be"/>
+      <stop offset=".5" stop-color="#bff5e4"/>
+      <stop offset="1" stop-color="#3e7573"/>
+    </linearGradient>
+    <radialGradient id="wash">
+      <stop stop-color="#29514f" stop-opacity=".38"/>
+      <stop offset="1" stop-color="#29514f" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="vent" width="13" height="18" patternUnits="userSpaceOnUse">
+      <path d="M3 2v14" stroke="#3c6666" stroke-width="2"/>
+    </pattern>
+    <pattern id="board" width="8" height="8" patternUnits="userSpaceOnUse">
+      <circle cx="4" cy="4" r=".65" fill="#416668"/>
+    </pattern>
+    <path id="minute" d="M0-63v5"/>
+    <path id="hour" d="M0-63v8"/>
+  </defs>
+
+  <ellipse cx="360" cy="308" rx="338" ry="250" fill="url(#wash)"/>
+  <g fill="none" stroke="#34505a" stroke-width="1" opacity=".46">
+    <path d="M48 410 360 276 672 410 360 544Z"/>
+    <path d="M83 395 395 529m-277-149 312 134m-277-149 312 134m-277-149 312 134m-277-149 312 134m-277-149 312 134m-277-149 312 134m-277-149 312 134m36-15-312 134m277-149-312 134m277-149-312 134m277-149-312 134m277-149-312 134m277-149-312 134m277-149-312 134m277-149-312 134"/>
+    <path d="M113 273h23m-11.5-11.5v23M571 120h16m-8-8v16M100 474h16m-8-8v16M606 387h16m-8-8v16" opacity=".8"/>
+  </g>
+  <g fill="none" stroke="#548483" stroke-width="1" stroke-dasharray="3 7" opacity=".64">
+    <path d="M196 171v248m328-248v248M360 84v348"/>
+    <path d="m200 232-61-26H94m429 26 62-27h37M238 320l-68 29h-41m353-29 73 31h39"/>
+  </g>
+  <g fill="#7dc5b7">
+    <circle cx="94" cy="206" r="2.6"/><circle cx="622" cy="205" r="2.6"/>
+    <circle cx="129" cy="349" r="2.6"/><circle cx="594" cy="351" r="2.6"/>
+    <circle cx="360" cy="82" r="2.5"/><circle cx="108" cy="474" r="1.6"/>
+    <circle cx="614" cy="387" r="1.6"/>
+  </g>
+
+  <g font-family="Consolas, monospace" font-size="13" letter-spacing="1.15" fill="#a9c8bb">
+    <text x="92" y="194">SCHEDULE</text>
+    <text x="596" y="340" text-anchor="end" fill="#edbf81">ALARM</text>
+    <path d="M183 419l-33 23h-58" fill="none" stroke="#6c9690" stroke-dasharray="3 5"/>
+    <circle cx="92" cy="442" r="2.5" fill="#7dc5b7"/>
+    <text x="90" y="431">STORAGE</text>
+  </g>
+  <!-- Storage chassis and its base -->
+  <g id="storage-chassis" stroke-linejoin="round">
+    <path d="M155 422 360 509 565 422v18l-205 88-205-88Z" fill="#111d29" stroke="#35505a"/>
+    <path d="m155 422 205-87 205 87-205 87Z" fill="#243944" stroke="#4e6a71"/>
+    <path d="m171 422 189-80 189 80-189 80Z" fill="#1a2c37" stroke="#324d55"/>
+    <path d="m180 393 180 77v36l-180-77Z" fill="#10212c" stroke="#3c5962"/>
+    <path d="m360 470 180-77v36l-180 77Z" fill="url(#front)" stroke="#4c6d72"/>
+    <path d="m180 393 180-77 180 77-180 77Z" fill="url(#top)" stroke="#547279"/>
+    <path d="m208 393 152-65 152 65-152 65Z" fill="none" stroke="#426369"/>
+    <path d="M360 470v36" stroke="#709b95"/>
+    <path d="m182 395 178 76 178-76" fill="none" stroke="#638e8d"/>
+    <g transform="matrix(1 .427 0 1 204 419)">
+      <rect width="113" height="17" fill="url(#vent)" opacity=".86"/>
+      <path d="M0 0h113" stroke="#25444c"/>
+    </g>
+    <g transform="matrix(1 -.427 0 1 391 470)">
+      <rect width="90" height="16" rx="3" fill="#0e1e27" stroke="#395c61"/>
+      <path d="M12 8h22m8 0h10" stroke="#37605d" stroke-width="1.5"/>
+      <circle class="storage-signal" cx="69" cy="8" r="2" fill="#73dbbe"/>
+      <circle cx="79" cy="8" r="2" fill="#f3ba6e"/>
+    </g>
+    <path d="m385 375-25-11-48 20v26l48 21 49-21v-26Z" fill="#0f242b" stroke="#43686c"/>
+    <path d="m312 384 48 21 49-21m-49 21v26" fill="none" stroke="#608385"/>
+    <path d="m336 383 24-10 24 10-24 10Z" fill="#203c3e" stroke="#6ba093"/>
+    <path d="M195 413v6m142 52v6m176-46v-6" stroke="#8ca2a4" stroke-linecap="round"/>
+  </g>
+
+  <!-- Stand-offs and signal bus -->
+  <g fill="none" stroke-linecap="round">
+    <path d="M223 301v42m274-42v42m-137 16v42" stroke="#406765" stroke-width="2" stroke-dasharray="4 5"/>
+    <path d="M336 344v38m24-28v39m24-49v38" stroke="#6eae9c" stroke-width="1.5" opacity=".68"/>
+    <path d="M346 349v37m28-37v37" stroke="#a0d7c4" stroke-width="1" opacity=".45"/>
+    <path d="M223 228v46m274-46v46m-137-4v24" stroke="#5c8d80" stroke-width="1.5" stroke-dasharray="4 6"/>
+    <path d="M360 231v52" stroke="#edb66b" stroke-width="2" stroke-dasharray="3 6"/>
+  </g>
+
+  <!-- Alarm circuit -->
+  <g id="alarm-circuit" stroke-linejoin="round">
+    <path d="m197 293 163 69 163-69v13l-163 69-163-69Z" fill="#163737" stroke="#487b73"/>
+    <path d="m197 293 163-69 163 69-163 69Z" fill="#1d423f" stroke="#75aa99"/>
+    <path d="m199 294 161 68 161-68" fill="none" stroke="#a0e6cb" opacity=".68"/>
+    <g transform="matrix(.92 .39 -.92 .39 360 293)">
+      <rect x="-78" y="-78" width="156" height="156" rx="8" fill="url(#board)" stroke="#769e8d"/>
+      <g fill="none" stroke="#6ba99a" stroke-width="1.6">
+        <path d="M-68-51h17l18 18h18m-53 12h20l16 16h17m-55 29h18l17-17h20m-51 47h20l21-21h10M68-51H51L33-33H15m53 12H48L32-5H15m55 29H52L35 7H15m52 47H47L26 33H15"/>
+        <path d="M-44-67v13l13 13m13-27v17M44-67v13L31-41m-13-27v17M-39 68V53l11-11m67 26V53L28 42"/>
+      </g>
+      <g fill="#b1dac3">
+        <circle cx="-68" cy="-51" r="2.8"/><circle cx="68" cy="-51" r="2.8"/>
+        <circle cx="-68" cy="-21" r="2.8"/><circle cx="68" cy="-21" r="2.8"/>
+        <circle cx="-70" cy="24" r="2.8"/><circle cx="70" cy="24" r="2.8"/>
+        <circle cx="-66" cy="54" r="2.8"/><circle cx="66" cy="54" r="2.8"/>
+        <circle cx="-66" cy="-66" r="3"/><circle cx="66" cy="-66" r="3"/>
+        <circle cx="-66" cy="66" r="3"/><circle cx="66" cy="66" r="3"/>
+      </g>
+      <g fill="#263d36" stroke="#b3ba86" stroke-width="1.15">
+        <rect x="-62" y="-13" width="11" height="19" rx="2"/>
+        <rect x="51" y="-13" width="11" height="19" rx="2"/>
+        <rect x="-11" y="-64" width="22" height="10" rx="2"/>
+        <rect x="-11" y="54" width="22" height="10" rx="2"/>
+      </g>
+    </g>
+    <path d="m312 286 48 20 48-20v13l-48 20-48-20Z" fill="#775b3d" stroke="#c99158"/>
+    <path d="m312 286 48-21 48 21-48 20Z" fill="#c89156" stroke="#f3c488"/>
+    <path d="m328 286 32-14 32 14-32 14Z" fill="#2f332d" stroke="#f0c181"/>
+    <path class="alarm-signal" d="m349 289 11-12v8h12l-12 10v-7Z" fill="#ffe1a9"/>
+    <path d="M360 307v11" stroke="#e1b178"/>
+  </g>
+
+  <!-- Clock crown and face -->
+  <g id="clock-crown" stroke-linejoin="round">
+    <path d="m203 169 157 66 157-66v18l-157 67-157-67Z" fill="#192e3a" stroke="#527b7a"/>
+    <path d="m360 235 157-66v18l-157 67Z" fill="#244b4b" stroke="#77aa9c"/>
+    <path d="m203 169 157-66 157 66-157 66Z" fill="#315551" stroke="#87c5b2"/>
+    <path d="m208 172 152 64 152-64" fill="none" stroke="url(#edge)" stroke-width="1.4"/>
+    <g transform="matrix(.92 .39 -.92 .39 360 169)">
+      <rect x="-76" y="-76" width="152" height="152" rx="8" fill="#213e40" stroke="#7badab"/>
+      <path d="M-68-62v-6h6m124 0h6v6m0 124v6h-6m-124 0h-6v-6" fill="none" stroke="#bdd5bd" stroke-width="1.4"/>
+      <circle r="71" fill="#10272d" stroke="#678c88" stroke-width="1.3"/>
+      <circle r="67" fill="url(#dial)" stroke="#b5ddc4" stroke-width="1.1"/>
+      <circle r="54" fill="#172d31" stroke="#3c655e"/>
+      <circle r="46" fill="none" stroke="#4a7269" opacity=".65"/>
+      <g fill="none" stroke="#88b6a6" stroke-width="1.1">
+        <path d="M0-49v19m0 60v19M-49 0h19m60 0h19" opacity=".62"/>
+      </g>
+      <g stroke="#aed3c1" stroke-width="1.5" stroke-linecap="round">
+        <use href="#minute" transform="rotate(15)"/><use href="#minute" transform="rotate(30)"/><use href="#minute" transform="rotate(45)"/>
+        <use href="#minute" transform="rotate(60)"/><use href="#minute" transform="rotate(75)"/><use href="#minute" transform="rotate(105)"/>
+        <use href="#minute" transform="rotate(120)"/><use href="#minute" transform="rotate(135)"/><use href="#minute" transform="rotate(150)"/>
+        <use href="#minute" transform="rotate(165)"/><use href="#minute" transform="rotate(195)"/><use href="#minute" transform="rotate(210)"/>
+        <use href="#minute" transform="rotate(225)"/><use href="#minute" transform="rotate(240)"/><use href="#minute" transform="rotate(255)"/>
+        <use href="#minute" transform="rotate(285)"/><use href="#minute" transform="rotate(300)"/><use href="#minute" transform="rotate(315)"/>
+        <use href="#minute" transform="rotate(330)"/><use href="#minute" transform="rotate(345)"/>
+      </g>
+      <g stroke="#dbf5e0" stroke-width="2.65" stroke-linecap="round">
+        <use href="#hour"/><use href="#hour" transform="rotate(90)"/>
+        <use href="#hour" transform="rotate(180)"/><use href="#hour" transform="rotate(270)"/>
+      </g>
+      <path d="M0 0v-36m0 36 29 15" fill="none" stroke="#baf5dd" stroke-width="4.5" stroke-linecap="round"/>
+      <path class="second-hand" d="M-7 7 37-38" stroke="#f1ad60" stroke-width="1.8" stroke-linecap="round"/>
+      <circle r="4.8" fill="#e9fbec" stroke="#20393a" stroke-width="1.3"/>
+    </g>
+    <circle class="clock-signal" cx="360" cy="244" r="2.3" fill="#b8eed9"/>
+  </g>
+</svg>

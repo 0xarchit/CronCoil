@@ -1,0 +1,46 @@
+import type { Env } from './env';
+import { validToken } from './crypto';
+export { Scheduler } from './scheduler';
+
+function secured(response: Response) {
+  const result = new Response(response.body, response);
+  result.headers.set('x-content-type-options', 'nosniff');
+  result.headers.set('referrer-policy', 'no-referrer');
+  result.headers.set('x-frame-options', 'DENY');
+  result.headers.set('content-security-policy', "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+  return result;
+}
+export default {
+  async fetch(req, env) {
+    const url = new URL(req.url);
+    const scheduler = env.SCHEDULER.getByName('croncoil-installation');
+    if (url.pathname.startsWith('/api/')) {
+      if (!url.pathname.startsWith('/api/v1/')) return secured(new Response('Not found', { status: 404 }));
+      try { return secured(await scheduler.fetch(req)); }
+      catch { return secured(Response.json({ code: 'unavailable', message: 'Scheduler is temporarily unavailable' },
+        { status: 503, headers: { 'cache-control': 'no-store' } })); }
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') return new Response(null, { status: 405 });
+    let csrf: string | undefined;
+    if (url.pathname !== '/login' && url.pathname !== '/login/') {
+      const hasCookie = req.headers.get('cookie')?.split(';').map(value => value.trim()).some(value =>
+        value.startsWith('__Host-croncoil=') && validToken(value.slice('__Host-croncoil='.length)));
+      if (!hasCookie) return new Response(null, { status: 302, headers: { location: '/login', 'cache-control': 'no-store' } });
+      const check = new URL('/api/v1/session', url);
+      const session = await scheduler.fetch(new Request(check, {
+        method: req.method, headers: { cookie: req.headers.get('cookie')! },
+      })).catch(() => null);
+      if (session?.status === 401) return new Response(null, { status: 302, headers: { location: '/login', 'cache-control': 'no-store' } });
+      if (!session?.ok) return new Response('Scheduler is temporarily unavailable', { status: 503 });
+      if (req.method === 'GET') csrf = (await session.json<{ csrf: string }>()).csrf;
+    }
+    const asset = await env.ASSETS.fetch(new Request(new URL('/index.html', url), req));
+    const result = secured(asset);
+    result.headers.set('cache-control', 'no-store');
+    if (!csrf || !result.ok) return result;
+    const sessionCsrf = csrf;
+    return new HTMLRewriter().on('#app', {
+      element(element) { element.setAttribute('data-csrf', sessionCsrf); },
+    }).transform(result);
+  },
+} satisfies ExportedHandler<Env>;

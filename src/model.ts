@@ -1,0 +1,121 @@
+export type ScheduleKind =
+  | { type: 'interval'; minutes: number; anchor: number }
+  | { type: 'random'; minMinutes: number; maxMinutes: number }
+  | { type: 'cron'; expression: string }
+  | { type: 'once'; at: number };
+export interface Schedule {
+  kind: ScheduleKind;
+  timezone: string;
+  start: number | null;
+  end: number | null;
+}
+export type Assertion = { type: 'contains'; text: string } | { type: 'exists'; pointer: string }
+  | { type: 'equals'; pointer: string; value: unknown };
+export const methods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'] as const;
+export interface RequestConfig {
+  wake?: { readyText: string | null } | null;
+  method: typeof methods[number];
+  url: string;
+  headers: [string, string][];
+  query: [string, string][];
+  body: { type: 'none' | 'json' | 'text' | 'form'; value: string };
+  auth: { type: 'none' | 'bearer' | 'basic'; token: string; username: string; password: string };
+  timeout: number;
+  follow: boolean;
+  expected: string;
+  assertions: Assertion[];
+  retries: number;
+  delay: number;
+  exponential: boolean;
+  idempotency: boolean;
+  preview: boolean;
+}
+export const defaultRequest: RequestConfig = {
+  method: 'GET', url: '', headers: [], query: [], body: { type: 'none', value: '' },
+  auth: { type: 'none', token: '', username: '', password: '' }, timeout: 10000,
+  follow: false, expected: '200-299', assertions: [], retries: 0, delay: 30000,
+  exponential: true, idempotency: false, preview: false,
+};
+export const wakeDefaults = { retries: 3, delay: 20000, timeout: 20000, exponential: false };
+export const defaultSettings = {
+  timezone: 'Asia/Kolkata', allowlist: [] as string[], retention: 7, maxJobs: 100,
+  concurrency: 5, dailyAttempts: 4000, minInterval: 1,
+};
+export type Settings = typeof defaultSettings;
+export interface Notification {
+  id: string;
+  name: string;
+  type: 'discord' | 'telegram' | 'webhook';
+  url?: string;
+  token?: string;
+  chat?: string;
+  topicId?: number | null;
+}
+export type NotificationMode = 'default' | 'custom' | 'off';
+export interface NotificationPolicy {
+  notificationIds: string[];
+  events: ('failure' | 'repeated' | 'recovery')[];
+  threshold: number;
+}
+export const emptyNotificationDefaults: NotificationPolicy = { notificationIds: [], events: ['failure'], threshold: 3 };
+export interface Delivery {
+  id: string;
+  name: string | null;
+  event: string;
+  tries: number;
+  finished: number | null;
+  error: string | null;
+}
+export interface JobInput extends NotificationPolicy {
+  name: string;
+  description: string;
+  tags: string[];
+  enabled: boolean;
+  schedule: Schedule;
+  missed: 'skip' | 'latest';
+  request?: Partial<RequestConfig>;
+  notificationMode: NotificationMode;
+  revision?: number;
+}
+export interface Job extends Omit<JobInput, 'request' | 'revision'> {
+  id: string;
+  revision: number;
+  next: number | null;
+  failures: number;
+  state: 'active' | 'paused' | 'completed' | 'expired';
+  request: Partial<Omit<RequestConfig, 'wake'>> & {
+    method: RequestConfig['method']; origin: string; hasAuth: boolean; wakeCheck?: 'text' | 'status';
+  };
+  scheduleDescription: string;
+  last: string | null;
+}
+export interface Attempt {
+  id: string;
+  run_id: string;
+  job_id: string;
+  job_name: string;
+  source: 'scheduled' | 'manual';
+  scheduled: number;
+  started: number;
+  finished: number | null;
+  drift: number;
+  duration: number | null;
+  attempt: number;
+  status: number | null;
+  outcome: string;
+  preview: string | null;
+  error: string | null;
+  readiness: 'ready' | 'retrying' | 'not_ready' | null;
+  ready_elapsed: number | null;
+}
+export interface Analytics {
+  total: number;
+  active: number;
+  paused: number;
+  success: number;
+  failures: number;
+  latency: number | null;
+  activity: { day: string; success: number; failures: number }[];
+  upcoming: { id: string; name: string; next: number }[];
+  recent: Attempt[];
+}

@@ -1,0 +1,192 @@
+import { defaultSettings, emptyNotificationDefaults, type Analytics, type Attempt, type JobInput, type Settings } from '../src/model';
+
+const migrations = [
+  `
+  CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+  CREATE TABLE sessions (digest TEXT PRIMARY KEY, csrf TEXT NOT NULL, generation TEXT NOT NULL, expires INTEGER NOT NULL);
+  CREATE INDEX sessions_expiry ON sessions(expires);
+  CREATE TABLE jobs (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, config TEXT NOT NULL, method TEXT NOT NULL,
+    origin TEXT NOT NULL, has_auth INTEGER NOT NULL, revision INTEGER NOT NULL,
+    enabled INTEGER NOT NULL, next INTEGER, last TEXT, failures INTEGER NOT NULL DEFAULT 0,
+    completed INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX jobs_due ON jobs(next) WHERE enabled = 1 AND deleted = 0 AND next IS NOT NULL;
+  CREATE TABLE requests (job_id TEXT PRIMARY KEY REFERENCES jobs(id), encrypted TEXT NOT NULL);
+  CREATE TABLE runs (
+    id TEXT PRIMARY KEY, job_id TEXT NOT NULL, job_name TEXT NOT NULL, revision INTEGER NOT NULL,
+    source TEXT NOT NULL, scheduled INTEGER NOT NULL, state TEXT NOT NULL, finished INTEGER,
+    UNIQUE(job_id, revision, source, scheduled)
+  );
+  CREATE UNIQUE INDEX runs_open ON runs(job_id) WHERE finished IS NULL;
+  CREATE INDEX runs_history ON runs(finished, state);
+  CREATE TABLE pending (
+    run_id TEXT PRIMARY KEY REFERENCES runs(id), due INTEGER NOT NULL, attempt INTEGER NOT NULL,
+    lease TEXT, lease_until INTEGER
+  );
+  CREATE INDEX pending_due ON pending(due) WHERE lease IS NULL;
+  CREATE INDEX pending_lease ON pending(lease_until) WHERE lease IS NOT NULL;
+  CREATE TABLE attempts (
+    id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), job_id TEXT NOT NULL,
+    job_name TEXT NOT NULL, source TEXT NOT NULL, scheduled INTEGER NOT NULL, started INTEGER NOT NULL,
+    finished INTEGER, drift INTEGER NOT NULL, duration INTEGER, attempt INTEGER NOT NULL,
+    status INTEGER, outcome TEXT NOT NULL, preview TEXT, error TEXT,
+    UNIQUE(run_id, attempt)
+  );
+  CREATE INDEX attempts_time ON attempts(started DESC, id DESC);
+  CREATE INDEX attempts_job ON attempts(job_id, started DESC, id DESC);
+  CREATE INDEX attempts_finished ON attempts(finished);
+  CREATE TABLE notifications (id TEXT PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL, encrypted TEXT NOT NULL);
+  CREATE TABLE deliveries (
+    id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), target TEXT NOT NULL,
+    event TEXT NOT NULL, message TEXT NOT NULL, due INTEGER NOT NULL, lease TEXT, lease_until INTEGER,
+    tries INTEGER NOT NULL DEFAULT 0, finished INTEGER, error TEXT
+  );
+  CREATE INDEX deliveries_due ON deliveries(due) WHERE finished IS NULL AND lease IS NULL;
+  CREATE INDEX deliveries_lease ON deliveries(lease_until) WHERE finished IS NULL AND lease IS NOT NULL;
+  CREATE INDEX deliveries_finished ON deliveries(finished);
+  CREATE TABLE usage (
+    day INTEGER PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0, subrequests INTEGER NOT NULL DEFAULT 0,
+    alarms INTEGER NOT NULL DEFAULT 0, active_ms INTEGER NOT NULL DEFAULT 0, writes INTEGER NOT NULL DEFAULT 0
+  );
+  `,
+  'ALTER TABLE usage ADD COLUMN reads INTEGER NOT NULL DEFAULT 0',
+  `ALTER TABLE attempts ADD COLUMN readiness TEXT;
+   ALTER TABLE attempts ADD COLUMN ready_elapsed INTEGER;`,
+  'ALTER TABLE notifications ADD COLUMN topic_id INTEGER',
+  'ALTER TABLE usage RENAME TO usage_legacy',
+  'CREATE TABLE daily_attempts (day INTEGER PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0)',
+  'INSERT INTO daily_attempts (day, attempts) SELECT day, attempts FROM usage_legacy',
+  'DROP TABLE usage_legacy',
+  'CREATE INDEX deliveries_run ON deliveries(run_id)',
+];
+export type JobRow = {
+  id: string; name: string; config: string; method: string; origin: string; has_auth: number;
+  revision: number; enabled: number; next: number | null; last: string | null;
+  failures: number; completed: number; deleted: number;
+};
+export type RunRow = {
+  id: string; job_id: string; job_name: string; revision: number; source: 'scheduled' | 'manual';
+  scheduled: number; attempt: number; due: number; lease: string | null; lease_until: number | null;
+};
+export type DeliveryRow = { id: string; target: string; message: string; tries: number; lease: string | null };
+export const DAY = 86400000;
+export const utcDay = (now: number) => Math.floor(now / DAY) * DAY;
+
+export class Store {
+  constructor(readonly storage: DurableObjectStorage) {}
+  rows<T>(sql: string, ...values: SqlStorageValue[]): T[] {
+    const cursor = this.storage.sql.exec(sql, ...values);
+    const rows = cursor.toArray();
+    return rows as T[];
+  }
+  one<T>(sql: string, ...values: SqlStorageValue[]): T | undefined {
+    return this.rows<T>(sql, ...values)[0];
+  }
+  value(sql: string, ...values: SqlStorageValue[]): number {
+    return this.one<{ value: number }>(sql, ...values)?.value ?? 0;
+  }
+  write(sql: string, ...values: SqlStorageValue[]) {
+    return this.storage.sql.exec(sql, ...values).rowsWritten;
+  }
+  migrate() {
+    this.storage.transactionSync(() => {
+      this.write('CREATE TABLE IF NOT EXISTS migrations (version INTEGER PRIMARY KEY)');
+      const version = this.value('SELECT COALESCE(MAX(version), 0) AS value FROM migrations');
+      for (let i = version; i < migrations.length; i++) {
+        this.write(migrations[i]);
+        this.write('INSERT INTO migrations VALUES (?)', i + 1);
+      }
+    });
+  }
+  get<T>(key: string, fallback: T): T {
+    const row = this.one<{ value: string }>('SELECT value FROM settings WHERE key = ?', key);
+    return row ? JSON.parse(row.value) : fallback;
+  }
+  set(key: string, value: unknown) {
+    this.write('INSERT INTO settings VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', key, JSON.stringify(value));
+  }
+  settings(): Settings { return this.get('preferences', defaultSettings); }
+  notificationDefaults() { return this.get('notificationDefaults', emptyNotificationDefaults); }
+  job(id: string) { return this.one<JobRow>('SELECT * FROM jobs WHERE id = ? AND deleted = 0', id); }
+  config(job: JobRow): Omit<JobInput, 'request'> {
+    const config: Omit<JobInput, 'request'> = JSON.parse(job.config);
+    return { ...config, notificationMode: config.notificationMode ?? (config.notificationIds.length ? 'custom' : 'default') };
+  }
+  encrypted(id: string) {
+    return this.one<{ encrypted: string }>('SELECT encrypted FROM requests WHERE job_id = ?', id)?.encrypted;
+  }
+  attemptsToday(now: number) {
+    const row = this.one<{ attempts: number }>('SELECT attempts FROM daily_attempts WHERE day = ?', utcDay(now));
+    return row ?? { attempts: 0 };
+  }
+  addAttempts(now: number, attempts: number) {
+    if (attempts <= 0) return;
+    this.write(`INSERT INTO daily_attempts (day, attempts) VALUES (?, ?)
+      ON CONFLICT(day) DO UPDATE SET attempts = attempts + excluded.attempts`, utcDay(now), attempts);
+  }
+  cleanup(now: number, retention: number) {
+    if (this.get('cleanupAt', 0) > now) return;
+    const cutoff = now - retention * DAY;
+    let removed = 0;
+    for (const table of ['attempts', 'deliveries'] as const) {
+      removed += this.write(`DELETE FROM ${table} WHERE id IN (SELECT id FROM ${table} WHERE finished < ? LIMIT 100)`, cutoff);
+    }
+    removed += this.write(`DELETE FROM runs WHERE id IN (SELECT id FROM runs r WHERE finished < ?
+      AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.run_id = r.id)
+      AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.run_id = r.id) LIMIT 100)`, cutoff);
+    this.write(`DELETE FROM jobs WHERE id IN (SELECT id FROM jobs j WHERE deleted = 1
+      AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.job_id = j.id) LIMIT 100)`);
+    this.write('DELETE FROM daily_attempts WHERE day < ?', utcDay(now) - 30 * DAY);
+    this.write('DELETE FROM sessions WHERE expires <= ?', now);
+    this.set('cleanupAt', now + (removed >= 100 ? 300000 : DAY));
+  }
+  logs(filters: URLSearchParams) {
+    const rawCursor = filters.get('cursor');
+    const [startedText, cursorId] = rawCursor?.split('.', 2) ?? [];
+    const cursorStarted = startedText ? Number(startedText) : NaN;
+    const job = filters.get('job');
+    const outcome = filters.get('outcome');
+    const search = (filters.get('q') ?? '').slice(0, 100).toLowerCase();
+    const where: string[] = [];
+    const values: SqlStorageValue[] = [];
+    if (job) { where.push('job_id = ?'); values.push(job); }
+    if (outcome) { where.push('outcome = ?'); values.push(outcome); }
+    if (search) { where.push("instr(lower(job_name || ' ' || coalesce(error, '')), ?) > 0"); values.push(search); }
+    if (Number.isSafeInteger(cursorStarted) && cursorId && cursorId.length <= 64) {
+      where.push('(started, id) < (?, ?)');
+      values.push(cursorStarted, cursorId);
+    }
+    const rows = this.rows<Attempt>(`SELECT * FROM attempts ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+      ORDER BY started DESC, id DESC LIMIT 26`, ...values);
+    const page = rows.slice(0, 25);
+    const last = page.at(-1);
+    return { rows: page, next: rows.length > 25 && last ? `${last.started}.${last.id}` : null };
+  }
+  analytics(now: number, job?: string): Analytics {
+    const day = utcDay(now);
+    const since = day - 6 * DAY;
+    const scope = job ? ' AND job_id = ?' : '';
+    const args = job ? [job] : [];
+    const history = this.rows<{ day: number; success: number; failures: number }>(`
+      SELECT (finished / ${DAY}) * ${DAY} AS day, SUM(state = 'success') AS success,
+        SUM(state IN ('failure','interrupted')) AS failures
+      FROM runs WHERE finished >= ?${scope} GROUP BY day`, since, ...args);
+    const activity = Array.from({ length: 7 }, (_, i) => {
+      const date = since + i * DAY;
+      const data = history.find(item => item.day === date);
+      return { day: new Date(date).toISOString().slice(0, 10), success: data?.success ?? 0, failures: data?.failures ?? 0 };
+    });
+    const counts = this.one<{ total: number; active: number; paused: number }>(`
+      SELECT COUNT(*) AS total, COALESCE(SUM(enabled = 1 AND completed = 0 AND
+        (next IS NOT NULL OR EXISTS (SELECT 1 FROM runs WHERE job_id = jobs.id AND finished IS NULL))), 0) AS active,
+        COALESCE(SUM(enabled = 0 AND completed = 0), 0) AS paused FROM jobs WHERE deleted = 0${job ? ' AND id = ?' : ''}`, ...args)!;
+    const latency = this.one<{ latency: number | null }>(
+      'SELECT AVG(duration) AS latency FROM attempts WHERE started >= ? AND status IS NOT NULL' + scope, since, ...args)!.latency;
+    return { ...counts, latency, activity, success: activity.reduce((sum, row) => sum + row.success, 0),
+      failures: activity.reduce((sum, row) => sum + row.failures, 0),
+      upcoming: this.rows('SELECT id, name, next FROM jobs WHERE enabled = 1 AND deleted = 0 AND next IS NOT NULL' +
+        (job ? ' AND id = ?' : '') + ' ORDER BY next LIMIT 6', ...args),
+      recent: this.rows<Attempt>("SELECT * FROM attempts WHERE outcome IN ('failure','interrupted')" + scope + ' ORDER BY started DESC LIMIT 6', ...args) };
+  }
+}

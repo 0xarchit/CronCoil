@@ -1,0 +1,302 @@
+import { DurableObject } from 'cloudflare:workers';
+import { type Job, type Notification, type RequestConfig } from '../src/model';
+import { Auth, cookie, sameOrigin } from './auth';
+import { decrypt, encrypt } from './crypto';
+import { nextSchedule, scheduleInfo } from './engine';
+import type { Env } from './env';
+import { boundedBody, destination } from './outbound';
+import { Queue } from './queue';
+import { Store, type JobRow } from './storage';
+import { ApiError, integer, invalid, meetsMinimumInterval, object, readJob, readNotificationPolicy, readRequest, readSchedule, readSettings, string } from './validation';
+
+function json(value: unknown, status = 200, headers?: Record<string, string>) {
+  return Response.json(value, { status, headers: { 'cache-control': 'no-store', ...headers } });
+}
+function notFound(): never { throw new ApiError(404, 'not_found', 'Item not found'); }
+function conflict(message: string): never { throw new ApiError(409, 'conflict', message); }
+async function body(req: Request, limit = 128 * 1024) {
+  if (req.headers.get('content-type')?.split(';', 1)[0] !== 'application/json') invalid('Send an application/json request');
+  const input = await boundedBody(req, limit);
+  if (input.truncated) throw new ApiError(413, 'size_limit', 'Request is too large');
+  try { return object(JSON.parse(input.text)); } catch { invalid('Invalid JSON object'); }
+}
+export class Scheduler extends DurableObject<Env> {
+  private db: Store;
+  private queue: Queue;
+  private auth: Auth;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    this.db = new Store(ctx.storage);
+    this.queue = new Queue(this.db, env);
+    this.auth = new Auth(this.db, env);
+    ctx.blockConcurrencyWhile(async () => { this.db.migrate(); });
+  }
+  alarm() { return this.queue.alarm(); }
+  private view(job: JobRow, now: number): Job {
+    const config = this.db.config(job);
+    return { ...config, id: job.id, enabled: !!job.enabled, revision: job.revision, next: job.next, last: job.last,
+      failures: job.failures, scheduleDescription: scheduleInfo(config.schedule, now, 0).description,
+      state: job.completed ? 'completed' : !job.enabled ? 'paused' : job.next === null &&
+        !this.db.one('SELECT 1 FROM runs WHERE job_id = ? AND finished IS NULL', job.id) ? 'expired' : 'active',
+      request: { method: job.method as RequestConfig['method'], origin: job.origin, hasAuth: !!job.has_auth } };
+  }
+  private required(id: string) { return this.db.job(id) ?? notFound(); }
+  private savedRequest(id: string) {
+    return decrypt<RequestConfig>(this.db.encrypted(id) ?? notFound(), this.env.CRONCOIL_ENCRYPTION_KEY);
+  }
+  private async detail(id: string, now: number) {
+    const job = this.view(this.required(id), now);
+    const saved = await this.savedRequest(id);
+    const { timeout, follow, expected, retries, delay, exponential, idempotency, preview, wake } = saved;
+    return { ...job, request: { ...job.request, timeout, follow, expected, retries, delay, exponential, idempotency, preview,
+      wakeCheck: wake ? (wake.readyText === null ? 'status' : 'text') : undefined } };
+  }
+  private capacity() {
+    if (this.db.value('SELECT COUNT(*) AS value FROM jobs WHERE deleted = 0') >= this.db.settings().maxJobs) {
+      throw new ApiError(409, 'job_limit', 'Maximum job count reached');
+    }
+  }
+  private verifyDestinations(ids: string[]) {
+    for (const id of ids) {
+      if (!this.db.one('SELECT 1 FROM notifications WHERE id = ?', id)) invalid('A notification destination was removed');
+    }
+  }
+  private async save(input: Record<string, unknown>, own: string, now: number, old?: JobRow) {
+    const settings = this.db.settings();
+    const config = readJob(input, settings, now, old ? this.db.config(old).schedule : undefined);
+    const previous = old && this.db.config(old);
+    const changed = !previous || JSON.stringify(config.schedule) !== JSON.stringify(previous.schedule);
+    if (old && input.revision !== old.revision) conflict('Job changed. Reload before saving.');
+    const currentPayload = old && this.db.encrypted(old.id);
+    const request = input.request !== undefined ? readRequest(input.request,
+      currentPayload ? await decrypt<RequestConfig>(currentPayload, this.env.CRONCOIL_ENCRYPTION_KEY) : undefined,
+      settings.allowlist, own) : undefined;
+    if (!request && !old) invalid('Enter a request configuration');
+    const payload = request ? await encrypt(request, this.env.CRONCOIL_ENCRYPTION_KEY) : undefined;
+    const id = old?.id ?? crypto.randomUUID();
+    await this.queue.change(() => {
+      this.verifyDestinations(config.notificationIds);
+      if (request) {
+        try { destination(request.url, this.db.settings().allowlist, own); }
+        catch { invalid('The destination is no longer approved'); }
+      }
+      const current = old ? this.required(id) : undefined;
+      if (current && current.revision !== old?.revision) conflict('Job changed. Reload before saving.');
+      const completed = changed ? 0 : current?.completed ?? 0;
+      const savedNext = config.schedule.kind.type === 'random' && !changed ? current?.next : undefined;
+      const next = config.enabled && !completed ? savedNext ?? nextSchedule(config.schedule, now) : null;
+      if (config.enabled && changed && next === null) invalid('This schedule has no future occurrence within its date bounds');
+      if (old) {
+        this.queue.cancelUnstarted(id, now);
+        this.db.write(`UPDATE jobs SET name = ?, config = ?, method = ?, origin = ?, has_auth = ?,
+          revision = revision + 1, enabled = ?, next = ?, completed = ? WHERE id = ?`,
+          config.name, JSON.stringify(config), request?.method ?? old.method,
+          request ? new URL(request.url).origin : old.origin, request ? Number(request.auth.type !== 'none') : old.has_auth,
+          Number(config.enabled), next, completed, id);
+      } else {
+        this.capacity();
+        this.db.write('INSERT INTO jobs (id, name, config, method, origin, has_auth, revision, enabled, next) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+          id, config.name, JSON.stringify(config), request!.method, new URL(request!.url).origin,
+          Number(request!.auth.type !== 'none'), Number(config.enabled), next);
+      }
+      if (payload) this.db.write('INSERT INTO requests VALUES (?, ?) ON CONFLICT(job_id) DO UPDATE SET encrypted = excluded.encrypted', id, payload);
+      if (this.db.get('hostname', '') !== own) this.db.set('hostname', own);
+    });
+    return this.view(this.required(id), now);
+  }
+  private async jobAction(id: string, action: string, now: number) {
+    await this.queue.change(() => {
+      const old = this.required(id);
+      if (action === 'duplicate') {
+        this.capacity();
+        const config = { ...this.db.config(old), enabled: false, name: old.name.slice(0, 93) + ' (copy)' };
+        id = crypto.randomUUID();
+        this.db.write('INSERT INTO jobs (id, name, config, method, origin, has_auth, revision, enabled) VALUES (?, ?, ?, ?, ?, ?, 1, 0)',
+          id, config.name, JSON.stringify(config), old.method, old.origin, old.has_auth);
+        this.db.write('INSERT INTO requests VALUES (?, ?)', id, this.db.encrypted(old.id)!);
+      } else if (action === 'delete') {
+        this.queue.cancelUnstarted(id, now);
+        this.db.write('UPDATE jobs SET deleted = 1, enabled = 0, next = NULL, revision = revision + 1 WHERE id = ?', id);
+        this.db.write('DELETE FROM requests WHERE job_id = ?', id);
+      } else {
+        const config = this.db.config(old);
+        config.enabled = action === 'resume';
+        if (!config.enabled && !old.enabled) return;
+        if (config.enabled && old.enabled && (old.next !== null || this.db.one(
+          "SELECT 1 FROM runs WHERE job_id = ? AND source = 'scheduled' AND finished IS NULL", id))) return;
+        if (config.enabled && !meetsMinimumInterval(config.schedule, this.db.settings().minInterval)) {
+          invalid('Update the interval to meet the installation minimum');
+        }
+        const next = config.enabled && !old.completed ? nextSchedule(config.schedule, now) : null;
+        if (config.enabled && next === null) conflict('Update the schedule before resuming this job');
+        this.queue.cancelUnstarted(id, now);
+        this.db.write('UPDATE jobs SET config = ?, enabled = ?, next = ?, revision = revision + 1 WHERE id = ?',
+          JSON.stringify(config), Number(config.enabled), next, id);
+      }
+    });
+    return action === 'delete' ? json({ ok: true }) : json(this.view(this.required(id), now), action === 'duplicate' ? 201 : 200);
+  }
+  private async notifications(req: Request, id: string | undefined, now: number, own: string) {
+    if (req.method === 'GET' && !id) return json({
+      defaults: this.db.notificationDefaults(),
+      targets: this.db.rows('SELECT id, name, type, topic_id AS topicId FROM notifications ORDER BY name'),
+      deliveries: this.db.rows(`SELECT d.id, d.target, n.name, d.event, d.tries, d.finished, d.error
+        FROM deliveries d LEFT JOIN notifications n ON n.id = d.target ORDER BY d.due DESC LIMIT 15`),
+    });
+    if (id === 'defaults') {
+      if (req.method !== 'PUT') notFound();
+      const defaults = readNotificationPolicy(await body(req));
+      await this.queue.change(() => {
+        this.verifyDestinations(defaults.notificationIds);
+        this.db.set('notificationDefaults', defaults);
+      });
+      return json(defaults);
+    }
+    if (req.method === 'DELETE' && id) {
+      await this.queue.change(() => {
+        this.db.write('DELETE FROM notifications WHERE id = ?', id);
+        this.db.write("UPDATE deliveries SET finished = ?, error = 'Notification removed' WHERE target = ? AND finished IS NULL AND lease IS NULL", now, id);
+        const defaults = this.db.notificationDefaults();
+        if (defaults.notificationIds.includes(id)) {
+          defaults.notificationIds = defaults.notificationIds.filter(target => target !== id);
+          this.db.set('notificationDefaults', defaults);
+        }
+        for (const job of this.db.rows<JobRow>('SELECT * FROM jobs WHERE deleted = 0')) {
+          const config = this.db.config(job);
+          if (!config.notificationIds.includes(id)) continue;
+          config.notificationIds = config.notificationIds.filter(target => target !== id);
+          this.db.write('UPDATE jobs SET config = ? WHERE id = ?', JSON.stringify(config), job.id);
+        }
+      });
+      return json({ ok: true });
+    }
+    if ((id && req.method !== 'PUT') || (!id && req.method !== 'POST')) notFound();
+    const input = await body(req);
+    const old = id ? this.db.one<{ encrypted: string }>('SELECT encrypted FROM notifications WHERE id = ?', id) ?? notFound() : undefined;
+    const current = old ? await decrypt<Notification>(old.encrypted, this.env.CRONCOIL_ENCRYPTION_KEY) : undefined;
+    const type = current?.type ?? input.type;
+    if (type !== 'discord' && type !== 'telegram' && type !== 'webhook') invalid('Select a notification type');
+    if (current && input.type !== undefined && input.type !== type) invalid('Create a new destination to change the provider');
+    const config: Notification = { id: id ?? crypto.randomUUID(), name: string(input.name ?? current?.name, 'Name', 100, 1), type };
+    if (type === 'telegram') {
+      config.token = string(input.token ?? current?.token, 'Bot token', 160, 1);
+      if (!/^\d+:[\w-]+$/.test(config.token)) invalid('Enter a valid Telegram Bot token');
+      config.chat = string(input.chat ?? current?.chat, 'Chat ID', 128, 1);
+      const topic = 'topicId' in input ? input.topicId : current?.topicId;
+      config.topicId = topic == null ? null : integer(topic, 'Topic ID', 1, Number.MAX_SAFE_INTEGER);
+    } else {
+      config.url = string(input.url ?? current?.url, 'Webhook URL', 2048, 1);
+    }
+    const url = type === 'telegram' ? 'https://api.telegram.org' : config.url!;
+    const payload = await encrypt(config, this.env.CRONCOIL_ENCRYPTION_KEY);
+    await this.queue.change(() => {
+      try { destination(url, this.db.settings().allowlist, own); } catch { invalid('Approve the notification hostname in Settings first'); }
+      if (old) {
+        const saved = this.db.write('UPDATE notifications SET name = ?, encrypted = ?, topic_id = ? WHERE id = ? AND encrypted = ?',
+          config.name, payload, config.topicId ?? null, config.id, old.encrypted);
+        if (!saved) conflict('Notification changed. Reload before saving.');
+      } else {
+        if (this.db.value('SELECT COUNT(*) AS value FROM notifications') >= 20) invalid('Remove a notification destination first');
+        this.db.write('INSERT INTO notifications (id, name, type, encrypted, topic_id) VALUES (?, ?, ?, ?, ?)',
+          config.id, config.name, type, payload, config.topicId ?? null);
+      }
+    });
+    return json({ id: config.id, name: config.name, type, topicId: config.topicId ?? null }, id ? 200 : 201);
+  }
+  async fetch(req: Request): Promise<Response> {
+    try { return await this.route(req); }
+    catch (error) {
+      if (error instanceof ApiError) return json({ code: error.code, message: error.message }, error.status);
+      const message = error instanceof Error ? error.message : '';
+      if (/quota|exceed|storage limit|database.*full|overloaded/i.test(message)) {
+        return json({ code: 'platform_limit', message: 'Cloudflare quota or storage is temporarily unavailable' }, 503);
+      }
+      // Exceptions in request handling may include sensitive request data.
+      return json({ code: 'internal', message: 'CronCoil could not complete this operation' }, 500);
+    }
+  }
+  private async route(req: Request) {
+    const url = new URL(req.url);
+    const route = url.pathname.split('/').slice(3);
+    const [resource, id, action] = route;
+    const now = Date.now();
+    const method = req.method;
+    const mutation = !['GET', 'HEAD'].includes(method);
+    if (mutation) sameOrigin(req);
+    if (resource === 'login' && !id && method === 'POST') {
+      const result = await this.auth.login(await body(req, 1024), now);
+      return json({ csrf: result.csrf, expires: result.expires }, 200, { 'set-cookie': result.cookie });
+    }
+    const session = await this.auth.session(req, mutation);
+    if (route.length > 3) notFound();
+    if (resource === 'session' && !id && method === 'GET') {
+      await this.queue.change(() => this.db.cleanup(now, this.db.settings().retention));
+      return json({ csrf: session.csrf, expires: session.expires });
+    }
+    if (resource === 'session' && !id && method === 'HEAD') {
+      return new Response(null, { status: 204, headers: { 'cache-control': 'no-store' } });
+    }
+    if (resource === 'session' && !id && method === 'DELETE') {
+      this.db.write('DELETE FROM sessions WHERE digest = ?', session.digest);
+      return json({ ok: true }, 200, { 'set-cookie': cookie('', 0) });
+    }
+    if (resource === 'sessions' && !id && method === 'DELETE') {
+      this.db.write('DELETE FROM sessions');
+      return json({ ok: true }, 200, { 'set-cookie': cookie('', 0) });
+    }
+    if (resource === 'preview' && !id && method === 'POST') {
+      const input = await body(req);
+      const job = typeof input.job === 'string' ? this.db.job(input.job) : undefined;
+      const previous = job ? this.db.config(job).schedule : undefined;
+      const schedule = readSchedule(input, now, this.db.settings().minInterval, previous);
+      const info = scheduleInfo(schedule, now, 5);
+      if (schedule.kind.type === 'random' && job?.next != null && JSON.stringify(schedule) === JSON.stringify(previous)) {
+        info.next = [job.next];
+      }
+      return json(info);
+    }
+    if (resource === 'settings' && !id) {
+      if (method === 'GET') return json(this.db.settings());
+      if (method === 'PUT') {
+        const settings = readSettings(await body(req));
+        await this.queue.change(() => {
+          if (this.db.settings().retention !== settings.retention) this.db.set('cleanupAt', 0);
+          this.db.set('preferences', settings);
+          this.db.cleanup(now, settings.retention);
+        });
+        return json(settings);
+      }
+    }
+    if (resource === 'logs' && !id && method === 'GET') {
+      this.db.storage.transactionSync(() => this.db.cleanup(now, this.db.settings().retention));
+      return json(this.db.logs(url.searchParams));
+    }
+    if (resource === 'analytics' && !id && method === 'GET') return json(this.db.analytics(now, url.searchParams.get('job') ?? undefined));
+    if (resource === 'notifications' && !action) return this.notifications(req, id, now, url.hostname);
+    if (resource !== 'jobs') notFound();
+    if (!id && method === 'GET') return json(this.db.rows<JobRow>('SELECT * FROM jobs WHERE deleted = 0 ORDER BY name').map(row => this.view(row, now)));
+    if (!id && method === 'POST') return json(await this.save(await body(req), url.hostname, now), 201);
+    if (!id) notFound();
+    if (!action && method === 'GET') return json(await this.detail(id, now));
+    if (!action && method === 'PUT') return json(await this.save(await body(req), url.hostname, now, this.required(id)));
+    if (!action && method === 'DELETE') return this.jobAction(id, 'delete', now);
+    if (method === 'POST' && action === 'ready-text') {
+      const readyText = (await this.savedRequest(id)).wake?.readyText ?? notFound();
+      return json({ readyText });
+    }
+    if (method === 'POST' && action && ['pause', 'resume', 'duplicate'].includes(action)) return this.jobAction(id, action, now);
+    if (method === 'POST' && action === 'run') {
+      const run = await this.queue.change(() => {
+        const job = this.required(id);
+        if (this.db.one('SELECT 1 FROM runs WHERE job_id = ? AND finished IS NULL', id)) conflict('A run is already outstanding');
+        if (this.db.value("SELECT COUNT(*) AS value FROM runs WHERE source = 'manual' AND scheduled > ?", now - 60000) >= 10) {
+          throw new ApiError(429, 'rate_limit', 'Manual run limit reached. Try again shortly.');
+        }
+        return this.queue.enqueue(job, 'manual', now, now);
+      });
+      return json({ id: run }, 202);
+    }
+    notFound();
+  }
+}

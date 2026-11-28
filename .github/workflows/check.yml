@@ -1,0 +1,36 @@
+name: Check CronCoil
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  app:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Set up Node
+        uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+      - name: Install the Chromium test browser
+        run: npx --no-install playwright-core install --with-deps chromium
+      - name: Run engine, Worker, and browser tests
+        shell: bash
+        run: |
+          export CRONCOIL_CHROME="$(node -p "require('playwright-core').chromium.executablePath()")"
+          npm test

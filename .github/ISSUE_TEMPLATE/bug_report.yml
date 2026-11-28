@@ -1,0 +1,36 @@
+name: Bug report
+description: Report a problem you can reproduce in CronCoil.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use test data and remove tokens, private URLs, and request or response bodies from your report.
+        [Report security vulnerabilities privately](https://github.com/0xarchit/CronCoil/security/advisories/new).
+  - type: input
+    id: installation
+    attributes:
+      label: CronCoil version and environment
+      description: Include the release or commit and whether you are using a deployed Worker or local Wrangler.
+      placeholder: "Example: commit abc1234, Cloudflare Worker"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Share the smallest set of steps that reproduces the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior
+      description: Describe what you expected to happen and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Relevant logs or screenshots
+      description: Share only redacted excerpts that help explain the problem.

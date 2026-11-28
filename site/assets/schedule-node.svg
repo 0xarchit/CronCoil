@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 210 160" width="210" height="160" role="img" aria-labelledby="schedule-title schedule-description">
+  <title id="schedule-title">A job enters the schedule</title>
+  <desc id="schedule-description">A calendar surface with a marked due slot and a timing track.</desc>
+  <rect x="10" y="15" width="190" height="130" rx="10" fill="#153032" fill-opacity=".43" stroke="#81d9c4" stroke-opacity=".35"/>
+  <path d="M10 40V26q0-11 11-11h18m132 0h18q11 0 11 11v14M10 120v14q0 11 11 11h18m132 0h18q11 0 11-11v-14" fill="none" stroke="#81d9c4" stroke-width="1.25"/>
+  <path d="M27 33h14m-7-7v14m135 85h14m-7-7v14" stroke="#81d9c4" stroke-opacity=".46"/>
+  <g fill="none" stroke-width="1.4" stroke-linejoin="round">
+    <path d="M50 114h109m-97 9h86" stroke="#365458"/>
+    <rect x="56" y="38" width="98" height="76" rx="8" fill="#172b33" stroke="#728c88"/>
+    <path d="M56 57h98" stroke="#6cad9b"/>
+    <path d="M79 32v12m52-12v12" stroke="#a3e5cf" stroke-width="2.6" stroke-linecap="round"/>
+    <path d="M70 66h70m-70 14h70m-70 14h70m-70 12h70M87 65v41m18-41v41m18-41v41" stroke="#375757"/>
+    <rect x="107" y="82" width="13" height="10" rx="2" fill="#80d7bb" stroke="#bff2dd"/>
+    <path d="M115 94v7h26l19 15h16" stroke="#80d7bb"/>
+    <circle cx="178" cy="116" r="3" fill="#172b33" stroke="#bff2dd"/>
+  </g>
+  <circle cx="187" cy="29" r="2.4" fill="#c1f2db"/>
+  <path d="M22 133h10m-5 0h18" stroke="#81d9c4" stroke-opacity=".62"/>
+</svg>

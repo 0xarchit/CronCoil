@@ -1,0 +1,172 @@
+import { defaultRequest, methods, wakeDefaults, type Assertion, type JobInput, type NotificationPolicy, type RequestConfig, type Schedule, type Settings } from '../src/model';
+import { scheduleInfo } from './engine';
+import { destination, hostname } from './outbound';
+
+export function meetsMinimumInterval(schedule: Schedule, minimum: number) {
+  const { kind } = schedule;
+  if (kind.type === 'interval') return kind.minutes >= minimum;
+  if (kind.type === 'random') return kind.minMinutes >= minimum;
+  return true;
+}
+export class ApiError extends Error {
+  constructor(public status: number, public code: string, message: string) { super(message); }
+}
+export function invalid(message: string): never { throw new ApiError(400, 'validation', message); }
+export function object(input: unknown): Record<string, unknown> {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) invalid('Expected an object');
+  return input as Record<string, unknown>;
+}
+export function string(value: unknown, label: string, max = 256, min = 0): string {
+  if (typeof value !== 'string' || value.length > max || value.length < min) invalid(label + ' is invalid');
+  return value;
+}
+export function integer(value: unknown, label: string, min: number, max: number): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) {
+    invalid(label + ' must be between ' + min + ' and ' + max);
+  }
+  return value;
+}
+function choice<T extends string>(value: unknown, options: readonly T[], label: string): T {
+  if (!options.includes(value as T)) invalid(label + ' is invalid');
+  return value as T;
+}
+function list(value: unknown, max: number): unknown[] {
+  if (!Array.isArray(value) || value.length > max) invalid('Invalid list or too many entries');
+  return value;
+}
+function date(value: unknown) {
+  return value == null ? null : integer(value, 'Date', 0, 4102444800000);
+}
+export function readSchedule(value: unknown, now: number, min = 1, old?: Schedule): Schedule {
+  const input = object(value);
+  const kind = object(input.kind);
+  const type = choice(kind.type, ['interval', 'random', 'cron', 'once'], 'Schedule type');
+  const start = date(input.start);
+  const timezone = string(input.timezone, 'Timezone', 64, 1);
+  if (!/^[A-Za-z]/.test(timezone)) invalid('Use a named timezone');
+  try { new Intl.DateTimeFormat('en', { timeZone: timezone }); }
+  catch { invalid('Invalid timezone'); }
+  const schedule: Schedule = {
+    kind: type === 'interval' ? {
+      type, minutes: integer(kind.minutes, 'Interval in minutes', min, 525600),
+      anchor: start ?? (old?.kind.type === 'interval' && old.kind.minutes === kind.minutes && old.start === start
+        ? old.kind.anchor : now + Number(kind.minutes) * 60000),
+    } : type === 'random' ? {
+      type, minMinutes: integer(kind.minMinutes, 'Minimum delay (minutes)', min, 525600),
+      maxMinutes: integer(kind.maxMinutes, 'Maximum delay (minutes)', Number(kind.minMinutes), 525600),
+    } : type === 'cron' ? { type, expression: string(kind.expression, 'Cron', 120, 1).trim() }
+      : { type, at: date(kind.at) ?? invalid('Set the one-time execution date') },
+    timezone, start, end: date(input.end),
+  };
+  try { scheduleInfo(schedule, now, 5); }
+  catch (error) { invalid(error instanceof Error ? error.message : 'Invalid schedule'); }
+  return schedule;
+}
+
+const prohibited = /^(?:host|proxy-.*|connection|content-length|transfer-encoding|upgrade|te|trailer|keep-alive|forwarded|x-forwarded-.*|cf-.*|cookie|authorization|idempotency-key)$/i;
+export function statusRanges(value: string): [number, number][] {
+  return value.split(',').map(part => {
+    const match = /^([1-5]\d\d)(?:-([1-5]\d\d))?$/.exec(part.trim());
+    if (!match || Number(match[1]) > Number(match[2] ?? match[1])) invalid('Use statuses like 200, 204, 300-399');
+    return [Number(match[1]), Number(match[2] ?? match[1])];
+  });
+}
+
+export function readRequest(input: unknown, current: RequestConfig | undefined, hosts: string[], own: string): RequestConfig {
+  const fields = object(input);
+  const wakeInput = 'wake' in fields ? fields.wake : current?.wake;
+  let wake: RequestConfig['wake'] = null;
+  if (wakeInput != null) {
+    const check = object(wakeInput);
+    const marker = 'readyText' in check ? check.readyText : current?.wake?.readyText;
+    const readyText = marker === null ? null : string(marker, 'Ready text', 1024, 1).trim();
+    if (readyText === '') invalid('Enter the text that signals readiness');
+    wake = { readyText };
+  }
+  const value = { ...defaultRequest, ...current, ...(wake && !current?.wake ? wakeDefaults : {}), ...fields };
+  const url = string(value.url, 'Request URL', 2048, 1);
+  try { destination(url, hosts, own); } catch { invalid('Use an approved public HTTPS host on port 443'); }
+  const headers = list(value.headers, 24).map(item => {
+    const [rawKey, rawValue] = list(item, 2);
+    const key = string(rawKey, 'Header name', 100, 1);
+    const val = string(rawValue, 'Header value', 2048);
+    if (!/^[!#$%&'*+.^_\x60|~\w-]+$/.test(key) || prohibited.test(key) || /[^\x20-\x7e\t]/.test(val)) {
+      invalid('Invalid or reserved request header');
+    }
+    return [key, val] as [string, string];
+  });
+  const query = list(value.query, 24).map(item => {
+    const [key, val] = list(item, 2);
+    return [string(key, 'Query name', 256, 1), string(val, 'Query value', 2048)] as [string, string];
+  });
+  const method = choice(value.method, methods, 'HTTP method');
+  if (wake && method !== 'GET') invalid('Wake & Verify uses GET');
+  const bodyInput = object(value.body);
+  const body = { type: choice(bodyInput.type, ['none', 'json', 'text', 'form'], 'Body type'),
+    value: string(bodyInput.value, 'Body', 24000) };
+  if (body.type !== 'none' && (method === 'GET' || method === 'HEAD')) invalid('GET and HEAD cannot have a body');
+  if (body.type === 'json') {
+    try { JSON.parse(body.value); } catch { invalid('Request body contains invalid JSON'); }
+  }
+  const authInput = object(value.auth);
+  const authType = choice(authInput.type, ['none', 'basic', 'bearer'], 'Authentication');
+  const auth = { type: authType, token: '', username: '', password: '' };
+  if (auth.type === 'bearer') {
+    auth.token = string(authInput.token, 'Bearer token', 2048, 1);
+    if (!/^[\x21-\x7e]+$/.test(auth.token)) invalid('Invalid Bearer token');
+  }
+  if (auth.type === 'basic') {
+    auth.username = string(authInput.username, 'Username', 128, 1);
+    auth.password = string(authInput.password, 'Password', 2048);
+    if (/[:\x00-\x1f\x7f]/.test(auth.username)) invalid('Invalid Basic authentication username');
+  }
+  const expected = wake ? defaultRequest.expected : string(value.expected, 'Expected statuses', 80, 1);
+  statusRanges(expected);
+  const rules = list(wake ? [] : value.assertions, 12).map((item): Assertion => {
+    const rule = object(item);
+    const type = choice(rule.type, ['contains', 'exists', 'equals'], 'Assertion');
+    if (type === 'contains') return { type, text: string(rule.text, 'Expected text', 1024, 1) };
+    const pointer = string(rule.pointer, 'JSON pointer', 256);
+    if (!/^(?:\/(?:[^~]|~[01])*)?$/.test(pointer)) invalid('Invalid JSON Pointer');
+    if (type === 'exists') return { type, pointer };
+    if (!('value' in rule) || JSON.stringify(rule.value).length > 4096) invalid('Invalid JSON assertion value');
+    return { type, pointer, value: rule.value };
+  });
+  return { method, url, headers, query, body, auth, expected, assertions: rules, wake,
+    timeout: integer(value.timeout, 'Timeout in milliseconds', 100, 30000),
+    follow: value.follow === true, retries: integer(value.retries, 'Retry count', 0, 3),
+    delay: integer(value.delay, 'Retry delay', 1000, 3600000), exponential: value.exponential === true,
+    idempotency: value.idempotency === true, preview: value.preview === true };
+}
+export function readNotificationPolicy(input: Record<string, unknown>): NotificationPolicy {
+  return {
+    notificationIds: [...new Set(list(input.notificationIds ?? [], 8).map(id => string(id, 'Notification ID', 36)))],
+    events: [...new Set(list(input.events ?? [], 3).map(event => choice(event, ['failure', 'repeated', 'recovery'] as const, 'Event')))],
+    threshold: integer(input.threshold ?? 3, 'Failure threshold', 2, 50),
+  };
+}
+export function readJob(input: Record<string, unknown>, settings: Settings, now: number, old?: Schedule): Omit<JobInput, 'request'> {
+  const policy = readNotificationPolicy(input);
+  return {
+    name: string(input.name, 'Name', 100, 1).trim() || invalid('Enter a job name'),
+    description: string(input.description ?? '', 'Description', 1000),
+    tags: [...new Set(list(input.tags ?? [], 10).map(tag => string(tag, 'Tag', 32).trim()).filter(Boolean))],
+    enabled: input.enabled !== false,
+    schedule: readSchedule(input.schedule, now, settings.minInterval, old),
+    missed: choice(input.missed ?? 'skip', ['skip', 'latest'], 'Missed-run policy'),
+    ...policy,
+    notificationMode: choice(input.notificationMode ?? (policy.notificationIds.length ? 'custom' : 'default'),
+      ['default', 'custom', 'off'], 'Notification mode'),
+  };
+}
+export function readSettings(input: unknown): Settings {
+  const v = object(input);
+  const timezone = string(v.timezone, 'Default timezone', 64, 1);
+  readSchedule({ timezone, kind: { type: 'interval', minutes: 1 } }, Date.now());
+  return { timezone, allowlist: [...new Set(list(v.allowlist, 100).map(item => {
+    try { return hostname(string(item, 'Hostname', 253, 1)); } catch { invalid('Enter an exact public hostname'); }
+  }))], retention: integer(v.retention, 'Retention days', 1, 30),
+    maxJobs: integer(v.maxJobs, 'Maximum jobs', 1, 100), concurrency: integer(v.concurrency, 'Concurrency', 1, 5),
+    dailyAttempts: integer(v.dailyAttempts, 'Daily attempt cap', 1, 5000),
+    minInterval: integer(v.minInterval, 'Minimum interval', 1, 1440) };
+}

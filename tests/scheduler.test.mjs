@@ -1,0 +1,459 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, readdir } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { before, test } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
+import { bundleWorker, eventually, owner, receiver, runtime, sessionClient } from './runtime.mjs';
+
+before(bundleWorker);
+const zone = 'Asia/Kolkata';
+const configuration = (name, at, request = {}) => ({
+  name, schedule: { timezone: zone, kind: { type: 'once', at } },
+  request: { url: 'https://' + receiver + '/', ...request },
+});
+async function openDatabase(persist) {
+  const directory = resolve(persist, 'do', '-Scheduler');
+  const sqlite = (await readdir(directory)).find(file => /[\da-f]{64}\.sqlite$/.test(file));
+  assert.ok(sqlite, 'Scheduler SQLite file exists');
+  return new DatabaseSync(resolve(directory, sqlite));
+}
+
+test('first login diagnoses missing or malformed deploy secrets without issuing a session', async () => {
+  for (const [options, name] of [
+    [{ token: null }, 'CRONCOIL_OWNER_TOKEN'],
+    [{ token: 'example-token' }, 'CRONCOIL_OWNER_TOKEN'],
+    [{ encryptionKey: null }, 'CRONCOIL_ENCRYPTION_KEY'],
+    [{ encryptionKey: '%%%' }, 'CRONCOIL_ENCRYPTION_KEY'],
+    [{ encryptionKey: 'YQ==' }, 'CRONCOIL_ENCRYPTION_KEY'],
+  ]) {
+    const mf = await runtime(options);
+    try {
+      const res = await sessionClient(mf)('login', 'POST', { token: owner });
+      assert.equal(res.status, 503);
+      assert.equal(res.result.code, 'setup');
+      assert.ok(res.result.message.includes(name));
+      assert.equal(res.setCookie, null);
+    } finally {
+      await mf.dispose();
+    }
+  }
+});
+
+test('owner authentication, same-origin CSRF, revocation and Kolkata schedule preview', async t => {
+  const mf = await runtime();
+  t.after(() => mf.dispose());
+  const api = sessionClient(mf);
+  assert.equal((await api('jobs')).status, 401);
+  assert.equal((await api('login', 'POST', { token: owner + 'x' })).status, 401);
+  assert.equal((await api('login', 'POST', { token: owner }, { origin: 'https://foreign.example.com' })).status, 403);
+  const login = await api('login', 'POST', { token: owner });
+  assert.equal(login.status, 200, JSON.stringify(login.result));
+  assert.match(login.setCookie, /Secure; HttpOnly; SameSite=Strict/);
+  assert.equal((await api('settings')).result.timezone, zone);
+  assert.equal((await api('preview', 'POST', {}, { 'x-csrf-token': 'invalid' })).status, 403);
+  const preview = await api('preview', 'POST', { timezone: zone, kind: { type: 'cron', expression: '0 9 * * *' } });
+  assert.equal(preview.status, 200);
+  assert.equal(preview.result.next.length, 5);
+  assert.equal(new Date(preview.result.next[0]).toISOString().slice(11, 16), '03:30');
+  assert.equal((await api('preview', 'POST', { timezone: zone, kind: { type: 'cron', expression: '* * * * * *' } })).status, 400);
+  assert.equal((await api('sessions', 'DELETE')).status, 200);
+  assert.equal((await api('jobs')).status, 401);
+});
+
+test('durable alarms execute simultaneous jobs, persist attempts, and stop paused or deleted jobs', async t => {
+  const calls = [];
+  const persist = await mkdtemp(resolve('.wrangler', 'test-storage-'));
+  let mf = await runtime({ persist, onFetch: req => {
+    calls.push(new URL(req.url).pathname);
+    return Response.json({ ok: true });
+  } });
+  t.after(() => mf.dispose());
+  const api = sessionClient(mf);
+  const apiCookie = await api('login', 'POST', { token: owner });
+  const settings = (await api('settings')).result;
+  assert.equal((await api('settings', 'PUT', { ...settings, allowlist: [receiver] })).status, 200);
+  const at = Date.now() + 4000;
+  const first = await api('jobs', 'POST', configuration('first', at, {
+    url: 'https://' + receiver + '/first', preview: true, assertions: [{ type: 'equals', pointer: '/ok', value: true }],
+  }));
+  assert.equal(first.status, 201, JSON.stringify(first.result));
+  const second = await api('jobs', 'POST', configuration('second', at, { url: 'https://' + receiver + '/second' }));
+  const paused = await api('jobs', 'POST', configuration('paused', at, { url: 'https://' + receiver + '/paused' }));
+  const removed = await api('jobs', 'POST', configuration('removed', at, { url: 'https://' + receiver + '/removed' }));
+  assert.equal((await api('jobs/' + paused.result.id + '/pause', 'POST')).status, 200);
+  assert.equal((await api('jobs/' + removed.result.id, 'DELETE')).status, 200);
+  assert.equal((await api('jobs/' + removed.result.id)).status, 404);
+  // Let the alarm fire without dashboard traffic.
+  await eventually(() => calls.length === 2);
+  const logs = await eventually(async () => {
+    const { result } = await api('logs');
+    return result.rows.filter(row => row.outcome === 'success').length === 2 && result.rows;
+  });
+  assert.deepEqual(calls.sort(), ['/first', '/second']);
+  assert.equal(logs.find(row => row.job_id === first.result.id).preview, '{"ok":true}');
+  assert.equal((await api('jobs/' + second.result.id)).result.state, 'completed');
+  assert.equal((await api('jobs/' + paused.result.id)).result.state, 'paused');
+  const pausedJob = (await api('jobs/' + paused.result.id)).result;
+  const future = { ...pausedJob, enabled: false, schedule: { timezone: zone, kind: { type: 'once', at: Date.now() + 60000 } } };
+  delete future.request;
+  assert.equal((await api('jobs/' + paused.result.id, 'PUT', { ...future, revision: paused.result.revision })).status, 409);
+  assert.equal((await api('jobs/' + paused.result.id, 'PUT', future)).status, 200);
+  assert.equal((await api('jobs/' + paused.result.id + '/resume', 'POST')).result.state, 'active');
+  assert.equal((await api('jobs/' + paused.result.id + '/pause', 'POST')).status, 200);
+  await mf.dispose();
+  // Present a previously completed slot to the alarm again.
+  const db = await openDatabase(persist);
+  try { db.prepare('UPDATE jobs SET next = ? WHERE id = ?').run(at, first.result.id); }
+  finally { db.close(); }
+  mf = await runtime({ persist, token: owner + 'x', onFetch: req => {
+    calls.push(new URL(req.url).pathname);
+    return new Response(null, { status: 204 });
+  } });
+  const restarted = sessionClient(mf);
+  assert.equal((await restarted('session', 'GET', undefined, { cookie: apiCookie.cookie })).status, 401);
+  assert.equal((await restarted('login', 'POST', { token: owner + 'x' })).status, 200);
+  assert.equal((await restarted('session')).status, 200);
+  await eventually(async () => (await restarted('jobs/' + first.result.id)).result.next === null);
+  assert.equal((await restarted('logs')).result.rows.length, 2);
+  assert.equal(calls.length, 2);
+});
+
+test('resuming a one-time job during its scheduled request leaves the active run intact', async t => {
+  const { promise, resolve: finish } = Promise.withResolvers();
+  const mf = await runtime({ onFetch: async () => {
+    await promise;
+    return new Response(null, { status: 204 });
+  } });
+  t.after(async () => { finish(); await mf.dispose(); });
+  const api = sessionClient(mf);
+  await api('login', 'POST', { token: owner });
+  await api('settings', 'PUT', { ...(await api('settings')).result, allowlist: [receiver] });
+  const created = await api('jobs', 'POST', configuration('One-time job', Date.now() + 1500));
+  assert.equal(created.status, 201);
+  const { id, revision } = created.result;
+  await eventually(async () => (await api('logs?job=' + id)).result.rows.some(row => row.outcome === 'running'));
+  const resumed = await api('jobs/' + id + '/resume', 'POST');
+  assert.equal(resumed.status, 200);
+  assert.equal(resumed.result.revision, revision);
+  finish();
+  await eventually(async () => (await api('jobs/' + id)).result.state === 'completed');
+  assert.equal((await api('logs?job=' + id)).result.rows.length, 1);
+});
+
+test('runtime blocks private DNS and redirects, redacts credentials, and retries with one idempotency key', async t => {
+  const calls = [];
+  const mf = await runtime({ onFetch: async req => {
+    const path = new URL(req.url).pathname;
+    calls.push({ path, key: req.headers.get('idempotency-key'), auth: req.headers.get('authorization') });
+    if (path === '/redirect') return new Response(null, { status: 302, headers: { location: 'https://blocked.example.com/' } });
+    return calls.filter(call => call.path === '/retry').length === 1 ? new Response('failure', { status: 502 }) : Response.json({ ok: true });
+  } });
+  t.after(() => mf.dispose());
+  const api = sessionClient(mf);
+  await api('login', 'POST', { token: owner });
+  await api('settings', 'PUT', { ...(await api('settings')).result, allowlist: [receiver, 'blocked.example.com'] });
+  const at = Date.now() + 60000;
+  assert.equal((await api('jobs', 'POST', configuration('private literal', at, { url: 'https://127.0.0.1/' }))).status, 400);
+  const blocked = (await api('jobs', 'POST', configuration('private DNS', at, { url: 'https://blocked.example.com/' }))).result;
+  const redirected = (await api('jobs', 'POST', configuration('redirect', at, { url: 'https://' + receiver + '/redirect', follow: true }))).result;
+  const token = 'never-return-this-test-token';
+  const retry = (await api('jobs', 'POST', configuration('retry', at, {
+    url: 'https://' + receiver + '/retry?secret=hidden', retries: 1, delay: 1000,
+    idempotency: true, auth: { type: 'bearer', token }, preview: true,
+  }))).result;
+  assert.doesNotMatch(JSON.stringify((await api('jobs/' + retry.id)).result), /never-return-this-test-token|secret=hidden/);
+  for (const job of [blocked, redirected, retry]) assert.equal((await api('jobs/' + job.id + '/run', 'POST')).status, 202);
+  const rows = await eventually(async () => {
+    const log = (await api('logs')).result.rows;
+    return log.length === 4 && log.every(row => row.finished) && log;
+  });
+  assert.match(rows.find(row => row.job_id === blocked.id).error, /blocked address/);
+  assert.match(rows.find(row => row.job_id === redirected.id).error, /Cross-origin/);
+  assert.equal(rows.find(row => row.job_id === retry.id && row.attempt === 2).outcome, 'success');
+  assert.equal(rows.find(row => row.job_id === retry.id && row.attempt === 2).preview, null);
+  const retries = calls.filter(call => call.path === '/retry');
+  assert.equal(retries.length, 2);
+  assert.equal(retries[0].key, retries[1].key);
+  assert.equal(retries[0].auth, 'Bearer ' + token);
+});
+
+test('recovers an expired claim after restart and prunes expired history', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'recovery-storage-'));
+  let mf = await runtime({ persist });
+  t.after(() => mf?.dispose());
+  const api = sessionClient(mf);
+  await api('login', 'POST', { token: owner });
+  await api('settings', 'PUT', { ...(await api('settings')).result, allowlist: [receiver] });
+  const at = Date.now() + 60000;
+  const job = (await api('jobs', 'POST', configuration('interrupted', at, { retries: 1, delay: 1000 }))).result;
+  await mf.dispose();
+
+  // Recreate the preceding schema and the persisted state expected just after a crash.
+  const db = await openDatabase(persist);
+  try {
+    db.exec('DROP INDEX deliveries_run');
+    db.prepare('DELETE FROM migrations WHERE version = (SELECT MAX(version) FROM migrations)').run();
+    const recent = Date.now() - 60000;
+    const old = Date.now() - 9 * 86400000;
+    db.prepare('INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run('old-run', job.id, job.name, 1, 'manual', old, 'success', old);
+    db.prepare(`INSERT INTO attempts (id, run_id, job_id, job_name, source, scheduled, started, finished, drift, attempt, outcome)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?)`).run('old-attempt', 'old-run', job.id, job.name, 'manual', old, old, old, 'success');
+    db.prepare('INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, NULL)').run('stale-run', job.id, job.name, 1, 'manual', recent, 'queued');
+    db.prepare('INSERT INTO pending VALUES (?, ?, ?, ?, ?)').run('stale-run', recent, 1, 'stale-lease', recent + 45000);
+    db.prepare(`INSERT INTO attempts (id, run_id, job_id, job_name, source, scheduled, started, drift, attempt, outcome)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 0, 1, ?)`).run('stale-attempt', 'stale-run', job.id, job.name, 'manual', recent, recent, 'running');
+    db.prepare("UPDATE settings SET value = '0' WHERE key = 'cleanupAt'").run();
+  } finally { db.close(); }
+  let calls = 0;
+  mf = await runtime({ persist, onFetch: () => {
+    calls++;
+    return new Response(null, { status: 204 });
+  } });
+  const after = sessionClient(mf);
+  await after('login', 'POST', { token: owner });
+  assert.equal((await after('session')).status, 200);
+  const rows = await eventually(async () => {
+    const log = (await after('logs')).result.rows;
+    return log.some(item => item.outcome === 'success' && item.run_id === 'stale-run') && log;
+  });
+  assert.deepEqual(rows.map(row => row.outcome), ['success', 'interrupted']);
+  assert.equal(rows[1].error, 'Execution interrupted. Delivery is unknown.');
+  assert.equal(calls, 1);
+  await mf.dispose();
+  mf = undefined;
+
+  const migrated = await openDatabase(persist);
+  try {
+    const plan = migrated.prepare(`EXPLAIN QUERY PLAN SELECT id FROM runs r WHERE finished < ?
+      AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.run_id = r.id) LIMIT 100`).all(Date.now());
+    assert.ok(plan.some(row => row.detail.includes('deliveries_run')), 'Retention uses the delivery lookup index after restart');
+  } finally { migrated.close(); }
+});
+
+test('timeouts, webhook delivery, recovery events and daily attempt budgets', async t => {
+  const notifications = [];
+  let succeed = false;
+  const mf = await runtime({ onFetch: async req => {
+    if (new URL(req.url).pathname === '/notify') {
+      notifications.push((await req.json()).message);
+      return new Response(null, { status: 204 });
+    }
+    if (!succeed) {
+      await new Promise(done => setTimeout(done, 550));
+      return new Response('slow');
+    }
+    return new Response(null, { status: 204 });
+  } });
+  t.after(() => mf.dispose());
+  const api = sessionClient(mf);
+  await api('login', 'POST', { token: owner });
+  const preferences = { ...(await api('settings')).result, allowlist: [receiver], dailyAttempts: 2 };
+  await api('settings', 'PUT', preferences);
+  const target = (await api('notifications', 'POST', { type: 'webhook', name: 'Test webhook', url: 'https://' + receiver + '/notify' })).result;
+  const job = (await api('jobs', 'POST', { ...configuration('timeout fixture', Date.now() + 60000, { timeout: 150 }),
+    notificationIds: [target.id], events: ['failure', 'recovery'] })).result;
+  assert.equal((await api('jobs/' + job.id + '/run', 'POST')).status, 202);
+  await eventually(async () => {
+    const deliveries = (await api('notifications')).result.deliveries;
+    return deliveries.some(delivery => delivery.event === 'failure' && delivery.finished);
+  });
+  assert.equal((await api('logs')).result.rows[0].error, 'Request timed out');
+  succeed = true;
+  assert.equal((await api('jobs/' + job.id + '/run', 'POST')).status, 202);
+  await eventually(async () => {
+    const deliveries = (await api('notifications')).result.deliveries;
+    return deliveries.some(delivery => delivery.event === 'recovery' && delivery.finished);
+  });
+  assert.deepEqual(notifications, ['timeout fixture failed', 'timeout fixture recovered']);
+  assert.equal(Object.hasOwn((await api('analytics')).result, 'usage'), false);
+  assert.equal((await api('jobs/' + job.id + '/run', 'POST')).status, 202);
+  assert.equal((await api('jobs/' + job.id + '/run', 'POST')).status, 409);
+  assert.equal((await api('logs')).result.rows.length, 2);
+});
+
+test('Wake & Verify retries loading responses and records time to readiness', async t => {
+  let checks = 0;
+  const marker = 'application-readiness-fixture';
+  const mf = await runtime({ onFetch: req => {
+    assert.equal(req.method, 'GET');
+    switch (new URL(req.url).pathname) {
+      case '/health': return new Response(null, { status: 204 });
+      case '/missing': return new Response('Missing', { status: 404 });
+      default:
+        checks++;
+        if (checks === 1) return new Response('<h1>Starting</h1>');
+        if (checks === 2) return new Response('Unavailable', { status: 503 });
+        return new Response('<h1>' + marker + '</h1>');
+    }
+  } });
+  t.after(() => mf.dispose());
+  const api = sessionClient(mf);
+  await api('login', 'POST', { token: owner });
+  await api('settings', 'PUT', { ...(await api('settings')).result, allowlist: [receiver] });
+  const at = Date.now() + 60000;
+  const wake = { readyText: marker };
+  assert.equal((await api('jobs', 'POST', configuration('Invalid method', at, { method: 'POST', wake }))).status, 400);
+  assert.equal((await api('jobs', 'POST', configuration('Missing marker', at, { wake: { readyText: '' } }))).status, 400);
+  const loading = (await api('jobs', 'POST', configuration('Cold app', at, { wake, retries: 2, delay: 1000 }))).result;
+  const health = (await api('jobs', 'POST', configuration('Ready API', at, {
+    url: 'https://' + receiver + '/health', wake: { readyText: null },
+  }))).result;
+  const missing = (await api('jobs', 'POST', configuration('Wrong endpoint', at, {
+    url: 'https://' + receiver + '/missing', wake: { readyText: null },
+  }))).result;
+  const stored = (await api('jobs/' + loading.id)).result;
+  assert.equal(stored.request.wakeCheck, 'text');
+  assert.equal(stored.request.timeout, 20000);
+  assert.doesNotMatch(JSON.stringify(stored), new RegExp(marker));
+  const reveal = 'jobs/' + loading.id + '/ready-text';
+  assert.equal((await sessionClient(mf)(reveal, 'POST')).status, 401);
+  assert.equal((await api(reveal, 'POST', undefined, { 'x-csrf-token': 'invalid' })).status, 403);
+  assert.deepEqual((await api(reveal, 'POST')).result, { readyText: marker });
+  assert.equal((await api('jobs/' + health.id + '/ready-text', 'POST')).status, 404);
+  for (const job of [loading, health, missing]) assert.equal((await api('jobs/' + job.id + '/run', 'POST')).status, 202);
+  const rows = await eventually(async () => {
+    const { rows } = (await api('logs')).result;
+    return rows.length === 5 && rows.every(item => item.finished) && rows;
+  });
+  assert.deepEqual(rows.filter(item => item.job_id === loading.id).map(item => [item.status, item.readiness]),
+    [[200, 'ready'], [503, 'retrying'], [200, 'retrying']]);
+  assert.ok(rows.find(item => item.job_id === loading.id && item.readiness === 'ready').ready_elapsed >= 2000);
+  assert.equal(rows.find(item => item.job_id === health.id).readiness, 'ready');
+  assert.equal(rows.find(item => item.job_id === missing.id).readiness, 'not_ready');
+  assert.equal(checks, 3);
+});
+
+test('Telegram sends to the regular chat, a saved topic, then the regular chat again', async t => {
+  const messages = [];
+  const token = '123456:fixture-notification-token';
+  const chat = '-1001234567890';
+  const mf = await runtime({ onFetch: async req => {
+    const url = new URL(req.url);
+    if (url.hostname !== 'api.telegram.org') return new Response('Failure fixture', { status: 500 });
+    assert.equal(url.pathname, '/bot' + token + '/sendMessage');
+    messages.push(await req.json());
+    return Response.json({ ok: true });
+  } });
+  t.after(() => mf.dispose());
+  const api = sessionClient(mf);
+  await api('login', 'POST', { token: owner });
+  await api('settings', 'PUT', { ...(await api('settings')).result, allowlist: [receiver, 'api.telegram.org'] });
+  const saved = await api('notifications', 'POST', { type: 'telegram', name: 'Telegram alerts', token, chat });
+  assert.equal(saved.status, 201);
+  const { id } = saved.result;
+  assert.equal(saved.result.topicId, null);
+  const schedule = { ...configuration('Telegram probe', Date.now() + 60000), notificationIds: [id], events: ['failure'] };
+  const job = (await api('jobs', 'POST', schedule)).result;
+  async function deliver(expectedCount) {
+    assert.equal((await api('jobs/' + job.id + '/run', 'POST')).status, 202);
+    await eventually(async () => (await api('notifications')).result.deliveries.filter(item => item.finished && !item.error).length === expectedCount);
+  }
+  await deliver(1);
+  assert.equal((await api('notifications/' + id, 'PUT', { topicId: 0 })).status, 400);
+  assert.equal((await api('notifications/' + id, 'PUT', { topicId: 42 })).result.topicId, 42);
+  const targets = (await api('notifications')).result.targets;
+  assert.deepEqual(targets, [{ id, type: 'telegram', name: 'Telegram alerts', topicId: 42 }]);
+  await deliver(2);
+  assert.equal((await api('notifications/' + id, 'PUT', { topicId: null })).result.topicId, null);
+  await deliver(3);
+  assert.deepEqual(messages.map(message => message.chat_id), [chat, chat, chat]);
+  assert.deepEqual(messages.map(message => message.message_thread_id), [undefined, 42, undefined]);
+  assert.equal('message_thread_id' in messages[0], false);
+  assert.equal('message_thread_id' in messages[2], false);
+});
+
+test('random intervals persist each sampled slot and draw again after a scheduled readiness check', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'random-storage-'));
+  let mf = await runtime({ persist, onFetch: () => new Response('App is ready') });
+  t.after(() => mf.dispose());
+  const api = sessionClient(mf);
+  await api('login', 'POST', { token: owner });
+  await api('settings', 'PUT', { ...(await api('settings')).result, allowlist: [receiver] });
+  const schedule = { timezone: zone, start: null, end: null, kind: { type: 'random', minMinutes: 7, maxMinutes: 10 } };
+  assert.equal((await api('preview', 'POST', { ...schedule, kind: { ...schedule.kind, maxMinutes: 6 } })).status, 400);
+  const start = Date.now();
+  const created = await api('jobs', 'POST', { name: 'Random check', schedule, request: {
+    url: 'https://' + receiver, wake: { readyText: 'App is ready' },
+  } });
+  assert.equal(created.status, 201);
+  const { id, next } = created.result;
+  assert.ok(next >= start + 420000 && next <= Date.now() + 600000);
+  const detail = (await api('jobs/' + id)).result;
+  assert.equal(detail.request.wakeCheck, 'text');
+  assert.deepEqual((await api('preview', 'POST', { ...schedule, job: id })).result.next, [next]);
+  const updated = await api('jobs/' + id, 'PUT', { ...detail, name: 'Updated random check', request: undefined });
+  assert.equal(updated.result.next, next);
+  assert.equal((await api('jobs/' + id + '/resume', 'POST')).result.next, next);
+  assert.equal((await api('jobs/' + id + '/run', 'POST')).status, 202);
+  await eventually(async () => (await api('logs?job=' + id)).result.rows.some(row => row.readiness === 'ready'));
+  assert.equal((await api('jobs/' + id)).result.next, next);
+  await mf.dispose();
+
+  // Move the persisted due time forward to exercise a real alarm without waiting seven minutes.
+  const db = await openDatabase(persist);
+  const due = Date.now() - 100;
+  try { db.prepare('UPDATE jobs SET next = ? WHERE id = ?').run(due, id); }
+  finally { db.close(); }
+  mf = await runtime({ persist, onFetch: () => new Response('App is ready') });
+  const restarted = sessionClient(mf);
+  await restarted('login', 'POST', { token: owner });
+  await restarted('session');
+  const attempt = await eventually(async () => (await restarted('logs?job=' + id)).result.rows
+    .find(row => row.source === 'scheduled' && row.readiness === 'ready'));
+  const following = (await restarted('jobs/' + id)).result.next;
+  assert.equal(attempt.scheduled, due);
+  assert.ok([7, 8, 9, 10].includes((following - attempt.finished) / 60000));
+});
+
+test('jobs use default notifications, override them, or turn delivery off', async t => {
+  const deliveries = [];
+  const mf = await runtime({ onFetch: async req => {
+    const path = new URL(req.url).pathname;
+    if (req.method === 'POST') {
+      deliveries.push({ path, message: (await req.json()).message });
+      return new Response(null, { status: 204 });
+    }
+    return new Response('Failure fixture', { status: 500 });
+  } });
+  t.after(() => mf.dispose());
+  const api = sessionClient(mf);
+  await api('login', 'POST', { token: owner });
+  await api('settings', 'PUT', { ...(await api('settings')).result, allowlist: [receiver] });
+  const at = Date.now() + 60000;
+  const fallback = (await api('notifications', 'POST', {
+    type: 'webhook', name: 'Default alerts', url: 'https://' + receiver + '/defaults',
+  })).result.id;
+  const dedicated = (await api('notifications', 'POST', {
+    type: 'webhook', name: 'Dedicated alerts', url: 'https://' + receiver + '/dedicated',
+  })).result.id;
+  const policy = { notificationIds: [fallback], events: ['failure'], threshold: 2 };
+  assert.equal((await api('notifications/defaults', 'PUT', { ...policy, notificationIds: ['missing'] })).status, 400);
+  assert.deepEqual((await api('notifications/defaults', 'PUT', policy)).result, policy);
+  const prefs = (await api('notifications')).result.defaults;
+  assert.deepEqual(prefs, policy);
+
+  const jobs = [
+    { ...configuration('Default job', at), notificationMode: 'default' },
+    { ...configuration('Custom job', at), notificationMode: 'custom', notificationIds: [dedicated], events: ['failure'] },
+    { ...configuration('Quiet job', at), notificationMode: 'off', notificationIds: [dedicated], events: ['failure'] },
+    { ...configuration('Old client job', at), notificationIds: [dedicated], events: ['failure'] },
+  ];
+  for (const input of jobs) {
+    const saved = await api('jobs', 'POST', input);
+    assert.equal(saved.status, 201);
+    assert.equal(saved.result.notificationMode, input.notificationMode ?? 'custom');
+    assert.equal((await api('jobs/' + saved.result.id + '/run', 'POST')).status, 202);
+  }
+  await eventually(async () => {
+    const logs = (await api('logs')).result.rows;
+    const outbox = (await api('notifications')).result.deliveries;
+    return logs.length === 4 && logs.every(item => item.finished) && outbox.length === 3 && outbox.every(item => item.finished);
+  });
+  assert.deepEqual(deliveries.map(item => item.path + ': ' + item.message).sort(), [
+    '/dedicated: Custom job failed (HTTP 500)',
+    '/dedicated: Old client job failed (HTTP 500)',
+    '/defaults: Default job failed (HTTP 500)',
+  ]);
+  assert.equal((await api('notifications/' + fallback, 'DELETE')).status, 200);
+  assert.deepEqual((await api('notifications')).result.defaults.notificationIds, []);
+});

@@ -1,0 +1,332 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import { CalendarClock, ChevronLeft, LoaderCircle, Save } from '@lucide/svelte';
+  import { api, localTime, message, parseLocal, when } from './client';
+  import NotificationFields from './NotificationFields.svelte';
+  import { defaultRequest, methods, wakeDefaults, type Assertion, type Job, type JobInput, type Notification, type NotificationPolicy, type RequestConfig, type Schedule, type Settings } from './model';
+
+  let { job, settings, targets, defaults, saved, back }: {
+    job?: Job; settings: Settings; targets: Notification[]; saved: (job: Job) => void; back: string;
+    defaults: NotificationPolicy;
+  } = $props();
+
+  function initial() {
+    const zone = job?.schedule.timezone ?? settings.timezone;
+    const kind = job?.schedule.kind;
+    const minimum = Math.max(7, settings.minInterval);
+    const policy: NotificationPolicy = {
+      notificationIds: [...job?.notificationIds ?? []],
+      events: job && (job.notificationMode === 'custom' || job.events.length) ? [...job.events] : ['failure'],
+      threshold: job?.threshold ?? 3,
+    };
+    return { zone, kind: kind?.type ?? 'interval', name: job?.name ?? '', description: job?.description ?? '',
+      tags: job?.tags.join(', ') ?? '', interval: kind?.type === 'interval' ? kind.minutes : 5,
+      minMinutes: kind?.type === 'random' ? kind.minMinutes : minimum,
+      maxMinutes: kind?.type === 'random' ? kind.maxMinutes : Math.max(10, minimum),
+      cron: kind?.type === 'cron' ? kind.expression : '0 9 * * *', start: localTime(job?.schedule.start ?? null, zone),
+      end: localTime(job?.schedule.end ?? null, zone), once: localTime(kind?.type === 'once' ? kind.at : null, zone),
+      enabled: job?.enabled ?? true, missed: job?.missed ?? 'skip',
+      notificationMode: job?.notificationMode ?? 'default', policy };
+  }
+  let form = $state(initial());
+  function initialRequest(): RequestConfig {
+    if (!job) return structuredClone(defaultRequest);
+    const { method, timeout, follow, expected, retries, delay, exponential, idempotency, preview } = job.request;
+    return { ...structuredClone(defaultRequest), method, timeout: timeout ?? 10000, follow: follow ?? false,
+      expected: expected ?? defaultRequest.expected, retries: retries ?? 0, delay: delay ?? 30000,
+      exponential: exponential ?? true, idempotency: idempotency ?? false, preview: preview ?? false };
+  }
+  let request = $state(initialRequest());
+  function savedCheck() { return job?.request.wakeCheck ?? ''; }
+  let wakeCheck = $state<'' | 'text' | 'status'>(savedCheck());
+  let readyText = $state('');
+  let savedReadyText = $state<string | null>(null);
+  let loadingReadyText = $state(false);
+  let url = $state('');
+  let headers = $state('');
+  let params = $state('');
+  let rules = $state('');
+  let unit = $state(1);
+  let replaceHeaders = $state(false);
+  let replaceQuery = $state(false);
+  let replaceBody = $state(false);
+  let replaceAuth = $state(false);
+  let replaceRules = $state(false);
+  let editingRequest = $state(false);
+  let issue = $state('');
+  let previewIssue = $state('');
+  type SchedulePreview = { next: number[]; description: string };
+  let preview = $state<(SchedulePreview & { zone: string; random: boolean })>();
+  let waiting = $state(false);
+  let previewing = $state(false);
+  let formReady = $state(false);
+
+  function readSchedule(): Schedule {
+    const zone = form.zone.trim();
+    function date(value: string, old: number | null | undefined) {
+      const parsed = parseLocal(value, zone);
+      if (parsed != null && old != null && job?.schedule.timezone === zone &&
+          localTime(parsed, zone) === localTime(old, zone)) return old;
+      return parsed;
+    }
+    return { timezone: zone, start: date(form.start, job?.schedule.start), end: date(form.end, job?.schedule.end),
+      kind: form.kind === 'interval' ? { type: 'interval', minutes: form.interval * unit, anchor: 0 } :
+        form.kind === 'random' ? { type: 'random', minMinutes: form.minMinutes, maxMinutes: form.maxMinutes } :
+        form.kind === 'cron' ? { type: 'cron', expression: form.cron } :
+        { type: 'once', at: date(form.once, job?.schedule.kind.type === 'once' ? job.schedule.kind.at : null)
+          ?? (() => { throw new Error('Set the one-time execution date'); })() } };
+  }
+  let previewKey = $derived([form.zone, form.start, form.end, form.kind, form.interval, unit,
+    form.minMinutes, form.maxMinutes, form.cron, form.once].join('|'));
+  let mounted = false;
+  onMount(() => {
+    formReady = true;
+    mounted = true;
+    return () => { mounted = false; };
+  });
+  $effect(() => {
+    if (!formReady || !previewKey) return;
+    const request = new AbortController();
+    previewing = true;
+    previewIssue = '';
+    const timer = setTimeout(() => void showPreview(request.signal), 350);
+    return () => { clearTimeout(timer); request.abort(); };
+  });
+  async function showPreview(signal: AbortSignal) {
+    try {
+      const schedule = readSchedule();
+      const data = await api<SchedulePreview>('preview', 'POST', { ...schedule, job: job?.id }, signal);
+      if (!signal.aborted) preview = { ...data, zone: schedule.timezone, random: schedule.kind.type === 'random' };
+    } catch (error) {
+      if (!signal.aborted) { previewIssue = message(error); preview = undefined; }
+    } finally { if (!signal.aborted) previewing = false; }
+  }
+  function pairs(text: string, separator: string, label: string): [string, string][] {
+    return text.split('\n').filter(line => line.trim()).map(line => {
+      const index = line.indexOf(separator);
+      if (index < 1) throw new Error(label + ' needs a name and value on each line');
+      return [line.slice(0, index).trim(), line.slice(index + 1).trim()];
+    });
+  }
+  function selectCheck(event: Event) {
+    const selected = (event.currentTarget as HTMLSelectElement).value as typeof wakeCheck;
+    if (!wakeCheck && selected) Object.assign(request, wakeDefaults);
+    wakeCheck = selected;
+  }
+  function goToSection(id: string) {
+    const section = document.getElementById(id);
+    section?.focus({ preventScroll: true });
+    section?.scrollIntoView({ block: 'start' });
+  }
+  async function toggleSavedText() {
+    if (savedReadyText !== null) {
+      savedReadyText = null;
+      return;
+    }
+    if (!job) return;
+    loadingReadyText = true;
+    issue = '';
+    try {
+      savedReadyText = (await api<{ readyText: string }>('jobs/' + job.id + '/ready-text', 'POST')).readyText;
+    } catch (error) { issue = message(error); }
+    finally { loadingReadyText = false; }
+  }
+  async function save(event: SubmitEvent) {
+    event.preventDefault();
+    if (waiting) return;
+    waiting = true;
+    issue = '';
+    try {
+      const draft: JobInput = { name: form.name, description: form.description, tags: form.tags.split(',').map(tag => tag.trim()).filter(Boolean),
+        enabled: form.enabled, schedule: readSchedule(), missed: form.missed, revision: job?.revision,
+        notificationMode: form.notificationMode, ...$state.snapshot(form.policy) };
+      if (!job || editingRequest) {
+        const { method, timeout, follow, expected, retries, delay, exponential, idempotency, preview } = request;
+        draft.request = { method, timeout, follow, expected, retries, delay, exponential, idempotency, preview };
+        if (wakeCheck) {
+          draft.request.method = 'GET';
+          draft.request.body = { type: 'none', value: '' };
+          if (wakeCheck === 'status') draft.request.wake = { readyText: null };
+          else if (readyText.trim()) draft.request.wake = { readyText: readyText.trim() };
+          else if (savedCheck() !== 'text') throw new Error('Enter the text that signals readiness');
+        } else {
+          draft.request.wake = null;
+          if (!job || replaceBody) draft.request.body = $state.snapshot(request.body);
+          if (!job || replaceRules) draft.request.assertions = rules.trim() ? JSON.parse(rules) as Assertion[] : [];
+        }
+        if (!job || url.trim()) draft.request.url = url.trim();
+        if (!job || replaceHeaders) draft.request.headers = pairs(headers, ':', 'Header');
+        if (!job || replaceQuery) draft.request.query = pairs(params, '=', 'Query parameter');
+        if (!job || replaceAuth) draft.request.auth = $state.snapshot(request.auth);
+      }
+      const result = await api<Job>(job ? 'jobs/' + job.id : 'jobs', job ? 'PUT' : 'POST', draft);
+      if (mounted) saved(result);
+    } catch (error) { issue = message(error); }
+    finally { waiting = false; }
+  }
+</script>
+
+<a class="back" href={back}><ChevronLeft size={16}/> {job ? 'Job details' : 'Jobs'}</a>
+<header class="page-head"><h1>{job ? 'Edit job' : 'Create job'}</h1></header>
+<nav class="editor-nav" aria-label="Job editor sections">
+  <button type="button" onclick={() => goToSection('job-basics')}>Details</button>
+  <button type="button" onclick={() => goToSection('job-request')}>Request</button>
+  <button type="button" onclick={() => goToSection('job-schedule')}>Schedule</button>
+  <button type="button" onclick={() => goToSection('job-notifications')}>Notifications</button>
+</nav>
+<form onsubmit={save} class="editor">
+  {#if issue}<p class="error" role="alert">{issue}</p>{/if}
+  <section id="job-basics" class="panel section editor-section" tabindex="-1">
+    <h2>Job details</h2>
+    <div class="fields">
+      <label>Name<input bind:value={form.name} maxlength="100" required placeholder="Sync inventory"/></label>
+      <label>Tags<input bind:value={form.tags} placeholder="inventory, daily"/></label>
+      <label class="wide">Description<textarea bind:value={form.description} rows="2" maxlength="1000"></textarea></label>
+    </div>
+    <label class="check"><input type="checkbox" bind:checked={form.enabled}/> Enable schedule</label>
+  </section>
+
+  <section id="job-request" class="panel section editor-section" tabindex="-1">
+    <div class="section-heading"><h2>HTTP request</h2>
+      {#if job}<label class="check"><input type="checkbox" bind:checked={editingRequest}/> Edit request</label>{/if}
+    </div>
+    {#if job && !editingRequest}
+      <p class="mono">{job.request.method} · {job.request.origin}{job.request.wakeCheck ? ' · Wake & Verify' : ''}</p>
+      {#if job.request.wakeCheck === 'text'}<p class="help">Saved ready-text check is active.</p>{/if}
+    {:else}
+      <label>Request mode<select value={wakeCheck} onchange={selectCheck}>
+        <option value="">HTTP request</option><option value="text">Wake &amp; Verify — ready text</option>
+        <option value="status">Wake &amp; Verify — health endpoint</option>
+      </select></label>
+      <div class="request-line">
+        <label>Method
+          {#if wakeCheck}<input value="GET" readonly/>
+          {:else}<select bind:value={request.method}>{#each methods as method}<option>{method}</option>{/each}</select>{/if}
+        </label>
+        <label>Request URL<input type="url" bind:value={url} required={!job} placeholder={job ? job.request.origin + ' (keep saved URL)' : 'https://api.example.com/task'}/></label>
+      </div>
+      {#if wakeCheck === 'text'}
+        <label>Ready text<input bind:value={readyText} maxlength="1024" required={savedCheck() !== 'text'}
+          placeholder={savedCheck() === 'text' ? 'Leave blank to keep saved text' : 'status: ready'}/>
+          <small>{savedCheck() === 'text' ? 'Saved text is active. Leave blank to keep it, or enter replacement text.' :
+            'Use text in the server response that only appears once the app is ready.'}</small>
+        </label>
+        {#if savedCheck() === 'text'}
+          <div class="actions">
+            <button type="button" aria-expanded={savedReadyText !== null} disabled={loadingReadyText} onclick={toggleSavedText}>
+              {loadingReadyText ? 'Loading saved text…' : savedReadyText === null ? 'Show saved text' : 'Hide saved text'}
+            </button>
+          </div>
+          {#if savedReadyText !== null}<pre aria-label="Saved ready text">{savedReadyText}</pre>{/if}
+        {/if}
+      {:else if wakeCheck === 'status'}
+        <p class="help">Use a health URL that returns a 2xx status only when the app is ready.</p>
+      {/if}
+      <p class="help">Approve the destination hostname in <a href="/settings">Settings</a> before saving.</p>
+      <details open={!job}>
+        <summary>{wakeCheck ? 'Headers and query' : 'Headers, query and body'}</summary>
+        <div class="fields">
+          {#if job}<label class="check"><input bind:checked={replaceHeaders} type="checkbox"/> Replace headers</label><label class="check"><input bind:checked={replaceQuery} type="checkbox"/> Replace query parameters</label>{/if}
+          {#if !job || replaceHeaders}<label>Headers<textarea bind:value={headers} rows="3" placeholder="Accept: application/json"></textarea><small>One name: value per line</small></label>{/if}
+          {#if !job || replaceQuery}<label>Query parameters<textarea bind:value={params} rows="3" placeholder="limit=20"></textarea><small>One name=value per line</small></label>{/if}
+        </div>
+        {#if !wakeCheck && job}<label class="check"><input bind:checked={replaceBody} type="checkbox"/> Replace body</label>{/if}
+        {#if !wakeCheck && (!job || replaceBody)}
+          <div class="fields">
+            <label>Body type<select bind:value={request.body.type}><option value="none">None</option><option value="json">JSON</option><option value="text">Plain text</option><option value="form">Form encoded</option></select></label>
+            {#if request.body.type !== 'none'}<label>Body<textarea bind:value={request.body.value} rows="4" placeholder={request.body.type === 'form' ? 'key=value&enabled=true' : ''}></textarea></label>{/if}
+          </div>
+        {/if}
+      </details>
+      <details>
+        <summary>Authentication</summary>
+        {#if job}<label class="check"><input bind:checked={replaceAuth} type="checkbox"/> {job.request.hasAuth ? 'Replace or clear saved authentication' : 'Add authentication'}</label>{/if}
+        {#if !job || replaceAuth}
+          <div class="fields">
+            <label>Authentication type<select bind:value={request.auth.type}><option value="none">None</option><option value="bearer">Bearer token</option><option value="basic">Basic authentication</option></select></label>
+            {#if request.auth.type === 'bearer'}<label>Bearer token<input type="password" autocomplete="off" bind:value={request.auth.token} required/></label>{/if}
+            {#if request.auth.type === 'basic'}
+              <label>Username<input bind:value={request.auth.username} autocomplete="off" required/></label>
+              <label>Password<input type="password" autocomplete="off" bind:value={request.auth.password}/></label>
+            {/if}
+          </div>
+        {/if}
+      </details>
+      <details open={!!wakeCheck}>
+        <summary>{wakeCheck ? 'Timeout and cold-start retries' : 'Timeout, retries and assertions'}</summary>
+        <div class="fields">
+          <label>Timeout (ms)<input type="number" min="100" max="30000" bind:value={request.timeout} required/></label>
+          {#if !wakeCheck}<label>Expected statuses<input bind:value={request.expected} placeholder="200-299, 404" required/></label>{/if}
+          <label>Retry count<input type="number" min="0" max="3" bind:value={request.retries} required/></label>
+          <label>Retry delay (ms)<input type="number" min="1000" max="3600000" bind:value={request.delay} required/></label>
+        </div>
+        <label class="check"><input type="checkbox" bind:checked={request.exponential}/> Exponential backoff</label>
+        <label class="check"><input type="checkbox" bind:checked={request.follow}/> Follow same-origin redirects</label>
+        <label class="check"><input type="checkbox" bind:checked={request.idempotency}/> Send Idempotency-Key</label>
+        <label class="check"><input type="checkbox" bind:checked={request.preview}/> Store a redacted response preview for credential-free requests</label>
+        {#if !wakeCheck && job}<label class="check"><input bind:checked={replaceRules} type="checkbox"/> Replace assertions</label>{/if}
+        {#if !wakeCheck && (!job || replaceRules)}
+          <label>Assertions (JSON)<textarea rows="3" bind:value={rules} placeholder={'[{"type":"equals","pointer":"/ok","value":true}]'}></textarea><small>Use contains with text, exists with pointer, or equals with pointer and value.</small></label>
+        {/if}
+      </details>
+    {/if}
+  </section>
+
+  <section id="job-schedule" class="panel section editor-section" tabindex="-1">
+    <h2>Schedule</h2>
+    <div class="fields">
+      <label>Schedule type<select bind:value={form.kind}><option value="interval">Fixed interval</option><option value="random">Random interval</option><option value="cron">Cron expression</option><option value="once">One-time run</option></select></label>
+      <label>Timezone<input bind:value={form.zone} list="timezones" required/></label>
+      <datalist id="timezones">{#each [...new Set(['Asia/Kolkata', 'UTC', ...Intl.supportedValuesOf('timeZone')])] as zone}<option value={zone}></option>{/each}</datalist>
+      {#if form.kind === 'interval'}
+        <label>Interval<input type="number" min="1" max="525600" bind:value={form.interval} required/></label>
+        <label>Unit<select bind:value={unit}><option value={1}>Minutes</option><option value={60}>Hours</option><option value={1440}>Days</option></select></label>
+      {:else if form.kind === 'random'}
+        <label>Minimum delay (minutes)<input type="number" min={settings.minInterval} max="525600" bind:value={form.minMinutes} required/></label>
+        <label>Maximum delay (minutes)<input type="number" min={form.minMinutes} max="525600" bind:value={form.maxMinutes} required/></label>
+      {:else if form.kind === 'cron'}
+        <label class="wide">Cron expression<input class="mono" bind:value={form.cron} maxlength="120" required/><small>Minute, hour, day of month, month, day of week</small></label>
+      {:else}
+        <label class="wide">Run at ({form.zone})<input type="datetime-local" step="1" bind:value={form.once} required/></label>
+      {/if}
+      <label>Start ({form.zone})<input type="datetime-local" step="1" bind:value={form.start}/></label>
+      <label>Expires ({form.zone})<input type="datetime-local" step="1" bind:value={form.end}/></label>
+      <label>Missed executions<select bind:value={form.missed}><option value="skip">Skip missed runs</option><option value="latest">Run latest missed occurrence</option></select></label>
+    </div>
+    <div class="preview" aria-live="polite">
+      <h3><CalendarClock size={17}/> Upcoming runs</h3>
+      {#if !preview && !previewIssue}<p class="inline-progress"><LoaderCircle size={15} class="spin"/> Calculating schedule…</p>
+      {:else if previewIssue}<p>{previewIssue}</p>
+      {:else if preview}
+        <p>{preview.description}</p>
+        {#if preview.next.length}<ol>{#each preview.next as time}<li>{when(time, preview.zone)}</li>{/each}</ol>{/if}
+        {#if preview.random}<p>CronCoil picks and saves the next delay after each scheduled run.</p>
+        {:else if !preview.next.length}<p>No upcoming occurrences.</p>{/if}
+        {#if previewing}<small class="inline-progress"><LoaderCircle size={14} class="spin"/> Updating preview…</small>{/if}
+      {/if}
+    </div>
+  </section>
+
+  <section id="job-notifications" class="panel section editor-section" tabindex="-1">
+    <h2>Notifications</h2>
+    <label>Notification policy<select bind:value={form.notificationMode}>
+      <option value="default">Use default settings</option>
+      <option value="custom">Customize for this job</option>
+      <option value="off">Turn off for this job</option>
+    </select></label>
+    {#if form.notificationMode === 'default'}
+      <p class="help">
+        {#if defaults.notificationIds.length && defaults.events.length}
+          Default destinations: {targets.filter(target => defaults.notificationIds.includes(target.id)).map(target => target.name).join(', ')}.
+        {:else}
+          Default delivery is off.
+        {/if}
+        <a href="/settings">Manage defaults in Settings</a>
+      </p>
+    {:else if form.notificationMode === 'custom'}
+      <NotificationFields bind:policy={form.policy} {targets}/>
+      <a class="help" href="/settings">Manage notification destinations</a>
+    {/if}
+  </section>
+  <div class="form-actions"><a class="button" href={back}>Cancel</a><button class="primary" disabled={waiting}>{#if waiting}<LoaderCircle size={16} class="spin"/>{:else}<Save size={16}/>{/if} {waiting ? 'Saving…' : 'Save job'}</button></div>
+</form>
