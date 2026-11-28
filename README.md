@@ -11,7 +11,7 @@ CronCoil is a private HTTP scheduler and uptime monitor for one owner. Give a jo
 
 Open **Deploy your own** on the project site. Generate an owner token and an encryption key, then save both somewhere private. The helper generates the values in your browser and opens Cloudflare with only the public repository URL. [Deploy your own](https://0xarchit.github.io/CronCoil/#deploy)
 
-Select **Deploy to Cloudflare** and complete the setup in your Cloudflare account. Cloudflare creates a copy of the project in your GitHub account and prompts for the Worker secret names from [`.dev.vars.example`](.dev.vars.example). Paste the generated values into those prompts. In the dashboard, these belong under the Worker's **Variables and Secrets**, where the running Worker can read them. [Cloudflare deploy buttons](https://developers.cloudflare.com/workers/platform/deploy-buttons/)
+Select **Deploy to Cloudflare** and complete the setup in your Cloudflare account. Cloudflare creates a copy of the project in your GitHub account and reads the secret names from [`.dev.vars.example`](.dev.vars.example). Paste the two generated values into the blank secret fields. In the dashboard, these belong under the Worker's **Variables and Secrets**, where the running Worker can read them. [Cloudflare deploy buttons](https://developers.cloudflare.com/workers/platform/deploy-buttons/)
 
 Keep the detected build command (`npm run build`) and deploy command (`npm run deploy`). Cloudflare builds the TypeScript Worker and Svelte dashboard from the npm project. The hosted flow runs the build and deployment in your Cloudflare account.
 
@@ -44,6 +44,12 @@ If you downloaded `croncoil.env` from the site, you can pass that filename to `-
 Keep the production encryption key in a secure backup. Keep the same `CRONCOIL_ENCRYPTION_KEY` in `.env` for upgrades that use `--secrets-file`, or use `npm run deploy` to retain the existing configured secrets. A different key makes existing encrypted requests and destinations unreadable. To rotate access, replace the owner token in Worker secrets. That invalidates existing sessions.
 
 Keep the Worker name and scheduler identity when updating an installation. Deploying under a new name starts a separate scheduler with its own SQLite database. Moving existing jobs and history requires a data migration.
+
+### Update an installation created with the deploy button
+
+Cloudflare watches the production branch of the repo it imported into your account. Bring upstream CronCoil changes into that repo on an update branch and review them before merging. For an import with independent Git history, fetch the [upstream repository](https://github.com/0xarchit/CronCoil) and cherry-pick the commits you want in order. Merging into your production branch redeploys the linked Worker. [Cloudflare build branches](https://developers.cloudflare.com/workers/ci-cd/builds/build-branches/)
+
+If CronCoil publishes an update workflow, owners of existing imports will need to install it once in their own repo. Keep your Worker name, scheduler identity, and encryption key during updates to preserve jobs and stored credentials.
 
 ### Confirm the first run
 

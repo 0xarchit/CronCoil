@@ -3,6 +3,16 @@
   "license": "AGPL-3.0-only",
   "private": true,
   "type": "module",
+  "cloudflare": {
+    "bindings": {
+      "CRONCOIL_OWNER_TOKEN": {
+        "description": "Paste the owner token from **Generate secrets** on the CronCoil deployment page. Use this token to sign in."
+      },
+      "CRONCOIL_ENCRYPTION_KEY": {
+        "description": "Paste the encryption key from **Generate secrets** and keep a private backup for future updates."
+      }
+    }
+  },
   "scripts": {
     "dev": "npm run build && wrangler dev",
     "build": "vite build",

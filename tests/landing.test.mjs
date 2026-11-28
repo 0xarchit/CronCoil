@@ -1,15 +1,25 @@
 import assert from 'node:assert/strict';
-import { mkdtemp } from 'node:fs/promises';
+import { mkdtemp, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
 import { test } from 'node:test';
+import { parseEnv } from 'node:util';
 import { chromium } from 'playwright-core';
 import { cloudflareDeployUrl, dotenv, generateSecrets, normalizeRepository } from '../site/setup.mjs';
 import { buildSite } from '../scripts/build-site.mjs';
 import { createSiteServer } from '../scripts/serve-site.mjs';
 
 const source = 'https://github.com/example/croncoil';
+
+test('Cloudflare deploy template declares every required secret with a blank value', async () => {
+  const [example, config] = await Promise.all([
+    readFile(new URL('../.dev.vars.example', import.meta.url), 'utf8'),
+    readFile(new URL('../wrangler.jsonc', import.meta.url), 'utf8'),
+  ]);
+  const names = JSON.parse(config).secrets.required;
+  assert.deepEqual({ ...parseEnv(example) }, Object.fromEntries(names.map(name => [name, ''])));
+});
 
 test('deploy setup accepts repository roots and builds a link containing only the repository', () => {
   assert.equal(normalizeRepository(source + '.git/'), source);
