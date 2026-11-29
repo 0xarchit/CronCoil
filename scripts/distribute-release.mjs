@@ -162,27 +162,38 @@ export async function proposeRelease({ cwd, remote, base, commit, version, auth,
   pushRelease(cwd, remote, base, commit, version, auth);
   await request(pulls, token, { body: {
     head, base: 'main', title: 'Update CronCoil to v' + version,
-    body: 'Review the merged changes and wait for the installation checks to pass before merging. Production deploys from main.',
+    body: [
+      'Review the merged changes and wait for **Check CronCoil** in GitHub Actions to pass before merging. Cloudflare deploys from `main`.',
+      'If GitHub Actions has no checks or Cloudflare reports a missing `previews` block, follow the [installation update setup](https://github.com/0xarchit/CronCoil#update-an-installation-created-with-the-deploy-button).',
+    ].join('\n\n'),
   } });
   return 'updated';
 }
 
-async function main() {
-  const { CRONCOIL_UPDATER_APP_ID: id, CRONCOIL_UPDATER_APP_PRIVATE_KEY: privateKey,
-    GITHUB_TOKEN: gitHubToken, RELEASE_TAG: tag, RELEASE_SHA: sha } = process.env;
-  if (!/^\d+$/.test(id ?? '') || !privateKey || !gitHubToken) throw new Error('The maintainer updater needs its GitHub App ID and private key.');
+export function selectPublishedRelease(release, requestedTag) {
+  const { tag_name: tag, draft, prerelease } = release;
+  if (draft || prerelease || (requestedTag && tag !== requestedTag)) return null;
   if (!tag?.startsWith('v')) throw new Error('Expected a published vMAJOR.MINOR.PATCH release.');
   const version = tag.slice(1);
   versionParts(version);
+  return { tag, version };
+}
+
+async function main() {
+  const { CRONCOIL_UPDATER_APP_ID: id, CRONCOIL_UPDATER_APP_PRIVATE_KEY: privateKey,
+    GITHUB_TOKEN: gitHubToken, RELEASE_TAG: requestedTag, RELEASE_SHA: sha } = process.env;
+  if (!/^\d+$/.test(id ?? '') || !privateKey || !gitHubToken) throw new Error('The maintainer updater needs its GitHub App ID and private key.');
+  if (Boolean(requestedTag) !== Boolean(sha)) throw new Error('A release event must provide both a tag and commit.');
   const request = githubClient();
-  const release = await request(`/repos/${upstream}/releases/latest`, gitHubToken);
-  if (release.tag_name !== tag || release.draft || release.prerelease) {
+  const release = selectPublishedRelease(await request(`/repos/${upstream}/releases/latest`, gitHubToken), requestedTag);
+  if (!release) {
     console.log('Only the current published stable release is distributed.');
     return;
   }
+  const { tag, version } = release;
   const cwd = process.cwd();
   const target = git(cwd, ['rev-parse', `refs/tags/${tag}^{commit}`]).toString().trim();
-  if (target !== sha || readRelease(cwd, target) !== version) throw new Error('Release tag, workflow commit, and version must agree.');
+  if ((sha && target !== sha) || readRelease(cwd, target) !== version) throw new Error('Release tag, workflow commit, and version must agree.');
   const jwt = () => appJwt(id, privateKey);
   const result = await distributeRelease({ request, jwt, version, updateRepository: updater(cwd, target, version, request, jwt) });
   // Upstream Actions logs are public. Never print installation identities or raw Git errors from them.

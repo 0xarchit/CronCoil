@@ -49,9 +49,13 @@ Keep the Worker name and scheduler identity when updating an installation. Deplo
 
 Update proposals are off by default. After deploying, open **Enable update proposals** on the project site. On GitHub, choose **Only select repositories** and select your private CronCoil repo. The app needs Contents and Pull requests write access. If you installed the app before it opened pull requests, approve the new permission in GitHub.
 
-Keep `main` as GitHub's default branch and Cloudflare's production branch. Enable GitHub Actions and verify that the installation's **Check CronCoil** workflow runs on pull requests. Where branch protection is available, require the **app** check and an up-to-date branch before merging. Each stable release can open a pull request. Review the changes and merge after the checks on the merged code pass. Cloudflare deploys from `main`. Remove the app's repository access to stop receiving proposals. [Enable update proposals](https://0xarchit.github.io/CronCoil/#automatic-updates) · [Cloudflare build branches](https://developers.cloudflare.com/workers/ci-cd/builds/build-branches/)
+Keep `main` as GitHub's default branch and Cloudflare's production branch. In the Worker's Cloudflare dashboard, go to **Settings → Build → Branch control** and turn off **Enable Preview Builds**. The standard CronCoil configuration deploys a production Worker. Cloudflare branch previews require separate configuration and an isolated scheduler. [Cloudflare build branches](https://developers.cloudflare.com/workers/ci-cd/builds/build-branches/)
 
-The updater preserves compatible local edits and skips the installation if a release conflicts or changes its Worker identity. It updates installations created from a versioned release and respects branch protection. To update manually, apply the desired upstream commits on an update branch and merge after reviewing them. Keep your Worker name, scheduler identity, and encryption key to preserve jobs, history, and encrypted credentials.
+Enable GitHub Actions in the installation repository. If the Cloudflare import omitted `.github/workflows/check.yml`, copy the [Check CronCoil workflow](.github/workflows/check.yml) to that path in your installation's `main` branch. Verify that it runs on pull requests. Where branch protection is available, require its **app** check and an up-to-date branch before merging.
+
+Each stable release can open a pull request. Review the changes and merge after the GitHub checks on the merged code pass. Cloudflare deploys from `main`. Remove the app's repository access to stop receiving proposals. [Enable update proposals](https://0xarchit.github.io/CronCoil/#automatic-updates)
+
+The updater preserves compatible local edits and skips the installation if a release conflicts or changes its Worker identity. It recognizes unchanged source snapshots imported from upstream between releases and respects branch protection. The maintainer can run **Distribute CronCoil release** again from upstream `main` to catch up on the latest published release. To update manually, apply the desired upstream commits on an update branch and merge after reviewing them. Keep your Worker name, scheduler identity, and encryption key to preserve jobs, history, and encrypted credentials.
 
 ### Confirm the first run
 
@@ -134,6 +138,7 @@ The default installation allows 100 configured jobs, five concurrent requests, 4
 | The Cloudflare build fails | Check the build log for the Node.js version and npm dependency installation. Run `npm ci` and `npm test` locally to reproduce the build. |
 | The Worker opens but sign-in fails | Check both required secrets on the running Worker. The owner token must match this installation, and the encryption key must contain 32 bytes encoded as Base64. |
 | Previously saved requests fail to decrypt after an update | Restore the original `CRONCOIL_ENCRYPTION_KEY` from your secure backup. |
+| A release pull request fails with a missing `previews` block | Disable **Enable Preview Builds** in the Worker's **Settings → Build → Branch control**. Use **Check CronCoil** in GitHub Actions to validate the pull request. |
 | An approved endpoint is blocked | Confirm that its exact hostname is listed, it resolves to public addresses, and any redirects stay on the same HTTPS origin. |
 
 ## Contributing

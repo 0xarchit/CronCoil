@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from 'node:util';
 export const upstream = '0xarchit/CronCoil';
 export const releaseFile = 'croncoil-release.json';
 const stable = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
+const sourcePaths = ['.', ':(exclude).github/workflows/**', ':(exclude)wrangler.jsonc'];
 
 export function versionParts(version) {
   const match = typeof version === 'string' && stable.exec(version);
@@ -72,6 +73,27 @@ function mergeWrangler(cwd, base, from, to, index) {
   gitText(cwd, ['update-index', '--cacheinfo', `100644,${blob},${file}`], index);
 }
 
+function matchingImport(cwd, base, from, target, installed) {
+  // The deploy button can import main between release tags and give it independent Git history.
+  const commits = gitText(cwd, ['rev-list', '--first-parent', '--ancestry-path', `${from}..${target}`]);
+  for (const commit of commits.split('\n').filter(Boolean)) {
+    try {
+      git(cwd, ['diff', '--quiet', '--no-ext-diff', '--no-textconv', commit, base, '--', ...sourcePaths]);
+    } catch (error) {
+      if (error.status === 1) continue;
+      throw error;
+    }
+    if (readRelease(cwd, commit) === installed) return commit;
+  }
+  return null;
+}
+
+function applyReleasePatch(cwd, base, from, target, index) {
+  const patch = git(cwd, ['diff', '--binary', '--full-index', '--no-ext-diff', '--no-textconv', from, target, '--', ...sourcePaths]);
+  git(cwd, ['read-tree', '--reset', base], index);
+  git(cwd, ['apply', '--cached', '--3way', '--whitespace=nowarn'], { ...index, input: patch });
+}
+
 export function prepareRelease(cwd, base, target, version, author = { name: 'CronCoil Updates', email: 'updates@croncoil.invalid' }) {
   if (readRelease(cwd, target) !== version) throw new Error('The release tag must match croncoil-release.json.');
   const installed = readRelease(cwd, base);
@@ -83,16 +105,15 @@ export function prepareRelease(cwd, base, target, version, author = { name: 'Cro
   } catch {
     throw new Error('The installed release is outside the ancestry of the target release.');
   }
-  const patch = git(cwd, ['diff', '--binary', '--full-index', '--no-ext-diff', '--no-textconv', from, target, '--', '.',
-    ':(exclude).github/workflows/**', ':(exclude)wrangler.jsonc']);
   const directory = mkdtempSync(join(tmpdir(), 'croncoil-release-index-'));
   try {
     const index = { env: { GIT_INDEX_FILE: join(directory, 'index') } };
-    git(cwd, ['read-tree', base], index);
     try {
-      git(cwd, ['apply', '--cached', '--3way', '--whitespace=nowarn'], { ...index, input: patch });
+      applyReleasePatch(cwd, base, from, target, index);
     } catch {
-      throw new Error('Local source changes conflict with the release.');
+      const snapshot = matchingImport(cwd, base, from, target, installed);
+      if (!snapshot) throw new Error('Local source changes conflict with the release.');
+      applyReleasePatch(cwd, base, snapshot, target, index);
     }
     mergeWrangler(cwd, base, from, target, index);
     const tree = gitText(cwd, ['write-tree'], index);

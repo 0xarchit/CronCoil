@@ -3,6 +3,7 @@ name: Distribute CronCoil release
 on:
   release:
     types: [published]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -13,7 +14,10 @@ concurrency:
 
 jobs:
   check:
-    if: github.repository == '0xarchit/CronCoil' && !github.event.release.prerelease && !github.event.release.draft && vars.CRONCOIL_UPDATER_APP_ID != ''
+    if: >-
+      github.repository == '0xarchit/CronCoil' && vars.CRONCOIL_UPDATER_APP_ID != '' &&
+      ((github.event_name == 'release' && !github.event.release.prerelease && !github.event.release.draft) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     uses: ./.github/workflows/check.yml
 
   distribute:
@@ -21,7 +25,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - name: Check out the stable release
+      - name: Check out updater and release tags
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
@@ -35,6 +39,6 @@ jobs:
           CRONCOIL_UPDATER_APP_ID: ${{ vars.CRONCOIL_UPDATER_APP_ID }}
           CRONCOIL_UPDATER_APP_PRIVATE_KEY: ${{ secrets.CRONCOIL_UPDATER_APP_PRIVATE_KEY }}
           GITHUB_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-          RELEASE_SHA: ${{ github.sha }}
+          RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || '' }}
+          RELEASE_SHA: ${{ github.event_name == 'release' && github.sha || '' }}
         run: node scripts/distribute-release.mjs

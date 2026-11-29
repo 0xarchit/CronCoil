@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { distributeRelease, proposeRelease, pushRelease } from '../scripts/distribute-release.mjs';
+import { distributeRelease, proposeRelease, pushRelease, selectPublishedRelease } from '../scripts/distribute-release.mjs';
 import { git, prepareRelease, readRelease, releaseFile, upstream } from '../scripts/release-patch.mjs';
 
 const gitText = (cwd, ...args) => git(cwd, args).toString().trim();
@@ -26,7 +26,7 @@ function commit(cwd, message) {
   return gitText(cwd, 'rev-parse', 'HEAD');
 }
 
-function fixture(t, { conflict = false, rename = false } = {}) {
+function fixture(t, { conflict = false, rename = false, importBetweenTags = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'croncoil-release-test-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const [source, installed] = ['upstream', 'installed'].map(name => {
@@ -44,6 +44,10 @@ function fixture(t, { conflict = false, rename = false } = {}) {
   write(source, '.github/workflows/test.yml', 'upstream workflow');
   const first = commit(source, 'Initial release');
   gitText(source, 'tag', 'v0.9.0');
+  if (importBetweenTags) {
+    write(source, 'scheduler.txt', 'upstream change already in the import');
+    commit(source, 'Change on main while the release marker still says 0.9.0');
+  }
   write(source, releaseFile, { source: upstream, version: '0.10.0' });
   write(source, 'scheduler.txt', 'upgraded');
   write(source, '.github/workflows/test.yml', 'updated upstream workflow');
@@ -52,7 +56,8 @@ function fixture(t, { conflict = false, rename = false } = {}) {
   gitText(source, 'tag', 'v0.10.0');
   write(installed, 'wrangler.jsonc', config(rename ? 'croncoil' : 'my-worker'));
   write(installed, '.github/workflows/test.yml', 'installation workflow');
-  write(installed, 'local.txt', 'installation edit');
+  if (importBetweenTags) write(installed, 'scheduler.txt', 'upstream change already in the import');
+  else write(installed, 'local.txt', 'installation edit');
   if (conflict) write(installed, 'scheduler.txt', 'local edit');
   const base = commit(installed, 'Independent Cloudflare import');
   gitText(installed, 'fetch', '--tags', '--', source, 'refs/heads/main');
@@ -84,6 +89,16 @@ test('conflicts and Worker identity changes leave the installed tree alone', t =
     assert.equal(gitText(installed, 'rev-parse', 'HEAD'), base);
     assert.equal(gitText(installed, 'status', '--porcelain'), '');
   }
+});
+
+test('an exact upstream import between tags advances from its actual source snapshot', t => {
+  const { installed, base, target } = fixture(t, { importBetweenTags: true });
+  const candidate = prepareRelease(installed, base, target, '0.10.0');
+  assert.equal(gitText(installed, 'rev-parse', `${candidate}^`), base);
+  assert.equal(gitText(installed, 'show', `${candidate}:scheduler.txt`), 'upgraded');
+  assert.equal(gitText(installed, 'show', `${candidate}:.github/workflows/test.yml`), 'installation workflow');
+  assert.deepEqual(JSON.parse(gitText(installed, 'show', `${candidate}:wrangler.jsonc`)), config('my-worker', true));
+  assert.equal(readRelease(installed, candidate), '0.10.0');
 });
 
 test('release pushes publish a candidate without changing the production branch', t => {
@@ -120,6 +135,8 @@ test('release proposals are idempotent and leave an unmerged candidate off main'
       writes++;
       assert.equal(body.head, 'croncoil/update-v0.10.0');
       assert.equal(body.base, 'main');
+      assert.match(body.body, /Check CronCoil.*GitHub Actions/);
+      assert.match(body.body, /previews.*installation update setup/);
       assert.equal(gitText(remote, 'rev-parse', 'refs/heads/' + body.head), commit);
       if (writes === 1) throw new Error('Pull request permission was denied');
       published = body;
@@ -171,4 +188,14 @@ test('distribution only writes opted-in CronCoil repositories and isolates failu
   assert.deepEqual(writeScopes, [[7], [8], [9], [10]]);
   assert.deepEqual(published, ['example/conflict', 'example/good', 'example/error', 'example/another-good']);
   assert.deepEqual(result, { updated: 2, skipped: 3, blocked: 1, failed: 1 });
+});
+
+test('catch-up selects the latest stable release and release events require a matching tag', () => {
+  const release = { tag_name: 'v0.1.2', draft: false, prerelease: false };
+  assert.deepEqual(selectPublishedRelease(release), { tag: 'v0.1.2', version: '0.1.2' });
+  assert.deepEqual(selectPublishedRelease(release, 'v0.1.2'), { tag: 'v0.1.2', version: '0.1.2' });
+  assert.equal(selectPublishedRelease(release, 'v0.1.1'), null);
+  assert.equal(selectPublishedRelease({ ...release, draft: true }), null);
+  assert.equal(selectPublishedRelease({ ...release, prerelease: true }), null);
+  assert.throws(() => selectPublishedRelease({ ...release, tag_name: 'v0.1.2-rc.1' }), /stable/);
 });
