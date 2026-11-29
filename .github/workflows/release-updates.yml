@@ -1,0 +1,40 @@
+name: Distribute CronCoil release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: croncoil-release-updates
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.repository == '0xarchit/CronCoil' && !github.event.release.prerelease && !github.event.release.draft && vars.CRONCOIL_UPDATER_APP_ID != ''
+    uses: ./.github/workflows/check.yml
+
+  distribute:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out the stable release
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version-file: .node-version
+      - name: Update opted-in repositories
+        env:
+          CRONCOIL_UPDATER_APP_ID: ${{ vars.CRONCOIL_UPDATER_APP_ID }}
+          CRONCOIL_UPDATER_APP_PRIVATE_KEY: ${{ secrets.CRONCOIL_UPDATER_APP_PRIVATE_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: node scripts/distribute-release.mjs

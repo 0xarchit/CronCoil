@@ -1,0 +1,160 @@
+import { sign } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+import { compareVersions, git, prepareRelease, readRelease, releaseFile, upstream, versionParts } from './release-patch.mjs';
+
+const api = 'https://api.github.com';
+const repoName = /^[a-z0-9-]+\/[a-z0-9_.-]+$/i;
+const gitHost = 'https://github.com/';
+const pageSize = 100;
+
+export function appJwt(id, privateKey, now = Math.floor(Date.now() / 1000)) {
+  const encode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
+  const unsigned = `${encode({ alg: 'RS256', typ: 'JWT' })}.${encode({ iss: id, iat: now - 60, exp: now + 540 })}`;
+  return `${unsigned}.${sign('RSA-SHA256', Buffer.from(unsigned), privateKey).toString('base64url')}`;
+}
+
+export function githubClient(fetchGitHub = fetch) {
+  return async (path, token, { body, optional = false } = {}) => {
+    const response = await fetchGitHub(api + path, {
+      method: body ? 'POST' : 'GET',
+      redirect: 'error',
+      signal: AbortSignal.timeout(20_000),
+      headers: {
+        accept: 'application/vnd.github+json',
+        authorization: `Bearer ${token}`,
+        'x-github-api-version': '2022-11-28',
+        ...(body ? { 'content-type': 'application/json' } : {}),
+      },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+    if (optional && response.status === 404) return null;
+    if (!response.ok) throw new Error(`GitHub API request failed with HTTP ${response.status}.`);
+    return response.json();
+  };
+}
+
+async function *pages(request, path, token, unpack = value => value) {
+  for (let page = 1; ; page++) {
+    const rows = unpack(await request(`${path}?per_page=${pageSize}&page=${page}`, typeof token === 'function' ? token() : token));
+    yield* rows;
+    if (rows.length < pageSize) return;
+  }
+}
+
+async function installationToken(request, jwt, id, permissions, repositoryId) {
+  const { token } = await request(`/app/installations/${id}/access_tokens`, jwt(), {
+    body: { permissions, ...(repositoryId === undefined ? {} : { repository_ids: [repositoryId] }) },
+  });
+  return token;
+}
+
+export async function distributeRelease({ request, jwt, version, updateRepository }) {
+  const result = { updated: 0, skipped: 0, blocked: 0, failed: 0 };
+  for await (const installation of pages(request, '/app/installations', jwt)) {
+    if (installation.repository_selection !== 'selected' || installation.suspended_at) continue;
+    try {
+      const readToken = await installationToken(request, jwt, installation.id, { contents: 'read' });
+      const repositories = pages(request, '/installation/repositories', readToken, value => value.repositories);
+      for await (const repo of repositories) {
+        try {
+          if (!repoName.test(repo.full_name) || !Number.isSafeInteger(repo.id) || !repo.private || repo.archived ||
+            repo.disabled || repo.default_branch !== 'main' || repo.full_name.toLowerCase() === upstream.toLowerCase()) {
+            result.skipped++;
+            continue;
+          }
+          const marker = await request(`/repos/${repo.full_name}/contents/${releaseFile}?ref=main`, readToken, { optional: true });
+          if (!marker || marker.encoding !== 'base64') {
+            result.skipped++;
+            continue;
+          }
+          const installed = JSON.parse(Buffer.from(marker.content, 'base64').toString());
+          if (installed.source !== upstream || compareVersions(version, installed.version) <= 0) {
+            result.skipped++;
+            continue;
+          }
+          const writeToken = await installationToken(request, jwt, installation.id, { contents: 'write' }, repo.id);
+          result[await updateRepository(repo.full_name, writeToken)]++;
+        } catch {
+          result.failed++;
+        }
+      }
+    } catch {
+      result.failed++;
+    }
+  }
+  return result;
+}
+
+function authenticatedGit(token) {
+  const authorization = Buffer.from(`x-access-token:${token}`).toString('base64');
+  return { env: {
+    GIT_CONFIG_COUNT: '3',
+    GIT_CONFIG_KEY_0: `http.${gitHost}.extraHeader`,
+    GIT_CONFIG_VALUE_0: `Authorization: Basic ${authorization}`,
+    GIT_CONFIG_KEY_1: 'credential.helper',
+    GIT_CONFIG_VALUE_1: '',
+    GIT_CONFIG_KEY_2: 'http.followRedirects',
+    GIT_CONFIG_VALUE_2: 'false',
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_TRACE: '0',
+    GIT_TRACE_CURL: '0',
+    GIT_CURL_VERBOSE: '0',
+    CRONCOIL_UPDATER_APP_PRIVATE_KEY: undefined,
+  } };
+}
+
+function updater(cwd, target, version) {
+  return (name, token) => {
+    const remote = `${gitHost}${name}.git`;
+    const auth = authenticatedGit(token);
+    const branch = 'refs/heads/main';
+    git(cwd, ['fetch', '--no-tags', '--no-recurse-submodules', '--', remote, branch], auth);
+    const base = git(cwd, ['rev-parse', 'FETCH_HEAD^{commit}']).toString().trim();
+    let commit;
+    try {
+      commit = prepareRelease(cwd, base, target, version);
+    } catch {
+      return 'blocked';
+    }
+    if (!commit) return 'skipped';
+    pushRelease(cwd, remote, base, commit, auth);
+    return 'updated';
+  };
+}
+
+export function pushRelease(cwd, remote, base, commit, auth) {
+  // The lease makes the ref update conditional on the same tip used to prepare the fast-forward.
+  const parent = git(cwd, ['rev-parse', `${commit}^`]).toString().trim();
+  if (parent !== base) throw new Error('Release commit must extend the installed branch tip.');
+  const branch = 'refs/heads/main';
+  git(cwd, ['push', `--force-with-lease=${branch}:${base}`, '--', remote, `${commit}:${branch}`], auth);
+}
+
+async function main() {
+  const { CRONCOIL_UPDATER_APP_ID: id, CRONCOIL_UPDATER_APP_PRIVATE_KEY: privateKey,
+    GITHUB_TOKEN: gitHubToken, RELEASE_TAG: tag, RELEASE_SHA: sha } = process.env;
+  if (!/^\d+$/.test(id ?? '') || !privateKey || !gitHubToken) throw new Error('The maintainer updater needs its GitHub App ID and private key.');
+  if (!tag?.startsWith('v')) throw new Error('Expected a published vMAJOR.MINOR.PATCH release.');
+  const version = tag.slice(1);
+  versionParts(version);
+  const request = githubClient();
+  const release = await request(`/repos/${upstream}/releases/latest`, gitHubToken);
+  if (release.tag_name !== tag || release.draft || release.prerelease) {
+    console.log('Only the current published stable release is distributed.');
+    return;
+  }
+  const cwd = process.cwd();
+  const target = git(cwd, ['rev-parse', `refs/tags/${tag}^{commit}`]).toString().trim();
+  if (target !== sha || readRelease(cwd, target) !== version) throw new Error('Release tag, workflow commit, and version must agree.');
+  const result = await distributeRelease({ request, jwt: () => appJwt(id, privateKey), version, updateRepository: updater(cwd, target, version) });
+  // Upstream Actions logs are public. Never print installation identities or raw Git errors from them.
+  console.log(`Updated ${result.updated}, skipped ${result.skipped}, blocked ${result.blocked}, failed ${result.failed}.`);
+  if (result.blocked || result.failed) process.exitCode = 1;
+}
+
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  main().catch(() => {
+    console.error('Release distribution could not start. Check the stable tag, official repository, and GitHub App credentials.');
+    process.exitCode = 1;
+  });
+}

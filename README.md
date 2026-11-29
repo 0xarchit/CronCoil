@@ -47,9 +47,9 @@ Keep the Worker name and scheduler identity when updating an installation. Deplo
 
 ### Update an installation created with the deploy button
 
-Cloudflare watches the production branch of the repo it imported into your account. Bring upstream CronCoil changes into that repo on an update branch and review them before merging. For an import with independent Git history, fetch the [upstream repository](https://github.com/0xarchit/CronCoil) and cherry-pick the commits you want in order. Merging into your production branch redeploys the linked Worker. [Cloudflare build branches](https://developers.cloudflare.com/workers/ci-cd/builds/build-branches/)
+Automatic updates are off by default. To opt in after deploying, open **Enable automatic updates** on the project site. On GitHub, choose **Only select repositories** and select your private CronCoil repo. Keep `main` as its default branch and Cloudflare production branch. The app can read and write that repo's contents. Each published stable release can push an update to `main`, then Cloudflare redeploys the existing Worker. Remove the app's access to stop receiving automatic updates. [Enable automatic updates](https://0xarchit.github.io/CronCoil/#automatic-updates) · [Cloudflare build branches](https://developers.cloudflare.com/workers/ci-cd/builds/build-branches/)
 
-If CronCoil publishes an update workflow, owners of existing imports will need to install it once in their own repo. Keep your Worker name, scheduler identity, and encryption key during updates to preserve jobs and stored credentials.
+The updater preserves compatible local edits and skips the installation if a release conflicts or changes its Worker identity. It updates installations created from a versioned release and respects branch protection. To update manually, apply the desired upstream commits on an update branch and merge after reviewing them. Keep your Worker name, scheduler identity, and encryption key to preserve jobs, history, and encrypted credentials.
 
 ### Confirm the first run
 

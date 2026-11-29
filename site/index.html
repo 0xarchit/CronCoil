@@ -280,6 +280,11 @@
               <p id="source-hint">Use the URL of a published CronCoil repository.</p>
             </div>
             <a class="button deploy-button" id="cloudflare" aria-disabled="true" target="_blank" rel="noopener noreferrer">Deploy to Cloudflare <span aria-hidden="true">↗</span></a>
+            <aside class="setup-updates" id="automatic-updates" data-updates hidden aria-labelledby="updates-title">
+              <h3 id="updates-title">Optional automatic updates</h3>
+              <p class="setup-intro">After deployment, choose <strong>Only select repositories</strong> on GitHub and select your private CronCoil repo. This grants the app write access to publish stable releases there.</p>
+              <a class="button" href="#automatic-updates" data-install-updates target="_blank" rel="noopener noreferrer">Enable automatic updates <span aria-hidden="true">↗</span></a>
+            </aside>
             <noscript><p class="feedback">Enable JavaScript for the secrets generator and deployment link.</p></noscript>
           </div>
         </div>

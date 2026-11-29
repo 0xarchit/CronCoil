@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir } from 'node:fs/promises';
+import { appendFile, cp, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { before, test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { bundleWorker, eventually, owner, receiver, runtime, sessionClient } from './runtime.mjs';
+import { bundleWorker, eventually, owner, receiver, runtime, sessionClient, workerBundle } from './runtime.mjs';
 
 before(bundleWorker);
 const zone = 'Asia/Kolkata';
@@ -138,6 +138,49 @@ test('resuming a one-time job during its scheduled request leaves the active run
   finish();
   await eventually(async () => (await api('jobs/' + id)).result.state === 'completed');
   assert.equal((await api('logs?job=' + id)).result.rows.length, 1);
+});
+
+test('replacing the Worker bundle preserves jobs, execution history, and encrypted request credentials', async t => {
+  const root = await mkdtemp(resolve('.wrangler', 'upgrade-test-'));
+  const persist = resolve(root, 'storage');
+  const bundle = resolve(root, 'next-bundle');
+  const token = 'upgrade-credential-fixture';
+  const auth = [];
+  const onFetch = req => {
+    auth.push(req.headers.get('authorization'));
+    return new Response(null, { status: 204 });
+  };
+  let mf;
+  t.after(async () => {
+    await mf?.dispose();
+    await rm(root, { recursive: true, force: true });
+  });
+  mf = await runtime({ persist, onFetch });
+  const api = sessionClient(mf);
+  assert.equal((await api('login', 'POST', { token: owner })).status, 200);
+  assert.equal((await api('settings', 'PUT', { ...(await api('settings')).result, allowlist: [receiver] })).status, 200);
+  const job = await api('jobs', 'POST', configuration('Authenticated job', Date.now() + 60_000, { auth: { type: 'bearer', token } }));
+  assert.equal(job.status, 201);
+  const path = `jobs/${job.result.id}`;
+  const logsPath = `logs?job=${job.result.id}`;
+  assert.equal((await api(`${path}/run`, 'POST')).status, 202);
+  await eventually(async () => (await api(logsPath)).result.rows.some(row => row.outcome === 'success'));
+  const originalLogs = (await api(logsPath)).result.rows;
+  await mf.dispose();
+
+  await cp(workerBundle, bundle, { recursive: true });
+  await appendFile(resolve(bundle, 'index.js'), '\n// A new bundle with the same Scheduler class and schema.\n');
+  mf = await runtime({ persist, onFetch, bundle });
+  const upgraded = sessionClient(mf);
+  assert.equal((await upgraded('login', 'POST', { token: owner })).status, 200);
+  const restored = (await upgraded(path)).result;
+  assert.equal(restored.id, job.result.id);
+  assert.equal(restored.request.hasAuth, true);
+  assert.equal(JSON.stringify(restored).includes(token), false);
+  assert.deepEqual((await upgraded(logsPath)).result.rows, originalLogs);
+  assert.equal((await upgraded(`${path}/run`, 'POST')).status, 202);
+  await eventually(async () => (await upgraded(logsPath)).result.rows.filter(row => row.outcome === 'success').length === 2);
+  assert.deepEqual(auth, [`Bearer ${token}`, `Bearer ${token}`]);
 });
 
 test('runtime blocks private DNS and redirects, redacts credentials, and retries with one idempotency key', async t => {

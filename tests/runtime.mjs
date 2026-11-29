@@ -3,7 +3,7 @@ import { dirname, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare';
 
-const bundle = resolve('.wrangler/test-bundle');
+export const workerBundle = resolve('.wrangler/test-bundle');
 export const owner = 'T1u1S3-_8G0u8kzz0HV3_b33TDoQwJ_41T6tF2Z2NLs';
 export const key = Buffer.alloc(32, 41).toString('base64');
 export const receiver = 'receiver.example.com';
@@ -12,12 +12,12 @@ export async function bundleWorker() {
   const log = resolve('.wrangler/logs');
   await mkdir(log, { recursive: true });
   const run = spawnSync(process.execPath, [
-    'node_modules/wrangler/bin/wrangler.js', 'deploy', '--dry-run', '--outdir', bundle,
+    'node_modules/wrangler/bin/wrangler.js', 'deploy', '--dry-run', '--outdir', workerBundle,
   ], { stdio: 'inherit', env: { ...process.env, WRANGLER_LOG_PATH: log, WRANGLER_SEND_METRICS: 'false' } });
   if (run.status !== 0) throw run.error ?? new Error('Wrangler dry run failed');
 }
 
-export async function runtime({ persist, token = owner, encryptionKey = key, onFetch } = {}) {
+export async function runtime({ persist, token = owner, encryptionKey = key, onFetch, bundle = workerBundle } = {}) {
   const js = resolve(bundle, 'index.js');
   const { assets, compatibility_date } = JSON.parse(await readFile('wrangler.jsonc', 'utf8'));
   const options = convertV4MiniflareOptions({
