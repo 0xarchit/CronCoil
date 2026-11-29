@@ -4,6 +4,8 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+  schedule:
+    - cron: '29 3 * * *'
 
 permissions:
   contents: read
@@ -15,9 +17,11 @@ concurrency:
 jobs:
   check:
     if: >-
-      github.repository == '0xarchit/CronCoil' && vars.CRONCOIL_UPDATER_APP_ID != '' &&
+      github.repository == '0xarchit/CronCoil' && vars.CRONCOIL_UPDATER_APP_ID != '' && vars.CRONCOIL_UPDATES_PAUSED != 'true' &&
       ((github.event_name == 'release' && !github.event.release.prerelease && !github.event.release.draft) ||
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+      (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/release/v')) ||
+      (github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'schedule' && vars.CRONCOIL_PROMOTED_RELEASE_SHA != ''))))
     uses: ./.github/workflows/check.yml
 
   distribute:
@@ -38,7 +42,11 @@ jobs:
         env:
           CRONCOIL_UPDATER_APP_ID: ${{ vars.CRONCOIL_UPDATER_APP_ID }}
           CRONCOIL_UPDATER_APP_PRIVATE_KEY: ${{ secrets.CRONCOIL_UPDATER_APP_PRIVATE_KEY }}
+          CRONCOIL_CANARY_REPOSITORIES: ${{ secrets.CRONCOIL_CANARY_REPOSITORIES }}
+          CRONCOIL_PROMOTED_RELEASE_SHA: ${{ vars.CRONCOIL_PROMOTED_RELEASE_SHA }}
           GITHUB_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || '' }}
           RELEASE_SHA: ${{ github.event_name == 'release' && github.sha || '' }}
+          CANDIDATE_REF: ${{ github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/release/v') && github.ref || '' }}
+          CANDIDATE_SHA: ${{ github.sha }}
         run: node scripts/distribute-release.mjs

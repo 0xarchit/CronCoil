@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { distributeRelease, proposeRelease, pushRelease, selectPublishedRelease } from '../scripts/distribute-release.mjs';
+import { canaryRepositories, distributeRelease, proposeRelease, pushRelease, rolloutRepositories, selectCandidateRelease,
+  selectPublishedRelease } from '../scripts/distribute-release.mjs';
 import { git, prepareRelease, readRelease, releaseFile, upstream } from '../scripts/release-patch.mjs';
 
 const gitText = (cwd, ...args) => git(cwd, args).toString().trim();
@@ -11,6 +12,7 @@ const initialMigration = { tag: 'v1', new_sqlite_classes: ['Scheduler'] };
 const config = (name, newer = false) => ({
   name, compatibility_date: newer ? '2026-11-28' : '2026-11-27',
   durable_objects: { bindings: [{ name: 'SCHEDULER', class_name: 'Scheduler' }] },
+  ...(newer ? { previews: { durable_objects: { bindings: [{ name: 'SCHEDULER', class_name: 'Scheduler' }] } } } : {}),
   migrations: [initialMigration, ...(newer ? [{ tag: 'v2', new_sqlite_classes: ['Extra'] }] : [])],
 });
 
@@ -26,7 +28,7 @@ function commit(cwd, message) {
   return gitText(cwd, 'rev-parse', 'HEAD');
 }
 
-function fixture(t, { conflict = false, rename = false, importBetweenTags = false } = {}) {
+function fixture(t, { conflict = false, rename = false, importBetweenTags = false, newSecret = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'croncoil-release-test-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const [source, installed] = ['upstream', 'installed'].map(name => {
@@ -51,7 +53,8 @@ function fixture(t, { conflict = false, rename = false, importBetweenTags = fals
   write(source, releaseFile, { source: upstream, version: '0.10.0' });
   write(source, 'scheduler.txt', 'upgraded');
   write(source, '.github/workflows/test.yml', 'updated upstream workflow');
-  write(source, 'wrangler.jsonc', config(rename ? 'new-name' : 'croncoil', true));
+  write(source, 'wrangler.jsonc', { ...config(rename ? 'new-name' : 'croncoil', true),
+    ...(newSecret ? { secrets: { required: ['NEW_PRODUCTION_SECRET'] } } : {}) });
   const target = commit(source, 'Upgraded release');
   gitText(source, 'tag', 'v0.10.0');
   write(installed, 'wrangler.jsonc', config(rename ? 'croncoil' : 'my-worker'));
@@ -82,8 +85,12 @@ test('release patches update independent imports and keep Worker config and loca
   assert.equal(gitText(installed, 'status', '--porcelain'), '');
 });
 
-test('conflicts and Worker identity changes leave the installed tree alone', t => {
-  for (const [options, error] of [[{ conflict: true }, /Local source changes conflict/], [{ rename: true }, /Worker identity/]]) {
+test('conflicts, identity changes and new required secrets leave the installed tree alone', t => {
+  for (const [options, error] of [
+    [{ conflict: true }, /Local source changes conflict/],
+    [{ rename: true }, /Worker identity/],
+    [{ newSecret: true }, /new production secret/],
+  ]) {
     const { installed, base, target } = fixture(t, options);
     assert.throws(() => prepareRelease(installed, base, target, '0.10.0'), error);
     assert.equal(gitText(installed, 'rev-parse', 'HEAD'), base);
@@ -128,6 +135,7 @@ test('release proposals are idempotent and leave an unmerged candidate off main'
     cwd: installed, remote, base, commit, version: '0.10.0', name: 'example/installation',
     bot: 'croncoil-updates[bot]', token: 'fixture',
     request: async (path, _token, { body } = {}) => {
+      if (path.includes('?state=open&base=main&')) return [];
       if (!body) {
         assert.match(path, /\/pulls\?state=all&base=main&head=/);
         return published ? [{ user: { login: 'croncoil-updates[bot]' } }] : [];
@@ -147,6 +155,21 @@ test('release proposals are idempotent and leave an unmerged candidate off main'
   assert.equal(await proposeRelease(options), 'skipped');
   assert.equal(writes, 2);
   assert.equal(gitText(remote, 'rev-parse', 'refs/heads/main'), base);
+});
+
+test('a new release waits while an older App proposal is open', async () => {
+  let requests = 0;
+  const result = await proposeRelease({
+    version: '0.10.0', name: 'example/installation', bot: 'croncoil-updates[bot]', token: 'fixture',
+    request: async path => {
+      requests++;
+      if (path.includes('?state=all&')) return [];
+      assert.match(path, /\?state=open&base=main&/);
+      return [{ user: { login: 'croncoil-updates[bot]' }, head: { ref: 'croncoil/update-v0.9.1' } }];
+    },
+  });
+  assert.equal(result, 'deferred');
+  assert.equal(requests, 2);
 });
 
 test('distribution only writes opted-in CronCoil repositories and isolates failures', async () => {
@@ -187,7 +210,7 @@ test('distribution only writes opted-in CronCoil repositories and isolates failu
   });
   assert.deepEqual(writeScopes, [[7], [8], [9], [10]]);
   assert.deepEqual(published, ['example/conflict', 'example/good', 'example/error', 'example/another-good']);
-  assert.deepEqual(result, { updated: 2, skipped: 3, blocked: 1, failed: 1 });
+  assert.deepEqual(result, { updated: 2, skipped: 3, deferred: 0, blocked: 1, failed: 1 });
 });
 
 test('catch-up selects the latest stable release and release events require a matching tag', () => {
@@ -198,4 +221,68 @@ test('catch-up selects the latest stable release and release events require a ma
   assert.equal(selectPublishedRelease({ ...release, draft: true }), null);
   assert.equal(selectPublishedRelease({ ...release, prerelease: true }), null);
   assert.throws(() => selectPublishedRelease({ ...release, tag_name: 'v0.1.2-rc.1' }), /stable/);
+});
+
+test('release events and unapproved commits can only reach configured canaries', async () => {
+  const canaries = canaryRepositories('Owner/Canary, owner/CANARY');
+  assert.deepEqual([...canaries], ['owner/canary']);
+  assert.throws(() => canaryRepositories(''), /canary/);
+  assert.throws(() => canaryRepositories('owner/not a repository'), /canary/);
+  const disallowedRequest = () => assert.fail('Canary-only routing does not need to check fleet approval');
+  const target = 'a'.repeat(40);
+  assert.equal(await rolloutRepositories({ canaries, target, promotion: target, canaryOnly: true, request: disallowedRequest }), canaries);
+  assert.equal(await rolloutRepositories({ canaries, target, promotion: 'b'.repeat(40), request: disallowedRequest }), canaries);
+
+  const writes = [];
+  await distributeRelease({
+    jwt: () => 'jwt', version: '0.2.0', repositories: canaries,
+    request: async (path, _token, options) => {
+      if (path.startsWith('/app/installations?')) return [{ id: 10, repository_selection: 'selected' }];
+      if (path.endsWith('/access_tokens')) {
+        if (options.body.permissions.contents === 'read') return { token: 'read' };
+        assert.deepEqual(options.body.repository_ids, [1]);
+        return { token: 'write' };
+      }
+      if (path.startsWith('/installation/repositories?')) return { repositories: [
+        { id: 1, full_name: 'Owner/Canary', private: true, default_branch: 'main' },
+        { id: 2, full_name: 'Owner/Production', private: true, default_branch: 'main' },
+      ] };
+      assert.equal(path, '/repos/Owner/Canary/contents/croncoil-release.json?ref=main');
+      return { encoding: 'base64', content: Buffer.from(JSON.stringify({ source: upstream, version: '0.1.0' })).toString('base64') };
+    },
+    updateRepository: async name => { writes.push(name); return 'updated'; },
+  });
+  assert.deepEqual(writes, ['Owner/Canary']);
+});
+
+test('a rehearsed candidate must identify a newer stable version on a release branch', () => {
+  const latest = { version: '0.1.2' };
+  assert.deepEqual(selectCandidateRelease('refs/heads/release/v0.1.3', latest), { tag: 'v0.1.3', version: '0.1.3' });
+  assert.throws(() => selectCandidateRelease('refs/heads/main', latest), /release\/v/);
+  assert.throws(() => selectCandidateRelease('refs/heads/release/v0.1.2', latest), /newer/);
+  assert.throws(() => selectCandidateRelease('refs/heads/release/v0.1.3-rc', latest), /stable/);
+});
+
+test('fleet approval is tied to the exact commit and requires the release on canary main', async () => {
+  const canaries = canaryRepositories('owner/canary');
+  const target = 'a'.repeat(40);
+  let installed = '0.1.0';
+  const request = async (path, token, options) => {
+    if (path === '/repos/owner/canary/installation') {
+      assert.equal(token, 'jwt');
+      return { id: 10, repository_selection: 'selected' };
+    }
+    if (path.endsWith('/access_tokens')) {
+      assert.deepEqual(options.body, { permissions: { contents: 'read' }, repositories: ['canary'] });
+      return { token: 'read' };
+    }
+    assert.equal(token, 'read');
+    if (path === '/repos/owner/canary') return { id: 1, full_name: 'owner/canary', private: true, default_branch: 'main' };
+    assert.equal(path, '/repos/owner/canary/contents/croncoil-release.json?ref=main');
+    return { encoding: 'base64', content: Buffer.from(JSON.stringify({ source: upstream, version: installed })).toString('base64') };
+  };
+  const args = { jwt: () => 'jwt', request, canaries, target, promotion: target, version: '0.2.0' };
+  await assert.rejects(rolloutRepositories(args), /Every canary/);
+  installed = '0.2.0';
+  assert.equal(await rolloutRepositories(args), null);
 });

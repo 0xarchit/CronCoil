@@ -68,6 +68,9 @@ function mergeWrangler(cwd, base, from, to, index) {
       !isDeepStrictEqual((config.migrations ?? []).slice(0, applied.length), applied)) {
     throw new Error('This release changes the Worker identity, Durable Object bindings, or an existing migration.');
   }
+  if ((config.secrets?.required ?? []).some(name => !(local.secrets?.required ?? []).includes(name))) {
+    throw new Error('The release needs a new production secret. Set it up and apply this release manually.');
+  }
   if (isDeepStrictEqual(config, local)) return;
   const blob = gitText(cwd, ['hash-object', '-w', '--stdin'], { input: `${JSON.stringify(config, null, 2)}\n` });
   gitText(cwd, ['update-index', '--cacheinfo', `100644,${blob},${file}`], index);

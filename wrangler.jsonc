@@ -18,5 +18,10 @@
   "durable_objects": {
     "bindings": [{ "name": "SCHEDULER", "class_name": "Scheduler" }]
   },
+  "previews": {
+    "durable_objects": {
+      "bindings": [{ "name": "SCHEDULER", "class_name": "Scheduler" }]
+    }
+  },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Scheduler"] }]
 }
