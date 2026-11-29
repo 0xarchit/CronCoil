@@ -1,11 +1,12 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { ArrowDown, ChevronDown, List, LoaderCircle, Search } from '@lucide/svelte';
   import { api, message, when } from './client';
   import type { Attempt } from './model';
   import PageSkeleton from './PageSkeleton.svelte';
 
   type Filters = { job?: string; q: string; outcome: string };
-  let { timezone, job, revision }: { timezone: string; job?: string; revision: number } = $props();
+  let { timezone, job, revision, refresh }: { timezone: string; job?: string; revision: number; refresh: number } = $props();
   let data = $state<{ rows: Attempt[]; next: string | null }>({ rows: [], next: null });
   let q = $state('');
   let outcome = $state(new URLSearchParams(location.search).get('outcome') ?? '');
@@ -16,24 +17,34 @@
   let request: AbortController | undefined;
   let previousFilters: Filters | undefined;
   let retryCursor: string | null = null;
+  let seenRefresh: number | undefined;
+  let hasOlderPages = false;
   $effect(() => {
     const filters = { job, q: q.trim(), outcome };
     void revision;
     const delay = previousFilters && previousFilters.q !== filters.q ? 300 : 0;
     previousFilters = filters;
+    hasOlderPages = false;
     request?.abort();
     loading = true;
     loadingMore = false;
     const timer = setTimeout(() => void load(filters, null), delay);
     return () => { clearTimeout(timer); request?.abort(); };
   });
-  async function load(query: Filters, cursor: string | null) {
+  $effect(() => {
+    const revision = refresh;
+    if (seenRefresh !== undefined) untrack(() => {
+      if (!loading && !hasOlderPages && previousFilters) void load(previousFilters, null, true);
+    });
+    seenRefresh = revision;
+  });
+  async function load(query: Filters, cursor: string | null, quiet = false) {
     request?.abort();
     const controller = new AbortController();
     request = controller;
     loading = true;
     loadingMore = cursor !== null;
-    issue = '';
+    if (!quiet) issue = '';
     retryCursor = cursor;
     try {
       const filters = new URLSearchParams({ q: query.q, outcome: query.outcome });
@@ -41,9 +52,10 @@
       if (query.job) filters.set('job', query.job);
       const incoming = await api<typeof data>('logs?' + filters.toString(), 'GET', undefined, controller.signal);
       if (controller.signal.aborted) return;
+      if (cursor) hasOlderPages = true;
       data = { next: incoming.next, rows: cursor ? [...data.rows, ...incoming.rows] : incoming.rows };
       if (selected && !data.rows.some(row => row.id === selected)) selected = undefined;
-    } catch (error) { if (!controller.signal.aborted) issue = message(error); }
+    } catch (error) { if (!controller.signal.aborted && !quiet) issue = message(error); }
     finally {
       if (request === controller && !controller.signal.aborted) {
         loading = false;

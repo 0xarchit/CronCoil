@@ -95,12 +95,7 @@ function calculate(schedule: Schedule, after: number, count: number, latestAt?: 
       }
       let cursor = floor;
       for (let i = 0; i < maxRuns && cursor < end - 1; i++) {
-        let timestamp = cron.nextRun(new Date(cursor))?.getTime();
-        const boundary = (Math.floor(cursor / MINUTE) + 1) * MINUTE;
-        // A DST gap can synthesize a run at the boundary. Searches start at the boundary itself.
-        if (timestamp === boundary && !cron.match(new Date(boundary))) {
-          timestamp = cron.nextRun(new Date(boundary))?.getTime();
-        }
+        const timestamp = cron.nextRun(new Date(cursor))?.getTime();
         if (timestamp === undefined || timestamp <= cursor || timestamp >= end) break;
         next.push(timestamp);
         cursor = timestamp;

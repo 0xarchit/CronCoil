@@ -59,11 +59,17 @@ const migrations = [
   'INSERT INTO daily_attempts (day, attempts) SELECT day, attempts FROM usage_legacy',
   'DROP TABLE usage_legacy',
   'CREATE INDEX deliveries_run ON deliveries(run_id)',
+  `ALTER TABLE jobs ADD COLUMN execution_revision INTEGER NOT NULL DEFAULT 1;
+   UPDATE jobs SET execution_revision = revision;
+   DELETE FROM settings WHERE key = 'cleanupAt';`,
+  `CREATE TABLE login_failures (client TEXT PRIMARY KEY, minute INTEGER NOT NULL, count INTEGER NOT NULL);
+   CREATE INDEX login_failures_minute ON login_failures(minute);
+   DELETE FROM settings WHERE key = 'loginLimit';`,
 ];
 export type JobRow = {
   id: string; name: string; config: string; method: string; origin: string; has_auth: number;
   revision: number; enabled: number; next: number | null; last: string | null;
-  failures: number; completed: number; deleted: number;
+  failures: number; completed: number; deleted: number; execution_revision: number;
 };
 export type RunRow = {
   id: string; job_id: string; job_name: string; revision: number; source: 'scheduled' | 'manual';
@@ -90,13 +96,14 @@ export class Store {
     return this.storage.sql.exec(sql, ...values).rowsWritten;
   }
   migrate() {
-    this.storage.transactionSync(() => {
+    return this.storage.transactionSync(() => {
       this.write('CREATE TABLE IF NOT EXISTS migrations (version INTEGER PRIMARY KEY)');
       const version = this.value('SELECT COALESCE(MAX(version), 0) AS value FROM migrations');
       for (let i = version; i < migrations.length; i++) {
         this.write(migrations[i]);
         this.write('INSERT INTO migrations VALUES (?)', i + 1);
       }
+      return version < migrations.length;
     });
   }
   get<T>(key: string, fallback: T): T {
@@ -125,21 +132,34 @@ export class Store {
     this.write(`INSERT INTO daily_attempts (day, attempts) VALUES (?, ?)
       ON CONFLICT(day) DO UPDATE SET attempts = attempts + excluded.attempts`, utcDay(now), attempts);
   }
+  cleanupDue(retention: number) {
+    const oldest = this.one<{ at: number | null }>(`SELECT MIN(at) AS at FROM (
+      SELECT MIN(a.finished) AS at FROM attempts a JOIN runs r ON r.id = a.run_id WHERE r.finished IS NOT NULL
+      UNION ALL SELECT MIN(finished) FROM deliveries
+      UNION ALL SELECT MIN(finished) FROM runs r
+        WHERE NOT EXISTS (SELECT 1 FROM attempts a WHERE a.run_id = r.id)
+        AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.run_id = r.id)
+    )`)?.at;
+    const deleted = this.one(`SELECT 1 FROM jobs j WHERE deleted = 1
+      AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.job_id = j.id) LIMIT 1`);
+    const deadline = deleted ? 0 : oldest == null ? Infinity : oldest + retention * DAY;
+    return Math.max(deadline, this.get('cleanupAt', 0));
+  }
   cleanup(now: number, retention: number) {
-    if (this.get('cleanupAt', 0) > now) return;
+    if (this.cleanupDue(retention) > now) return;
     const cutoff = now - retention * DAY;
     let removed = 0;
-    for (const table of ['attempts', 'deliveries'] as const) {
-      removed += this.write(`DELETE FROM ${table} WHERE id IN (SELECT id FROM ${table} WHERE finished < ? LIMIT 100)`, cutoff);
-    }
-    removed += this.write(`DELETE FROM runs WHERE id IN (SELECT id FROM runs r WHERE finished < ?
+    removed += this.write(`DELETE FROM attempts WHERE id IN (SELECT a.id FROM attempts a
+      JOIN runs r ON r.id = a.run_id WHERE a.finished <= ? AND r.finished IS NOT NULL ORDER BY a.finished LIMIT 100)`, cutoff);
+    removed += this.write('DELETE FROM deliveries WHERE id IN (SELECT id FROM deliveries WHERE finished <= ? ORDER BY finished LIMIT 100)', cutoff);
+    removed += this.write(`DELETE FROM runs WHERE id IN (SELECT id FROM runs r WHERE finished <= ?
       AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.run_id = r.id)
       AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.run_id = r.id) LIMIT 100)`, cutoff);
-    this.write(`DELETE FROM jobs WHERE id IN (SELECT id FROM jobs j WHERE deleted = 1
+    removed += this.write(`DELETE FROM jobs WHERE id IN (SELECT id FROM jobs j WHERE deleted = 1
       AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.job_id = j.id) LIMIT 100)`);
     this.write('DELETE FROM daily_attempts WHERE day < ?', utcDay(now) - 30 * DAY);
     this.write('DELETE FROM sessions WHERE expires <= ?', now);
-    this.set('cleanupAt', now + (removed >= 100 ? 300000 : DAY));
+    this.set('cleanupAt', removed >= 100 ? now + 300000 : 0);
   }
   logs(filters: URLSearchParams) {
     const rawCursor = filters.get('cursor');

@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { distributeRelease, pushRelease } from '../scripts/distribute-release.mjs';
+import { distributeRelease, proposeRelease, pushRelease } from '../scripts/distribute-release.mjs';
 import { git, prepareRelease, readRelease, releaseFile, upstream } from '../scripts/release-patch.mjs';
 
 const gitText = (cwd, ...args) => git(cwd, args).toString().trim();
@@ -62,7 +62,7 @@ function fixture(t, { conflict = false, rename = false } = {}) {
 test('release patches update independent imports and keep Worker config and local files', t => {
   const { installed, base, first, target } = fixture(t);
   assert.throws(() => gitText(installed, 'merge-base', base, first), { status: 1 });
-  const author = { name: 'croncoil-updates[bot]', email: '1234+croncoil-updates[bot]@users.noreply.github.com' };
+  const author = { name: 'croncoil-updates[bot]', email: 'croncoil-updates@croncoil.invalid' };
   const candidate = prepareRelease(installed, base, target, '0.10.0', author);
   assert.equal(gitText(installed, 'rev-parse', `${candidate}^`), base);
   assert.equal(gitText(installed, 'show', '-s', '--format=%an <%ae>', candidate), `${author.name} <${author.email}>`);
@@ -86,7 +86,7 @@ test('conflicts and Worker identity changes leave the installed tree alone', t =
   }
 });
 
-test('release pushes preserve concurrent branch changes and fast-forward the reviewed tip', t => {
+test('release pushes publish a candidate without changing the production branch', t => {
   const { installed, base, target } = fixture(t);
   const remote = join(dirname(installed), 'remote.git');
   gitText(installed, 'clone', '--quiet', '--bare', '.', remote);
@@ -94,12 +94,42 @@ test('release pushes preserve concurrent branch changes and fast-forward the rev
   write(installed, 'owner-edit.txt', 'created while an update was prepared');
   const newBase = commit(installed, 'Installation owner edit');
   gitText(installed, 'push', '--', remote, 'HEAD:refs/heads/main');
-  assert.throws(() => pushRelease(installed, remote, base, candidate));
+  pushRelease(installed, remote, base, candidate, '0.10.0');
   assert.equal(gitText(remote, 'rev-parse', 'refs/heads/main'), newBase);
+  assert.equal(gitText(remote, 'rev-parse', 'refs/heads/croncoil/update-v0.10.0'), candidate);
   const reviewed = prepareRelease(installed, newBase, target, '0.10.0');
-  pushRelease(installed, remote, newBase, reviewed);
-  assert.equal(gitText(remote, 'rev-parse', 'refs/heads/main'), reviewed);
-  assert.equal(gitText(remote, 'show', `${reviewed}:owner-edit.txt`), 'created while an update was prepared');
+  assert.throws(() => pushRelease(installed, remote, newBase, reviewed, '0.10.0'));
+  assert.equal(gitText(remote, 'rev-parse', 'refs/heads/main'), newBase);
+});
+
+test('release proposals are idempotent and leave an unmerged candidate off main', async t => {
+  const { installed, base, target } = fixture(t);
+  const remote = join(dirname(installed), 'remote.git');
+  gitText(installed, 'clone', '--quiet', '--bare', '.', remote);
+  const commit = prepareRelease(installed, base, target, '0.10.0');
+  let published;
+  let writes = 0;
+  const options = {
+    cwd: installed, remote, base, commit, version: '0.10.0', name: 'example/installation',
+    bot: 'croncoil-updates[bot]', token: 'fixture',
+    request: async (path, _token, { body } = {}) => {
+      if (!body) {
+        assert.match(path, /\/pulls\?state=all&base=main&head=/);
+        return published ? [{ user: { login: 'croncoil-updates[bot]' } }] : [];
+      }
+      writes++;
+      assert.equal(body.head, 'croncoil/update-v0.10.0');
+      assert.equal(body.base, 'main');
+      assert.equal(gitText(remote, 'rev-parse', 'refs/heads/' + body.head), commit);
+      if (writes === 1) throw new Error('Pull request permission was denied');
+      published = body;
+    },
+  };
+  await assert.rejects(proposeRelease(options), /permission was denied/);
+  assert.equal(await proposeRelease(options), 'updated');
+  assert.equal(await proposeRelease(options), 'skipped');
+  assert.equal(writes, 2);
+  assert.equal(gitText(remote, 'rev-parse', 'refs/heads/main'), base);
 });
 
 test('distribution only writes opted-in CronCoil repositories and isolates failures', async () => {
@@ -118,6 +148,7 @@ test('distribution only writes opted-in CronCoil repositories and isolates failu
         assert.equal(token, 'jwt');
         assert.ok(options.body.permissions.contents);
         if (options.body.permissions.contents === 'read') return { token: 'read' };
+        assert.equal(options.body.permissions.pull_requests, 'write');
         writeScopes.push(options.body.repository_ids);
         return { token: 'write' };
       }

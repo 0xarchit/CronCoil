@@ -17,7 +17,7 @@ export async function bundleWorker() {
   if (run.status !== 0) throw run.error ?? new Error('Wrangler dry run failed');
 }
 
-export async function runtime({ persist, token = owner, encryptionKey = key, onFetch, bundle = workerBundle } = {}) {
+export async function runtime({ persist, token = owner, encryptionKey = key, onFetch, onDns, bundle = workerBundle } = {}) {
   const js = resolve(bundle, 'index.js');
   const { assets, compatibility_date } = JSON.parse(await readFile('wrangler.jsonc', 'utf8'));
   const options = convertV4MiniflareOptions({
@@ -40,6 +40,8 @@ export async function runtime({ persist, token = owner, encryptionKey = key, onF
       if (url.hostname === 'cloudflare-dns.com') {
         const host = url.searchParams.get('name');
         const type = Number(url.searchParams.get('type'));
+        const override = await onDns?.(host, type);
+        if (override) return override;
         return Response.json({ Status: 0, Answer: type === 1 ? [{
           type, data: host === 'blocked.example.com' ? '127.0.0.1' : '93.184.215.14',
         }] : [] });

@@ -72,7 +72,7 @@ export async function distributeRelease({ request, jwt, version, updateRepositor
             result.skipped++;
             continue;
           }
-          const writeToken = await installationToken(request, jwt, installation.id, { contents: 'write' }, repo.id);
+          const writeToken = await installationToken(request, jwt, installation.id, { contents: 'write', pull_requests: 'write' }, repo.id);
           result[await updateRepository(repo.full_name, writeToken)]++;
         } catch {
           result.failed++;
@@ -125,17 +125,46 @@ function updater(cwd, target, version, request, jwt) {
       return 'blocked';
     }
     if (!commit) return 'skipped';
-    pushRelease(cwd, remote, base, commit, auth);
-    return 'updated';
+    return proposeRelease({ cwd, remote, base, commit, version, auth, request, name, token, bot: author.name });
   };
 }
 
-export function pushRelease(cwd, remote, base, commit, auth) {
-  // The lease makes the ref update conditional on the same tip used to prepare the fast-forward.
+export function pushRelease(cwd, remote, base, commit, version, auth) {
+  versionParts(version);
   const parent = git(cwd, ['rev-parse', `${commit}^`]).toString().trim();
   if (parent !== base) throw new Error('Release commit must extend the installed branch tip.');
-  const branch = 'refs/heads/main';
-  git(cwd, ['push', `--force-with-lease=${branch}:${base}`, '--', remote, `${commit}:${branch}`], auth);
+  const head = 'croncoil/update-v' + version;
+  const branch = 'refs/heads/' + head;
+  const existing = git(cwd, ['ls-remote', '--refs', '--', remote, branch], auth).toString().trim().split('\t')[0];
+  if (!existing) {
+    git(cwd, ['push', `--force-with-lease=${branch}:`, '--', remote, `${commit}:${branch}`], auth);
+  } else if (existing !== commit) {
+    git(cwd, ['fetch', '--no-tags', '--no-recurse-submodules', '--', remote, branch], auth);
+    const fetched = git(cwd, ['rev-parse', 'FETCH_HEAD']).toString().trim();
+    const fingerprint = ref => git(cwd, ['rev-parse', `${ref}^`, `${ref}^{tree}`]).toString();
+    if (fetched !== existing || fingerprint(fetched) !== fingerprint(commit)) {
+      throw new Error('The release branch already contains different changes.');
+    }
+  }
+  return head;
+}
+
+export async function proposeRelease({ cwd, remote, base, commit, version, auth, request, name, token, bot }) {
+  const head = 'croncoil/update-v' + version;
+  const pulls = `/repos/${name}/pulls`;
+  const existing = await request(pulls + '?' + new URLSearchParams({
+    state: 'all', base: 'main', head: name.split('/')[0] + ':' + head,
+  }), token);
+  if (existing.length) {
+    if (existing.some(pull => pull.user?.login === bot)) return 'skipped';
+    throw new Error('The update branch already has a pull request.');
+  }
+  pushRelease(cwd, remote, base, commit, version, auth);
+  await request(pulls, token, { body: {
+    head, base: 'main', title: 'Update CronCoil to v' + version,
+    body: 'Review the merged changes and wait for the installation checks to pass before merging. Production deploys from main.',
+  } });
+  return 'updated';
 }
 
 async function main() {
@@ -157,7 +186,7 @@ async function main() {
   const jwt = () => appJwt(id, privateKey);
   const result = await distributeRelease({ request, jwt, version, updateRepository: updater(cwd, target, version, request, jwt) });
   // Upstream Actions logs are public. Never print installation identities or raw Git errors from them.
-  console.log(`Updated ${result.updated}, skipped ${result.skipped}, blocked ${result.blocked}, failed ${result.failed}.`);
+  console.log(`Proposed ${result.updated}, skipped ${result.skipped}, blocked ${result.blocked}, failed ${result.failed}.`);
   if (result.blocked || result.failed) process.exitCode = 1;
 }
 

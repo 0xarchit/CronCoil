@@ -30,7 +30,9 @@ test('cron handles fixed-time DST gaps and folds and finds the last eligible min
   const gap = date('2026-03-08T07:00:00Z');
   const fold = date('2026-11-01T05:30:00Z');
   assert.deepEqual(scheduleInfo(spring, date('2026-03-08T00:00:00Z'), 2).next, [gap, date('2026-03-09T06:30:00Z')]);
-  assert.equal(nextSchedule(spring, gap - 30_000), date('2026-03-09T06:30:00Z'));
+  assert.equal(nextSchedule(spring, gap - 30_000), gap);
+  assert.equal(nextSchedule(spring, gap), date('2026-03-09T06:30:00Z'));
+  assert.equal(scheduleInfo(spring, gap - 30_000, 0, gap).latest, gap);
   assert.deepEqual(scheduleInfo(fall, date('2026-11-01T00:00:00Z'), 2).next, [fold, date('2026-11-02T06:30:00Z')]);
   assert.equal(scheduleInfo(cron('*/5 * * * *', 'UTC'), 0, 0, 10 * minute).latest, 10 * minute);
   assert.equal(scheduleInfo(cron('*/5 * * * *', 'UTC', 5 * minute, 10 * minute), 0, 0, 10 * minute).latest, 5 * minute);

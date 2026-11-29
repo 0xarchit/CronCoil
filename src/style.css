@@ -273,7 +273,7 @@ td small.job-summary { display: flex; gap: .36rem; align-items: baseline; }
 .badge::before { content: ""; width: .34rem; height: .34rem; flex: none; border-radius: 50%; background: currentColor; }
 .badge.active, .badge.success, .notice { background: var(--positive-bg); color: var(--positive); }
 .badge.failure, .badge.interrupted, .error { background: var(--negative-bg); color: var(--negative); }
-.badge.paused, .badge.running { background: var(--warning-bg); color: var(--warning); }
+.badge.paused, .badge.running, .badge.blocked { background: var(--warning-bg); color: var(--warning); }
 .toolbar { @apply flex flex-wrap items-center gap-2; padding: .78rem .95rem; }
 .toolbar-count { margin-left: auto; color: var(--muted); font-size: .78rem; font-variant-numeric: tabular-nums; }
 .search { display: flex; position: relative; align-items: center; color: var(--muted); min-width: min(100%, 12rem); }

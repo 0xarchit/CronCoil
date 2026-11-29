@@ -1,6 +1,6 @@
 import type { Notification, RequestConfig } from '../src/model';
 import { assertions } from './engine';
-import { approvedFetch, boundedBody, DestinationError } from './outbound';
+import { approvedFetch, boundedBody, DestinationError, DnsUnavailable } from './outbound';
 import { statusRanges } from './validation';
 import { base64 } from './crypto';
 
@@ -33,13 +33,13 @@ export async function executeHttp(config: RequestConfig, run: string, hosts: str
     const body = config.body.type === 'none' ? undefined : config.body.type === 'form'
       ? new URLSearchParams(config.body.value).toString() : config.body.value;
     if (config.body.type !== 'none' && !headers.has('content-type')) headers.set('content-type', types[config.body.type]);
-    const response = await approvedFetch(url, { method: config.method, headers, body, signal: controller.signal,
+    const { response, redirected } = await approvedFetch(url, { method: config.method, headers, body, signal: controller.signal,
       ...(config.wake ? { cache: 'no-store' as const } : {}) },
       config.follow, hosts, own);
     status = response.status;
     let error: string | null = statusRanges(config.expected).some(([low, high]) => status! >= low && status! <= high)
       ? null : 'Unexpected HTTP status';
-    const previewEnabled = config.preview && credentialFree;
+    const previewEnabled = config.preview && credentialFree && !redirected;
     const marker = config.wake?.readyText;
     let preview: string | null = null;
     if (marker || config.assertions.length || previewEnabled) {
@@ -58,7 +58,8 @@ export async function executeHttp(config: RequestConfig, run: string, hosts: str
     return { status, error, preview, outcome: error ? 'failure' : 'success', retryable };
   } catch (error) {
     const blocked = error instanceof DestinationError;
-    return { ...failed(blocked ? error.message : controller.signal.aborted ? 'Request timed out' : 'HTTP request failed', !blocked),
+    return { ...failed(blocked || error instanceof DnsUnavailable ? error.message :
+      controller.signal.aborted ? 'Request timed out' : 'HTTP request failed', !blocked),
       status };
   } finally { clearTimeout(timer); }
 }
@@ -80,7 +81,7 @@ export async function notify(config: Notification, message: string, hosts: strin
       chat_id: config.chat, text: message, message_thread_id: config.topicId ?? undefined,
     } :
       config.type === 'discord' ? { content: message, allowed_mentions: { parse: [] } } : { message };
-    const response = await approvedFetch(url, { method: 'POST', headers: { 'content-type': 'application/json' },
+    const { response } = await approvedFetch(url, { method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify(payload), signal: controller.signal }, false, hosts, own);
     await response.body?.cancel().catch(() => {});
     return { error: response.ok ? null : 'Notification returned HTTP ' + response.status };

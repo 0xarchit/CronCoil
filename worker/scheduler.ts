@@ -30,14 +30,18 @@ export class Scheduler extends DurableObject<Env> {
     this.db = new Store(ctx.storage);
     this.queue = new Queue(this.db, env);
     this.auth = new Auth(this.db, env);
-    ctx.blockConcurrencyWhile(async () => { this.db.migrate(); });
+    ctx.blockConcurrencyWhile(async () => {
+      if (this.db.migrate()) await this.queue.change(() => this.queue.reconcileIntervals(Date.now()));
+    });
   }
   alarm() { return this.queue.alarm(); }
   private view(job: JobRow, now: number): Job {
     const config = this.db.config(job);
     return { ...config, id: job.id, enabled: !!job.enabled, revision: job.revision, next: job.next, last: job.last,
       failures: job.failures, scheduleDescription: scheduleInfo(config.schedule, now, 0).description,
-      state: job.completed ? 'completed' : !job.enabled ? 'paused' : job.next === null &&
+      state: job.completed ? 'completed' : !job.enabled ? 'paused'
+        : !meetsMinimumInterval(config.schedule, this.db.settings().minInterval) &&
+          (config.schedule.end == null || config.schedule.end > now) ? 'blocked' : job.next === null &&
         !this.db.one('SELECT 1 FROM runs WHERE job_id = ? AND finished IS NULL', job.id) ? 'expired' : 'active',
       request: { method: job.method as RequestConfig['method'], origin: job.origin, hasAuth: !!job.has_auth } };
   }
@@ -64,16 +68,17 @@ export class Scheduler extends DurableObject<Env> {
   }
   private async save(input: Record<string, unknown>, own: string, now: number, old?: JobRow) {
     const settings = this.db.settings();
-    const config = readJob(input, settings, now, old ? this.db.config(old).schedule : undefined);
     const previous = old && this.db.config(old);
-    const changed = !previous || JSON.stringify(config.schedule) !== JSON.stringify(previous.schedule);
+    const config = readJob(input, old ? { ...settings, minInterval: 1 } : settings, now, previous?.schedule);
+    const scheduleChanged = !previous || JSON.stringify(config.schedule) !== JSON.stringify(previous.schedule);
     if (old && input.revision !== old.revision) conflict('Job changed. Reload before saving.');
     const currentPayload = old && this.db.encrypted(old.id);
-    const request = input.request !== undefined ? readRequest(input.request,
-      currentPayload ? await decrypt<RequestConfig>(currentPayload, this.env.CRONCOIL_ENCRYPTION_KEY) : undefined,
-      settings.allowlist, own) : undefined;
+    const saved = input.request !== undefined && currentPayload
+      ? await decrypt<RequestConfig>(currentPayload, this.env.CRONCOIL_ENCRYPTION_KEY) : undefined;
+    const request = input.request !== undefined ? readRequest(input.request, saved, settings.allowlist, own) : undefined;
     if (!request && !old) invalid('Enter a request configuration');
-    const payload = request ? await encrypt(request, this.env.CRONCOIL_ENCRYPTION_KEY) : undefined;
+    const requestChanged = request !== undefined && JSON.stringify(request) !== JSON.stringify(saved);
+    const payload = requestChanged ? await encrypt(request, this.env.CRONCOIL_ENCRYPTION_KEY) : undefined;
     const id = old?.id ?? crypto.randomUUID();
     await this.queue.change(() => {
       this.verifyDestinations(config.notificationIds);
@@ -83,17 +88,25 @@ export class Scheduler extends DurableObject<Env> {
       }
       const current = old ? this.required(id) : undefined;
       if (current && current.revision !== old?.revision) conflict('Job changed. Reload before saving.');
-      const completed = changed ? 0 : current?.completed ?? 0;
-      const savedNext = config.schedule.kind.type === 'random' && !changed ? current?.next : undefined;
-      const next = config.enabled && !completed ? savedNext ?? nextSchedule(config.schedule, now) : null;
-      if (config.enabled && changed && next === null) invalid('This schedule has no future occurrence within its date bounds');
+      const enabledChanged = !!current?.enabled !== config.enabled;
+      const permitted = meetsMinimumInterval(config.schedule, this.db.settings().minInterval);
+      if (!permitted && (scheduleChanged || config.enabled && enabledChanged)) {
+        invalid('Update the interval to meet the installation minimum');
+      }
+      const executionChanged = scheduleChanged || enabledChanged || requestChanged || config.missed !== previous?.missed;
+      const completed = scheduleChanged ? 0 : current?.completed ?? 0;
+      const next = !config.enabled || completed || !permitted ? null :
+        current && !scheduleChanged && !enabledChanged
+          ? current.next ?? (executionChanged && config.schedule.kind.type === 'random' ? nextSchedule(config.schedule, now) : null)
+          : nextSchedule(config.schedule, now);
+      if (config.enabled && scheduleChanged && next === null) invalid('This schedule has no future occurrence within its date bounds');
       if (old) {
-        this.queue.cancelUnstarted(id, now);
+        if (executionChanged) this.queue.cancelUnstarted(id, now);
         this.db.write(`UPDATE jobs SET name = ?, config = ?, method = ?, origin = ?, has_auth = ?,
-          revision = revision + 1, enabled = ?, next = ?, completed = ? WHERE id = ?`,
+          revision = revision + 1, execution_revision = execution_revision + ?, enabled = ?, next = ?, completed = ? WHERE id = ?`,
           config.name, JSON.stringify(config), request?.method ?? old.method,
           request ? new URL(request.url).origin : old.origin, request ? Number(request.auth.type !== 'none') : old.has_auth,
-          Number(config.enabled), next, completed, id);
+          Number(executionChanged), Number(config.enabled), next, completed, id);
       } else {
         this.capacity();
         this.db.write('INSERT INTO jobs (id, name, config, method, origin, has_auth, revision, enabled, next) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
@@ -117,7 +130,7 @@ export class Scheduler extends DurableObject<Env> {
         this.db.write('INSERT INTO requests VALUES (?, ?)', id, this.db.encrypted(old.id)!);
       } else if (action === 'delete') {
         this.queue.cancelUnstarted(id, now);
-        this.db.write('UPDATE jobs SET deleted = 1, enabled = 0, next = NULL, revision = revision + 1 WHERE id = ?', id);
+        this.db.write('UPDATE jobs SET deleted = 1, enabled = 0, next = NULL, revision = revision + 1, execution_revision = execution_revision + 1 WHERE id = ?', id);
         this.db.write('DELETE FROM requests WHERE job_id = ?', id);
       } else {
         const config = this.db.config(old);
@@ -131,7 +144,7 @@ export class Scheduler extends DurableObject<Env> {
         const next = config.enabled && !old.completed ? nextSchedule(config.schedule, now) : null;
         if (config.enabled && next === null) conflict('Update the schedule before resuming this job');
         this.queue.cancelUnstarted(id, now);
-        this.db.write('UPDATE jobs SET config = ?, enabled = ?, next = ?, revision = revision + 1 WHERE id = ?',
+        this.db.write('UPDATE jobs SET config = ?, enabled = ?, next = ?, revision = revision + 1, execution_revision = execution_revision + 1 WHERE id = ?',
           JSON.stringify(config), Number(config.enabled), next, id);
       }
     });
@@ -225,7 +238,7 @@ export class Scheduler extends DurableObject<Env> {
     const mutation = !['GET', 'HEAD'].includes(method);
     if (mutation) sameOrigin(req);
     if (resource === 'login' && !id && method === 'POST') {
-      const result = await this.auth.login(await body(req, 1024), now);
+      const result = await this.auth.login(await body(req, 1024), req.headers.get('x-croncoil-client'));
       return json({ csrf: result.csrf, expires: result.expires }, 200, { 'set-cookie': result.cookie });
     }
     const session = await this.auth.session(req, mutation);
@@ -261,8 +274,10 @@ export class Scheduler extends DurableObject<Env> {
       if (method === 'PUT') {
         const settings = readSettings(await body(req));
         await this.queue.change(() => {
-          if (this.db.settings().retention !== settings.retention) this.db.set('cleanupAt', 0);
+          const previous = this.db.settings();
+          if (previous.retention !== settings.retention) this.db.set('cleanupAt', 0);
           this.db.set('preferences', settings);
+          if (previous.minInterval !== settings.minInterval) this.queue.reconcileIntervals(Date.now());
           this.db.cleanup(now, settings.retention);
         });
         return json(settings);

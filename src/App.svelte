@@ -42,6 +42,7 @@
   let filter = $state('');
   let sort = $state('next');
   let logsVersion = $state(0);
+  let logsRefresh = $state(0);
   let mobileOpen = $state(false);
   let mobileToggle = $state<HTMLButtonElement>();
   let dark = $state(document.documentElement.dataset.theme === 'dark' ||
@@ -131,7 +132,8 @@
   onMount(() => {
     onSessionExpired(signOut);
     void start();
-    return () => { onSessionExpired(); activeLoad?.abort(); };
+    const poll = setInterval(refreshMonitoring, FRESH_MS);
+    return () => { clearInterval(poll); onSessionExpired(); activeLoad?.abort(); };
   });
   async function login(event: SubmitEvent) {
     event.preventDefault();
@@ -148,7 +150,7 @@
     } catch (error) { issue = message(error); }
     finally { busy = false; }
   }
-  async function load(force = false) {
+  async function load(force = false, quiet = false) {
     if (!authenticated) return;
     const page = route;
     if (loadingPath === page) return;
@@ -181,9 +183,10 @@
         notificationDefaults = channels.defaults;
       }
       loadedAt[page] = Date.now();
-      if (force) logsVersion++;
+      if (quiet) logsRefresh++;
+      else if (force) logsVersion++;
     } catch (error) {
-      if (!controller.signal.aborted) issue = message(error);
+      if (!controller.signal.aborted && !quiet) issue = message(error);
     } finally {
       if (activeLoad === controller) { activeLoad = undefined; loadingPath = undefined; }
     }
@@ -193,9 +196,12 @@
     issue = '';
     await load(true);
   }
-  function refreshQuietly() {
-    if (!document.hidden && !editor && route !== '/settings' && !busy && !refreshing &&
-        Date.now() - (loadedAt[route] ?? 0) >= FRESH_MS) void refresh();
+  function refreshMonitoring() {
+    if (!document.hidden && authenticated && !editor && !busy && !refreshing &&
+        (route === '/' || route === '/jobs' || route === '/logs' || currentJob)) void load(true, true);
+  }
+  function refreshOnVisibility() {
+    if (Date.now() - (loadedAt[route] ?? 0) >= FRESH_MS) refreshMonitoring();
   }
   function handleKeydown(event: KeyboardEvent) {
     if (event.key !== 'Escape' || !mobileOpen) return;
@@ -226,9 +232,11 @@
     delete loadedAt[page + '/edit'];
   }
   function savePreferences(value: Settings) {
+    const minimumChanged = settings.minInterval !== value.minInterval;
     settings = value;
     for (const page of Object.keys(loadedAt)) {
-      if (page === '/jobs/new' || page.endsWith('/edit')) loadedAt[page] = 0;
+      if (page === '/jobs/new' || page.endsWith('/edit') ||
+          (minimumChanged && (page === '/' || page === '/jobs' || routes.test(page)))) loadedAt[page] = 0;
     }
   }
   function saveDefaults(value: NotificationPolicy) { notificationDefaults = value; }
@@ -286,7 +294,7 @@
 </script>
 
 <svelte:window onclick={intercept} onkeydown={handleKeydown} onpopstate={() => syncRoute()} />
-<svelte:document onvisibilitychange={refreshQuietly}/>
+<svelte:document onvisibilitychange={refreshOnVisibility}/>
 
 {#if booting}
   <div class="center-screen"><div class="boot-card" role="status"><img src="/assets/croncoil.svg" width="42" height="42" alt=""/><strong>CronCoil</strong><span><LoaderCircle class="spin" size={16}/> Opening workspace…</span></div></div>
@@ -354,7 +362,7 @@
             <a class="button primary" href="/jobs/new"><Plus size={17}/> New job</a></div></header>
         <section class="panel table-panel">
           <div class="toolbar"><label class="search"><Search size={16}/><input aria-label="Search jobs" type="search" bind:value={search} placeholder="Search jobs"/></label>
-            <select aria-label="Filter by status" bind:value={filter}><option value="">All statuses</option><option value="active">Active</option><option value="paused">Paused</option><option value="completed">Completed</option><option value="expired">Expired</option></select>
+            <select aria-label="Filter by status" bind:value={filter}><option value="">All statuses</option><option value="active">Active</option><option value="paused">Paused</option><option value="completed">Completed</option><option value="expired">Expired</option><option value="blocked">Blocked by minimum interval</option></select>
             <select aria-label="Sort jobs" bind:value={sort}><option value="next">Next run</option><option value="name">Name</option></select>
             <span class="toolbar-count" aria-live="polite">{shown.length === jobs.length ? jobs.length : shown.length + ' of ' + jobs.length} {jobs.length === 1 ? 'job' : 'jobs'}</span>
           </div>
@@ -374,14 +382,14 @@
                   <td class="job-identity" role="cell"><a class="row-link" href={'/jobs/' + job.id}>{job.name}</a>
                     <small class="job-summary"><span class="method">{job.request.method}</span><span>{job.scheduleDescription}</span></small>
                   </td>
-                  <td class="job-state" role="cell"><span class={'badge ' + job.state}>{job.state}</span></td>
+                  <td class="job-state" role="cell"><span class={'badge ' + job.state}>{job.state === 'blocked' ? 'Blocked by minimum interval' : job.state}</span></td>
                   <td class="job-next" role="cell"><span class="mobile-label" aria-hidden="true">Next run</span>{when(job.next, job.schedule.timezone)}</td>
                   <td class="job-result" role="cell"><span class="mobile-label" aria-hidden="true">Last result</span>
                     {#if job.last}<span class={'badge ' + job.last}>{job.last}</span>{:else}—{/if}
                   </td>
                   <td class="job-actions" role="cell"><div class="actions">
                     <button disabled={!!jobActions[job.id]} class="icon" aria-label={'Run ' + job.name + ' now'} title="Run now" onclick={() => action(job, 'run')}>{#if jobActions[job.id] === 'run'}<LoaderCircle class="spin" size={15}/>{:else}<Zap size={15}/>{/if}</button>
-                    {#if job.state === 'active' || job.state === 'paused'}
+                    {#if job.state === 'active' || job.state === 'paused' || job.state === 'blocked'}
                       <button disabled={!!jobActions[job.id]} class="icon" title={job.enabled ? 'Pause' : 'Resume'} aria-label={(job.enabled ? 'Pause ' : 'Resume ') + job.name} onclick={() => action(job, job.enabled ? 'pause' : 'resume')}>
                         {#if jobActions[job.id] === 'pause' || jobActions[job.id] === 'resume'}<LoaderCircle class="spin" size={15}/>{:else if job.enabled}<Pause size={15}/>{:else}<Play size={15}/>{/if}</button>
                     {/if}</div></td></tr>
@@ -394,7 +402,7 @@
           <div class="actions"><button disabled={!!jobActions[details.id]} onclick={() => action(details!, 'run')}>{#if jobActions[details.id] === 'run'}<LoaderCircle class="spin" size={16}/>{:else}<Zap size={16}/>{/if} Run now</button>
             <a class="button primary" href={'/jobs/' + details.id + '/edit'}><Pencil size={16}/> Edit</a></div></header>
         <section class="panel section">
-          <div class="section-heading"><h2>Configuration</h2><span class={'badge ' + details.state}>{details.state}</span></div>
+          <div class="section-heading"><h2>Configuration</h2><span class={'badge ' + details.state}>{details.state === 'blocked' ? 'Blocked by minimum interval' : details.state}</span></div>
           <dl class="details"><div><dt>Request</dt><dd class="mono">{details.request.method} · {details.request.origin}</dd></div>
             {#if details.request.wakeCheck}<div><dt>Readiness</dt><dd>{details.request.wakeCheck === 'text' ? 'Response contains saved text' : 'Health endpoint returns 2xx'}</dd></div>{/if}
             <div><dt>Notifications</dt><dd>{details.notificationMode === 'custom' ? 'Custom policy' : details.notificationMode === 'off' ? 'Off' : 'Uses defaults'}</dd></div>
@@ -402,7 +410,7 @@
             <div><dt>Consecutive failures</dt><dd>{details.failures}</dd></div>
             {#if details.tags.length}<div><dt>Tags</dt><dd>{details.tags.join(', ')}</dd></div>{/if}</dl>
           <div class="actions">
-            {#if details.state === 'active' || details.state === 'paused'}
+            {#if details.state === 'active' || details.state === 'paused' || details.state === 'blocked'}
               <button disabled={!!jobActions[details.id]} onclick={() => action(details!, details!.enabled ? 'pause' : 'resume')}>{#if jobActions[details.id] === 'pause' || jobActions[details.id] === 'resume'}<LoaderCircle class="spin" size={16}/>{:else if details.enabled}<Pause size={16}/>{:else}<Play size={16}/>{/if} {details.enabled ? 'Pause' : 'Resume'}</button>
             {/if}
             <button disabled={!!jobActions[details.id]} onclick={() => action(details!, 'duplicate')}>{#if jobActions[details.id] === 'duplicate'}<LoaderCircle class="spin" size={16}/>{:else}<Copy size={16}/>{/if} Duplicate</button>
@@ -411,10 +419,10 @@
         </section>
         {#if analytics}<Overview data={analytics} {timezone} compact/>{/if}
         <div class="section-heading"><h2>Execution history</h2><button class="icon refresh" aria-label="Refresh job history" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={17}/></button></div>
-        <Logs job={details.id} timezone={details.schedule.timezone} revision={logsVersion}/>
+        <Logs job={details.id} timezone={details.schedule.timezone} revision={logsVersion} refresh={logsRefresh}/>
       {:else if route === '/logs'}
         <header class="page-head"><h1>Logs</h1><button class="refresh" aria-label="Refresh logs" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={16}/><span>Refresh</span></button></header>
-        {#key routeSearch}<Logs {timezone} revision={logsVersion}/>{/key}
+        {#key routeSearch}<Logs {timezone} revision={logsVersion} refresh={logsRefresh}/>{/key}
       {:else if route === '/settings'}
         <header class="page-head"><h1>Settings</h1><button class="refresh icon" aria-label="Refresh settings" title="Refresh settings" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={16}/></button></header>
         {#if '/settings' in loadedAt}

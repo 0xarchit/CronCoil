@@ -2,9 +2,37 @@ import assert from 'node:assert/strict';
 import { access } from 'node:fs/promises';
 import { test } from 'node:test';
 import { chromium } from 'playwright-core';
-import { bundleWorker, eventually, owner, receiver, runtime } from './runtime.mjs';
+import { bundleWorker, eventually, owner, receiver, runtime, sessionClient } from './runtime.mjs';
 
 const executablePath = process.env.CRONCOIL_CHROME;
+test('the visible Jobs page refreshes after a scheduled run', { skip: !executablePath, timeout: 30_000 }, async t => {
+  await bundleWorker();
+  const mf = await runtime({ onFetch: () => new Response(null, { status: 204 }) });
+  t.after(() => mf.dispose());
+  const api = sessionClient(mf);
+  await api('login', 'POST', { token: owner });
+  await api('settings', 'PUT', { ...(await api('settings')).result, allowlist: [receiver] });
+  const { result: job } = await api('jobs', 'POST', {
+    name: 'Refresh fixture', enabled: false, schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 5 } },
+    request: { url: 'https://' + receiver + '/' },
+  });
+  const browser = await chromium.launch({ executablePath, headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.clock.install();
+  await page.goto((await mf.ready).origin + '/jobs');
+  await page.getByLabel('Owner token', { exact: true }).fill(owner);
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await page.getByRole('link', { name: 'Jobs', exact: true }).click();
+  const row = page.getByRole('row', { name: /Refresh fixture/ });
+  await row.waitFor();
+  assert.equal(await row.getByText('success', { exact: true }).count(), 0);
+  await api('jobs/' + job.id + '/run', 'POST');
+  await eventually(async () => (await api('jobs/' + job.id)).result.last === 'success');
+  await page.clock.runFor(31_000);
+  await row.getByText('success', { exact: true }).waitFor({ timeout: 3000 });
+});
+
 test('production dashboard schedules an India-time job that executes with the browser closed',
   { skip: !executablePath && 'Set CRONCOIL_CHROME to run the Chromium smoke test', timeout: 60000 }, async t => {
     await access(executablePath);

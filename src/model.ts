@@ -82,7 +82,7 @@ export interface Job extends Omit<JobInput, 'request' | 'revision'> {
   revision: number;
   next: number | null;
   failures: number;
-  state: 'active' | 'paused' | 'completed' | 'expired';
+  state: 'active' | 'paused' | 'completed' | 'expired' | 'blocked';
   request: Partial<Omit<RequestConfig, 'wake'>> & {
     method: RequestConfig['method']; origin: string; hasAuth: boolean; wakeCheck?: 'text' | 'status';
   };

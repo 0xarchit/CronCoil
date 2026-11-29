@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { appendFile, cp, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { before, test } from 'node:test';
@@ -17,6 +18,206 @@ async function openDatabase(persist) {
   assert.ok(sqlite, 'Scheduler SQLite file exists');
   return new DatabaseSync(resolve(directory, sqlite));
 }
+
+async function setup(t, options, preferences = {}) {
+  const mf = await runtime(options);
+  t.after(() => mf.dispose());
+  const api = sessionClient(mf);
+  assert.equal((await api('login', 'POST', { token: owner })).status, 200);
+  const settings = { ...(await api('settings')).result, allowlist: [receiver], ...preferences };
+  assert.equal((await api('settings', 'PUT', settings)).status, 200);
+  return { api, settings, mf };
+}
+
+test('metadata edits preserve an outstanding scheduled retry', async t => {
+  let calls = 0;
+  const { api } = await setup(t, { onFetch: () => new Response(null, { status: ++calls === 1 ? 503 : 204 }) });
+  const input = configuration('Before rename', Date.now() + 800, { retries: 1, delay: 1500 });
+  const { result: job } = await api('jobs', 'POST', input);
+  await eventually(async () => (await api('logs')).result.rows.some(row => row.outcome === 'failure'));
+  const { request, ...metadata } = input;
+  assert.equal((await api('jobs/' + job.id, 'PUT', { ...metadata, revision: job.revision, name: 'Renamed' })).status, 200);
+  assert.equal((await api('jobs/' + job.id, 'PUT', { ...metadata, revision: job.revision, name: 'Stale name' })).status, 409);
+  await eventually(async () => (await api('logs')).result.rows.some(row => row.outcome === 'success'), 3500);
+  assert.equal(calls, 2);
+  assert.equal((await api('jobs/' + job.id)).result.state, 'completed');
+});
+
+test('a metadata edit preserves the result of an in-flight occurrence', async t => {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  let started = false;
+  const { api } = await setup(t, { onFetch: async () => {
+    started = true;
+    await held;
+    return new Response(null, { status: 204 });
+  } });
+  const input = configuration('In flight', Date.now() + 800);
+  const { result: job } = await api('jobs', 'POST', input);
+  try {
+    await eventually(() => started);
+    const { request, ...metadata } = input;
+    assert.equal((await api('jobs/' + job.id, 'PUT', { ...metadata, revision: job.revision, name: 'Renamed in flight' })).status, 200);
+  } finally { release(); }
+  const final = await eventually(async () => {
+    const { result } = await api('jobs/' + job.id);
+    return result.state !== 'active' && result;
+  });
+  assert.equal(final.state, 'completed');
+  assert.equal(final.last, 'success');
+});
+
+test('lowering the minimum restores an enabled interval schedule', async t => {
+  const { api, settings } = await setup(t);
+  const schedule = { timezone: zone, kind: { type: 'interval', minutes: 1 }, start: Date.now() + 800 };
+  const { result: job } = await api('jobs', 'POST', { ...configuration('Interval', 0), schedule });
+  await api('settings', 'PUT', { ...settings, minInterval: 2 });
+  const readJob = async () => (await api('jobs/' + job.id)).result;
+  const blocked = await eventually(async () => { const job = await readJob(); return job.next === null && job; });
+  await api('settings', 'PUT', settings);
+  const restored = await readJob();
+  assert.ok(restored.next > Date.now());
+  assert.equal(blocked.state, 'blocked');
+  assert.equal(restored.state, 'active');
+});
+
+test('a retry that expires while waiting still finalizes its failed run', async t => {
+  let requests = 0;
+  let alerts = 0;
+  const { api, settings } = await setup(t, { onFetch: req => {
+    if (new URL(req.url).pathname === '/notify') { alerts++; return new Response(null, { status: 204 }); }
+    requests++;
+    return new Response(null, { status: 503 });
+  } }, { dailyAttempts: 1 });
+  const { result: target } = await api('notifications', 'POST', { type: 'webhook', name: 'Failures', url: 'https://' + receiver + '/notify' });
+  const at = Date.now() + 800;
+  const input = configuration('Retry cutoff', at, { retries: 1, delay: 1000 });
+  input.schedule.end = at + 2600;
+  const { result: job } = await api('jobs', 'POST', { ...input, notificationIds: [target.id], events: ['failure'] });
+  await eventually(async () => (await api('logs')).result.rows.some(row => row.outcome === 'failure'));
+  await new Promise(resolve => setTimeout(resolve, Math.max(0, input.schedule.end + 50 - Date.now())));
+  await api('settings', 'PUT', { ...settings, dailyAttempts: 2 });
+  const final = await eventually(async () => {
+    const { result } = await api('jobs/' + job.id);
+    return result.state !== 'active' && result;
+  });
+  assert.equal(final.last, 'failure');
+  assert.equal(final.failures, 1);
+  assert.equal((await api('analytics?job=' + job.id)).result.failures, 1);
+  await eventually(() => alerts === 1);
+  assert.equal(requests, 1);
+});
+
+test('the alarm starts newly due work while an earlier request is outstanding', async t => {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  let slowStarted = false;
+  let fastStarted = false;
+  const { api } = await setup(t, { onFetch: async req => {
+    if (new URL(req.url).pathname === '/slow') { slowStarted = true; await held; }
+    else fastStarted = true;
+    return new Response(null, { status: 204 });
+  } }, { concurrency: 2 });
+  try {
+    const at = Date.now() + 60_000;
+    const { result: slow } = await api('jobs', 'POST', configuration('Slow', at, { url: 'https://' + receiver + '/slow' }));
+    const { result: fast } = await api('jobs', 'POST', configuration('Fast', at));
+    await api('jobs/' + slow.id + '/run', 'POST');
+    await eventually(() => slowStarted);
+    assert.equal((await api('jobs/' + fast.id + '/run', 'POST')).status, 202);
+    await eventually(() => fastStarted, 2000);
+  } finally { release(); }
+});
+
+test('temporary DNS failures retry', async t => {
+  let queries = 0;
+  const { api } = await setup(t, {
+    onDns: () => {
+      queries++;
+      if (queries === 1) return Response.json({ Status: 2 });
+      if (queries === 2) return new Response(null, { status: 503 });
+    },
+    onFetch: () => new Response(null, { status: 204 }),
+  });
+  const { result: job } = await api('jobs', 'POST', configuration('DNS recovery', Date.now() + 60_000, { retries: 2, delay: 1000 }));
+  await api('jobs/' + job.id + '/run', 'POST');
+  const rows = await eventually(async () => {
+    const { result } = await api('logs');
+    return result.rows.some(row => row.outcome === 'success') && result.rows;
+  }, 5000);
+  assert.deepEqual(rows.map(row => row.outcome), ['success', 'failure', 'failure']);
+});
+
+test('redirected responses omit previews while still checking assertions', async t => {
+  const { api } = await setup(t, {
+    onFetch: req => new URL(req.url).pathname === '/' ?
+      new Response(null, { status: 302, headers: { location: '/final' } }) : new Response('final response'),
+  });
+  const { result: job } = await api('jobs', 'POST', configuration('Redirect', Date.now() + 60_000,
+    { preview: true, follow: true, assertions: [{ type: 'contains', text: 'final response' }] }));
+  await api('jobs/' + job.id + '/run', 'POST');
+  const rows = await eventually(async () => {
+    const { result } = await api('logs');
+    return result.rows.every(row => row.outcome !== 'running') && result.rows.length && result.rows;
+  });
+  assert.equal(rows[0].outcome, 'success');
+  assert.equal(rows[0].preview, null);
+});
+
+test('login rate-limit state affects only the client it belongs to', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'login-state-'));
+  let mf = await runtime({ persist });
+  t.after(() => mf?.dispose());
+  await sessionClient(mf)('settings');
+  await mf.dispose();
+  const db = await openDatabase(persist);
+  const address = '192.0.2.1';
+  const client = createHash('sha256').update('croncoil-login:' + owner + ':' + address).digest('base64');
+  const minute = Math.floor(Date.now() / 60_000);
+  try {
+    db.prepare('INSERT INTO login_failures VALUES (?, ?, 12)').run(client, minute);
+    db.prepare('INSERT INTO login_failures VALUES (?, ?, 12)').run('old-fixture', minute - 1);
+  } finally { db.close(); }
+  mf = await runtime({ persist });
+  const attempt = address => sessionClient(mf)('login', 'POST', { token: owner }, { 'cf-connecting-ip': address });
+  assert.equal((await attempt(address)).status, 429);
+  assert.equal((await attempt('192.0.2.2')).status, 200);
+  await mf.dispose();
+  mf = undefined;
+  const checked = await openDatabase(persist);
+  try { assert.equal(checked.prepare("SELECT COUNT(*) AS count FROM login_failures WHERE client = 'old-fixture'").get().count, 0); }
+  finally { checked.close(); }
+});
+
+test('history expires even when the installation has no enabled jobs', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'idle-retention-'));
+  let mf = await runtime({ persist, onFetch: () => new Response(null, { status: 204 }) });
+  t.after(() => mf?.dispose());
+  const api = sessionClient(mf);
+  await api('login', 'POST', { token: owner });
+  await api('settings', 'PUT', { ...(await api('settings')).result, retention: 1, allowlist: [receiver] });
+  const { result: job } = await api('jobs', 'POST', { ...configuration('Paused', Date.now() + 60_000), enabled: false });
+  await api('jobs/' + job.id + '/run', 'POST');
+  await eventually(async () => (await api('logs')).result.rows.some(row => row.outcome === 'success'));
+  await mf.dispose();
+  const db = await openDatabase(persist);
+  const finished = Date.now() - 86_400_000 + 1900;
+  try {
+    db.prepare('UPDATE runs SET finished = ?').run(finished);
+    db.prepare('UPDATE attempts SET finished = ?').run(finished);
+    db.exec("UPDATE settings SET value = '0' WHERE key = 'cleanupAt'");
+  } finally { db.close(); }
+  mf = await runtime({ persist });
+  const after = sessionClient(mf);
+  await after('login', 'POST', { token: owner });
+  await after('session');
+  await new Promise(resolve => setTimeout(resolve, Math.max(0, finished + 86_400_000 + 650 - Date.now())));
+  await mf.dispose();
+  mf = undefined;
+  const checked = await openDatabase(persist);
+  try { assert.equal(checked.prepare('SELECT COUNT(*) AS count FROM attempts').get().count, 0); }
+  finally { checked.close(); }
+});
 
 test('first login diagnoses missing or malformed deploy secrets without issuing a session', async () => {
   for (const [options, name] of [
@@ -220,7 +421,7 @@ test('runtime blocks private DNS and redirects, redacts credentials, and retries
   assert.equal(retries[0].auth, 'Bearer ' + token);
 });
 
-test('recovers an expired claim after restart and prunes expired history', async t => {
+test('migrates an expired claim with encrypted credentials, resumes its retry and prunes history', async t => {
   const persist = await mkdtemp(resolve('.wrangler', 'recovery-storage-'));
   let mf = await runtime({ persist });
   t.after(() => mf?.dispose());
@@ -228,28 +429,35 @@ test('recovers an expired claim after restart and prunes expired history', async
   await api('login', 'POST', { token: owner });
   await api('settings', 'PUT', { ...(await api('settings')).result, allowlist: [receiver] });
   const at = Date.now() + 60000;
-  const job = (await api('jobs', 'POST', configuration('interrupted', at, { retries: 1, delay: 1000 }))).result;
+  const secret = 'migration-test-credential';
+  const input = configuration('interrupted', at, { retries: 1, delay: 1000, auth: { type: 'bearer', token: secret } });
+  const { result: created } = await api('jobs', 'POST', input);
+  const { request, ...metadata } = input;
+  const { result: job } = await api('jobs/' + created.id, 'PUT', { ...metadata, revision: created.revision, name: 'Legacy revision two' });
+  assert.equal(job.revision, 2);
   await mf.dispose();
 
   // Recreate the preceding schema and the persisted state expected just after a crash.
   const db = await openDatabase(persist);
   try {
     db.exec('DROP INDEX deliveries_run');
-    db.prepare('DELETE FROM migrations WHERE version = (SELECT MAX(version) FROM migrations)').run();
+    db.exec('ALTER TABLE jobs DROP COLUMN execution_revision');
+    db.exec('DROP TABLE login_failures');
+    db.prepare('DELETE FROM migrations WHERE version >= 9').run();
     const recent = Date.now() - 60000;
     const old = Date.now() - 9 * 86400000;
     db.prepare('INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run('old-run', job.id, job.name, 1, 'manual', old, 'success', old);
     db.prepare(`INSERT INTO attempts (id, run_id, job_id, job_name, source, scheduled, started, finished, drift, attempt, outcome)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?)`).run('old-attempt', 'old-run', job.id, job.name, 'manual', old, old, old, 'success');
-    db.prepare('INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, NULL)').run('stale-run', job.id, job.name, 1, 'manual', recent, 'queued');
+    db.prepare('INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, NULL)').run('stale-run', job.id, job.name, job.revision, 'manual', recent, 'queued');
     db.prepare('INSERT INTO pending VALUES (?, ?, ?, ?, ?)').run('stale-run', recent, 1, 'stale-lease', recent + 45000);
     db.prepare(`INSERT INTO attempts (id, run_id, job_id, job_name, source, scheduled, started, drift, attempt, outcome)
       VALUES (?, ?, ?, ?, ?, ?, ?, 0, 1, ?)`).run('stale-attempt', 'stale-run', job.id, job.name, 'manual', recent, recent, 'running');
     db.prepare("UPDATE settings SET value = '0' WHERE key = 'cleanupAt'").run();
   } finally { db.close(); }
-  let calls = 0;
-  mf = await runtime({ persist, onFetch: () => {
-    calls++;
+  const credentials = [];
+  mf = await runtime({ persist, onFetch: req => {
+    credentials.push(req.headers.get('authorization'));
     return new Response(null, { status: 204 });
   } });
   const after = sessionClient(mf);
@@ -261,7 +469,7 @@ test('recovers an expired claim after restart and prunes expired history', async
   });
   assert.deepEqual(rows.map(row => row.outcome), ['success', 'interrupted']);
   assert.equal(rows[1].error, 'Execution interrupted. Delivery is unknown.');
-  assert.equal(calls, 1);
+  assert.deepEqual(credentials, ['Bearer ' + secret]);
   await mf.dispose();
   mf = undefined;
 

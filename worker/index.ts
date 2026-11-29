@@ -16,7 +16,11 @@ export default {
     const scheduler = env.SCHEDULER.getByName('croncoil-installation');
     if (url.pathname.startsWith('/api/')) {
       if (!url.pathname.startsWith('/api/v1/')) return secured(new Response('Not found', { status: 404 }));
-      try { return secured(await scheduler.fetch(req)); }
+      const internal = new Request(req);
+      internal.headers.delete('x-croncoil-client');
+      const client = req.headers.get('cf-connecting-ip');
+      if (client) internal.headers.set('x-croncoil-client', client);
+      try { return secured(await scheduler.fetch(internal)); }
       catch { return secured(Response.json({ code: 'unavailable', message: 'Scheduler is temporarily unavailable' },
         { status: 503, headers: { 'cache-control': 'no-store' } })); }
     }

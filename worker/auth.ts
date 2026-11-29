@@ -2,6 +2,7 @@ import { hash, matches, randomToken, validEncryptionKey, validToken } from './cr
 import type { Env } from './env';
 import { Store } from './storage';
 import { ApiError, object } from './validation';
+import ipaddr from 'ipaddr.js';
 
 const COOKIE = '__Host-croncoil';
 const SESSION_MS = 12 * 60 * 60 * 1000;
@@ -18,7 +19,7 @@ export function sameOrigin(req: Request) {
 }
 export class Auth {
   constructor(private db: Store, private env: Env) {}
-  async login(input: unknown, now: number) {
+  async login(input: unknown, address: string | null) {
     const owner = this.env.CRONCOIL_OWNER_TOKEN;
     if (!validToken(owner)) {
       throw new ApiError(503, 'setup', 'Set CRONCOIL_OWNER_TOKEN to a 43–128 character URL-safe token in Workers Variables and Secrets');
@@ -27,14 +28,18 @@ export class Auth {
       throw new ApiError(503, 'setup', 'Set CRONCOIL_ENCRYPTION_KEY to 32 bytes encoded as Base64 in Workers Variables and Secrets');
     }
     const { token } = object(input);
+    const client = address && ipaddr.isValid(address)
+      ? await hash('croncoil-login:' + owner + ':' + ipaddr.process(address).toString())
+      : 'unavailable';
+    const now = Date.now();
     const minute = Math.floor(now / 60000);
-    const limit = this.db.get('loginLimit', { minute: -1, count: 0 });
-    if (limit.minute === minute && limit.count >= 12) throw new ApiError(429, 'rate_limit', 'Try signing in again in one minute');
+    const reserved = this.db.storage.transactionSync(() => {
+      this.db.write('DELETE FROM login_failures WHERE minute < ?', minute);
+      return this.db.write(`INSERT INTO login_failures VALUES (?, ?, 1)
+        ON CONFLICT(client) DO UPDATE SET count = count + 1 WHERE count < 12`, client, minute);
+    });
+    if (!reserved) throw new ApiError(429, 'rate_limit', 'Try signing in again in one minute');
     if (!validToken(token) || !await matches(token, owner)) {
-      const current = this.db.get('loginLimit', { minute: -1, count: 0 });
-      if (current.minute !== minute || current.count < 12) {
-        this.db.set('loginLimit', { minute, count: current.minute === minute ? current.count + 1 : 1 });
-      }
       throw new ApiError(401, 'credentials', 'Owner token is incorrect');
     }
     const session = randomToken();
@@ -42,6 +47,7 @@ export class Auth {
     const [digest, generation] = await Promise.all([hash(session), hash(owner)]);
     const expires = now + SESSION_MS;
     this.db.storage.transactionSync(() => {
+      this.db.write('UPDATE login_failures SET count = count - 1 WHERE client = ? AND minute = ?', client, minute);
       this.db.write('DELETE FROM sessions WHERE expires <= ? OR generation <> ?', now, generation);
       this.db.write('DELETE FROM sessions WHERE digest IN (SELECT digest FROM sessions ORDER BY expires DESC LIMIT -1 OFFSET 19)');
       this.db.write('INSERT INTO sessions VALUES (?, ?, ?, ?)', digest, csrf, generation, expires);

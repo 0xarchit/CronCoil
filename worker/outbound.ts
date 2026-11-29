@@ -1,6 +1,7 @@
 import ipaddr from 'ipaddr.js';
 
 export class DestinationError extends Error {}
+export class DnsUnavailable extends Error {}
 
 export function hostname(input: string): string {
   const host = input.toLowerCase().replace(/\.$/, '');
@@ -53,10 +54,12 @@ async function verifyDns(host: string, signal: AbortSignal) {
     const answer = await fetch('https://cloudflare-dns.com/dns-query?name=' + encodeURIComponent(host) + '&type=' + type,
       { headers: { accept: 'application/dns-json' }, redirect: 'manual', signal });
     const payload = await boundedBody(answer, 12000);
+    if (answer.status === 429 || answer.status >= 500) throw new DnsUnavailable('DNS resolver temporarily unavailable');
     if (!answer.ok || payload.truncated) throw new DestinationError('DNS verification failed');
     let dns: { Status: number; TC?: boolean; Answer?: { type: number; data: string }[] };
     try { dns = JSON.parse(payload.text); } catch { throw new DestinationError('DNS verification failed'); }
-    if (dns.Status !== 0 || dns.TC || (dns.Answer && !Array.isArray(dns.Answer))) {
+    if (dns?.Status === 2) throw new DnsUnavailable('DNS resolver temporarily unavailable');
+    if (dns?.Status !== 0 || dns.TC || (dns.Answer && !Array.isArray(dns.Answer))) {
       throw new DestinationError('Destination DNS could not be verified');
     }
     for (const record of dns.Answer ?? []) {
@@ -78,7 +81,7 @@ export async function approvedFetch(
     await verifyDns(url.hostname, init.signal);
     const response = await fetch(url.toString(), { ...init, redirect: 'manual' });
     const location = response.headers.get('location');
-    if (!follow || !location || ![301, 302, 303, 307, 308].includes(response.status)) return response;
+    if (!follow || !location || ![301, 302, 303, 307, 308].includes(response.status)) return { response, redirected: hop > 0 };
     await response.body?.cancel().catch(() => {});
     if (hop >= 2) throw new DestinationError('Redirect limit reached');
     let next: URL;
