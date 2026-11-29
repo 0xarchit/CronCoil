@@ -72,7 +72,7 @@ function mergeWrangler(cwd, base, from, to, index) {
   gitText(cwd, ['update-index', '--cacheinfo', `100644,${blob},${file}`], index);
 }
 
-export function prepareRelease(cwd, base, target, version) {
+export function prepareRelease(cwd, base, target, version, author = { name: 'CronCoil Updates', email: 'updates@croncoil.invalid' }) {
   if (readRelease(cwd, target) !== version) throw new Error('The release tag must match croncoil-release.json.');
   const installed = readRelease(cwd, base);
   if (compareVersions(version, installed) <= 0) return null;
@@ -97,7 +97,7 @@ export function prepareRelease(cwd, base, target, version) {
     mergeWrangler(cwd, base, from, target, index);
     const tree = gitText(cwd, ['write-tree'], index);
     if (readRelease(cwd, tree) !== version) throw new Error('Prepared tree did not record the target release.');
-    return gitText(cwd, ['-c', 'user.name=CronCoil Updates', '-c', 'user.email=updates@users.noreply.github.com',
+    return gitText(cwd, ['-c', `user.name=${author.name}`, '-c', `user.email=${author.email}`,
       'commit-tree', tree, '-p', base, '-m', `chore: update CronCoil to v${version}`]);
   } finally {
     rmSync(directory, { recursive: true, force: true });

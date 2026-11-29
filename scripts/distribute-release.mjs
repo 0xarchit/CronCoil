@@ -103,8 +103,16 @@ function authenticatedGit(token) {
   } };
 }
 
-function updater(cwd, target, version) {
-  return (name, token) => {
+function updater(cwd, target, version, request, jwt) {
+  let author;
+  return async (name, token) => {
+    if (!author) {
+      const { slug } = await request('/app', jwt());
+      const bot = `${slug}[bot]`;
+      const { id } = await request(`/users/${encodeURIComponent(bot)}`, token);
+      if (!Number.isSafeInteger(id) || id <= 0) throw new Error('GitHub App bot has no valid user ID.');
+      author = { name: bot, email: `${id}+${bot}@users.noreply.github.com` };
+    }
     const remote = `${gitHost}${name}.git`;
     const auth = authenticatedGit(token);
     const branch = 'refs/heads/main';
@@ -112,7 +120,7 @@ function updater(cwd, target, version) {
     const base = git(cwd, ['rev-parse', 'FETCH_HEAD^{commit}']).toString().trim();
     let commit;
     try {
-      commit = prepareRelease(cwd, base, target, version);
+      commit = prepareRelease(cwd, base, target, version, author);
     } catch {
       return 'blocked';
     }
@@ -146,7 +154,8 @@ async function main() {
   const cwd = process.cwd();
   const target = git(cwd, ['rev-parse', `refs/tags/${tag}^{commit}`]).toString().trim();
   if (target !== sha || readRelease(cwd, target) !== version) throw new Error('Release tag, workflow commit, and version must agree.');
-  const result = await distributeRelease({ request, jwt: () => appJwt(id, privateKey), version, updateRepository: updater(cwd, target, version) });
+  const jwt = () => appJwt(id, privateKey);
+  const result = await distributeRelease({ request, jwt, version, updateRepository: updater(cwd, target, version, request, jwt) });
   // Upstream Actions logs are public. Never print installation identities or raw Git errors from them.
   console.log(`Updated ${result.updated}, skipped ${result.skipped}, blocked ${result.blocked}, failed ${result.failed}.`);
   if (result.blocked || result.failed) process.exitCode = 1;

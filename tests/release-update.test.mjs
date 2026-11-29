@@ -62,8 +62,10 @@ function fixture(t, { conflict = false, rename = false } = {}) {
 test('release patches update independent imports and keep Worker config and local files', t => {
   const { installed, base, first, target } = fixture(t);
   assert.throws(() => gitText(installed, 'merge-base', base, first), { status: 1 });
-  const candidate = prepareRelease(installed, base, target, '0.10.0');
+  const author = { name: 'croncoil-updates[bot]', email: '1234+croncoil-updates[bot]@users.noreply.github.com' };
+  const candidate = prepareRelease(installed, base, target, '0.10.0', author);
   assert.equal(gitText(installed, 'rev-parse', `${candidate}^`), base);
+  assert.equal(gitText(installed, 'show', '-s', '--format=%an <%ae>', candidate), `${author.name} <${author.email}>`);
   assert.equal(gitText(installed, 'show', `${candidate}:scheduler.txt`), 'upgraded');
   assert.equal(gitText(installed, 'show', `${candidate}:local.txt`), 'installation edit');
   assert.equal(gitText(installed, 'show', `${candidate}:.github/workflows/test.yml`), 'installation workflow');
