@@ -1,6 +1,6 @@
 # Contributing to CronCoil
 
-Start with the [local development instructions](../README.md#local-development). Use development-only secrets and public HTTPS endpoints you control.
+Use development-only secrets and public HTTPS endpoints you control.
 
 ## Make a change
 
@@ -15,6 +15,12 @@ npm test
 ```
 
 Set `CRONCOIL_CHROME` to an installed Chrome or Chromium executable to run the browser smoke test. The Worker integration suite uses local fixtures for HTTP, DNS, and notification delivery.
+
+## Run the dashboard locally
+
+Copy `.dev.vars.example` to `.dev.vars`, enter development-only secrets from the [setup page](https://0xarchit.github.io/CronCoil/#deploy), and run `npm run dev`. Wrangler prints the local dashboard URL.
+
+For CLI development and release checks, see [CLI releases](CLI-RELEASE.md).
 
 ## Work on the project site
 
@@ -32,7 +38,7 @@ Open the localhost URL printed by the script. Check a desktop and mobile viewpor
 2. Once the GitHub repository exists, enable **GitHub Actions** as its Pages source and run the [Pages workflow](workflows/pages.yml). It publishes the static site and supplies the repository URL used by the deploy helper. [Configuring the Pages publishing source](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site)
 3. Confirm the [checks workflow](workflows/check.yml) passes and enable private vulnerability reporting.
 4. Before announcing the deploy button, use the published site with a fresh test Worker. Save two generated values, check that the link only includes the public repository URL, enter the values in Cloudflare, and wait for the build. Sign in, approve a controlled endpoint, schedule a one-time job, close the dashboard, and confirm the run in Logs. Verify the browser reload path after the first run.
-5. Keep the original encryption key when checking an upgrade. If the update includes SQL migrations, review the [recovery guidance](../README.md#security-and-operations) before testing rollback.
+5. Keep the original encryption key when checking an upgrade. If the update includes SQL migrations, review the [CLI release and recovery checks](CLI-RELEASE.md#prepare-and-test-a-release) before testing rollback.
 
 ## Review a scheduler or storage change
 
