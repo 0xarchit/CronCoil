@@ -39,6 +39,7 @@ function fixture(opts = {}) {
   const workers = new Map([[account, [{ id: 'croncoil', tag: 'tag-a' }]], [other, [{ id: 'croncoil', tag: 'tag-b' }]]]);
   if (opts.empty) workers.set(account, []);
   if (opts.multi) workers.get(account).push({ id: 'croncoil-test', tag: 'tag-test' });
+  if (opts.unboundWorker) workers.get(account).unshift({ id: 'unbound-worker', tag: 'tag-unbound' });
   let current = 'baseline';
   let deployment = 'deployment-a';
   let uuidOnWorker = uuid;
@@ -84,7 +85,8 @@ function fixture(opts = {}) {
         assert.equal(await part.text(), bundle.assets[0].content);
         return opts.assetFails ? error(500) : yes({ jwt: 'asset-completion' });
       }
-      assert.equal(init.headers.authorization, 'Bearer fixture-api-token');
+      assert.equal(init.headers.authorization, path.endsWith('/triggers') && opts.buildsToken
+        ? 'Bearer fixture-builds-token' : 'Bearer fixture-api-token');
       if (path === '/accounts') return yes([{ id: account, name: 'Personal' }, { id: other, name: 'Team' }]);
       const id = path.split('/')[2];
       if (/\/workers\/scripts$/.test(path)) return yes(workers.get(id));
@@ -109,6 +111,7 @@ function fixture(opts = {}) {
         return yes({ id: version });
       }
       if (/\/versions\/[^/]+$/.test(path)) {
+        if (path.includes('/unbound-worker/')) return yes({ compatibility_flags: [] });
         const version = path.split('/').at(-1);
         const source = staged.get(version) ?? bindings(version === 'first' ? release : original, uuidOnWorker);
         if (opts.unmanaged) delete source.CRONCOIL_INSTALL_ID;
@@ -162,7 +165,8 @@ test('packed deploy uses an empty account, journals credentials, and verifies a 
 });
 
 test('packed update stages assets and exact bindings, then reconciles a lost promotion reply', async () => {
-  const mock = fixture({ lostReply: true });
+  const mock = fixture({ lostReply: true, buildsToken: true });
+  mock.dependencies.env.CRONCOIL_CLOUDFLARE_BUILDS_TOKEN = 'fixture-builds-token';
   await run(update, mock.dependencies);
   assert.equal(mock.active(), candidate);
   assert.match(mock.lines.join('\n'), /candidate version while the current version stays live/);
@@ -172,13 +176,14 @@ test('packed update stages assets and exact bindings, then reconciles a lost pro
   assert.equal(mock.writes.length, 4);
 });
 
-test('offline CLI dry run selects account and Worker separately and refuses stale identity', async () => {
-  const mock = fixture({ multi: true });
+test('offline CLI dry run skips workers with no bindings and refuses stale identity', async () => {
+  const mock = fixture({ multi: true, unboundWorker: true });
   const answers = ['1', '2'];
   mock.dependencies.io.interactive = true;
   mock.dependencies.io.ask = async () => answers.shift();
   await run(['update', '--dry-run'], mock.dependencies);
   assert.match(mock.lines.join('\n'), /croncoil-test \(tag-test\).*personal\.workers\.dev/);
+  assert.doesNotMatch(mock.lines.join('\n'), /unbound-worker/);
   assert.deepEqual(mock.writes, []);
   await assert.rejects(run(['update', '--account', other, '--worker', 'croncoil', '--expect-worker-tag', 'tag-a', '--yes'],
     mock.dependencies), /identity/);
@@ -193,7 +198,7 @@ test('signatures, digests, pause and unsupported installations fail before write
     [{ envelope: signed({ ...manifest, paused: true }) }, /paused/],
     [{ envelope: signed({ ...manifest, minSource: '0.2.1' }) }, /does not support/],
     [{ badDigest: true }, /digest mismatch/],
-    [{ noPermission: true }, /HTTP 403/], [{ linked: true }, /Workers Builds/],
+    [{ noPermission: true }, /HTTP 403.*CRONCOIL_CLOUDFLARE_BUILDS_TOKEN/], [{ linked: true }, /Workers Builds/],
     [{ split: true }, /split/], [{ unmanaged: true }, /managed/],
   ]) {
     const mock = fixture(options);

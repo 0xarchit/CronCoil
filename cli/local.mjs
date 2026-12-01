@@ -8,7 +8,7 @@ import { assetRouting } from './cloudflare.mjs';
 const require = createRequire(import.meta.url);
 const wranglerBin = () => join(dirname(require.resolve('wrangler/package.json')), 'bin', 'wrangler.js');
 const safeEnv = env => Object.fromEntries(Object.entries(env).filter(([name]) =>
-  !['WRANGLER_OUTPUT_FILE_PATH', 'WRANGLER_OUTPUT_FILE_DIRECTORY', 'NODE_OPTIONS'].includes(name)));
+  !['WRANGLER_OUTPUT_FILE_PATH', 'WRANGLER_OUTPUT_FILE_DIRECTORY', 'NODE_OPTIONS', 'CRONCOIL_CLOUDFLARE_BUILDS_TOKEN'].includes(name)));
 
 function wrangler(args, { cwd, env, interactive = false }) {
   return new Promise((resolve, reject) => {

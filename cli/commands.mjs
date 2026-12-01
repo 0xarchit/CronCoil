@@ -20,6 +20,7 @@ const help = [
   '',
   'Use Node.js 24 and enable a workers.dev subdomain in Cloudflare.',
   'Wrangler opens Cloudflare sign-in when needed. Keep the credentials backup from deploy.',
+  'Update checks the Worker for Git-linked Builds. A user-owned Workers CI Read token can be set as CRONCOIL_CLOUDFLARE_BUILDS_TOKEN.',
   '',
   'Options:',
   '  --account ID                  Select a Cloudflare account ID.',
@@ -173,10 +174,15 @@ async function update(options, ctx) {
   let worker;
   if (options.worker) worker = workers.find(item => item.id === options.worker);
   else {
+    io.print('Looking for CronCoil installations among ' + workers.length + ' Workers.');
     const installs = [];
-    for (const item of workers) {
-      const active = await api.active(account.id, item);
-      if (active?.managed) installs.push({ ...item, release: active.release });
+    const batchSize = 4;
+    for (let i = 0; i < workers.length; i += batchSize) {
+      const batch = await Promise.all(workers.slice(i, i + batchSize).map(async item => {
+        const active = await api.active(account.id, item);
+        return active?.managed ? { ...item, release: active.release } : null;
+      }));
+      installs.push(...batch.filter(Boolean));
     }
     worker = await choose(installs, 'Worker', item => item.id + ' (' + item.release + ', ' + item.tag?.slice(-8) + ')', io);
   }
@@ -280,7 +286,7 @@ export async function run(args, overrides = {}) {
   const manifest = await loadManifest(config, version, fetcher);
   io.print('Checking Cloudflare access and available accounts.');
   const token = await (overrides.authenticate ?? authenticate)(env, io.interactive && !options['dry-run']);
-  const api = cloudflare(token, fetcher);
+  const api = cloudflare(token, fetcher, env.CRONCOIL_CLOUDFLARE_BUILDS_TOKEN || token);
   const accounts = await api.accounts();
   const account = requested ? accounts.find(row => row.id === requested) :
     await choose(accounts, 'account', row => row.name + ' (' + row.id.slice(-8) + ')', io);

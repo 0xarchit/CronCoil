@@ -24,11 +24,12 @@ class ApiError extends Error {
 
 function bindingMap(version) {
   const bindings = version?.resources?.bindings ?? version?.bindings;
+  if (version && bindings === undefined) return {};
   if (!bindings || typeof bindings !== 'object') throw new Error('Cloudflare did not report version bindings');
   return Array.isArray(bindings) ? Object.fromEntries(bindings.map(binding => [binding.name, binding])) : bindings;
 }
 
-export function cloudflare(token, fetcher = fetch) {
+export function cloudflare(token, fetcher = fetch, buildsToken = token) {
   async function request(path, { method = 'GET', body, bearer = token } = {}) {
     const form = body instanceof FormData;
     const response = await fetcher(apiRoot + path, {
@@ -77,7 +78,17 @@ export function cloudflare(token, fetcher = fetch) {
   }
 
   async function assertUnlinked(id, worker) {
-    const triggers = await result(accountsPath(id) + '/builds/workers/' + encodeURIComponent(worker.tag) + '/triggers');
+    let triggers;
+    try {
+      triggers = await result(accountsPath(id) + '/builds/workers/' + encodeURIComponent(worker.tag) + '/triggers',
+        { bearer: buildsToken });
+    } catch (error) {
+      if (error.status === 401 || error.status === 403) {
+        throw new Error('Cloudflare denied Workers Builds access (HTTP ' + error.status +
+          '). Set CRONCOIL_CLOUDFLARE_BUILDS_TOKEN to a user-owned token with Workers CI Read for this account.', { cause: error });
+      }
+      throw error;
+    }
     if (!Array.isArray(triggers)) throw new Error('Cloudflare did not report Workers Builds triggers');
     if (triggers.length) throw new Error('This Worker is linked to Workers Builds. Review it before adopting it for CLI updates.');
   }
