@@ -7,6 +7,17 @@ import { DatabaseSync } from 'node:sqlite';
 import { bundleWorker, eventually, owner, receiver, runtime, sessionClient, workerBundle } from './runtime.mjs';
 
 before(bundleWorker);
+test('CLI health reports a managed release without opening the scheduler', async t => {
+  const mf = await runtime({ bindings: { CRONCOIL_INSTALL_ID: 'fixture-install', CRONCOIL_RELEASE: '0.2.0' } });
+  t.after(() => mf.dispose());
+  const url = 'https://croncoil.example.com/.well-known/croncoil';
+  const response = await mf.dispatchFetch(url);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(await response.json(), { product: 'croncoil', version: '0.2.0', ready: true });
+  assert.equal((await mf.dispatchFetch(url, { method: 'POST' })).status, 405);
+});
+
 const zone = 'Asia/Kolkata';
 const configuration = (name, at, request = {}) => ({
   name, schedule: { timezone: zone, kind: { type: 'once', at } },
@@ -439,7 +450,7 @@ test('replacing the Worker bundle preserves jobs, execution history, and encrypt
 
   await cp(workerBundle, bundle, { recursive: true });
   await appendFile(resolve(bundle, 'index.js'), '\n// A new bundle with the same Scheduler class and schema.\n');
-  mf = await runtime({ persist, onFetch, bundle });
+  mf = await runtime({ persist, onFetch, bundle, bindings: { CRONCOIL_INSTALL_ID: 'fixture-install', CRONCOIL_RELEASE: '0.2.0' } });
   const upgraded = sessionClient(mf);
   assert.equal((await upgraded('login', 'POST', { token: owner })).status, 200);
   const restored = (await upgraded(path)).result;

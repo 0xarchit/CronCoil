@@ -1,5 +1,5 @@
 import type { Env } from './env';
-import { validToken } from './crypto';
+import { validEncryptionKey, validToken } from './crypto';
 export { Scheduler } from './scheduler';
 
 function secured(response: Response) {
@@ -13,6 +13,17 @@ function secured(response: Response) {
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
+    if (url.pathname === '/.well-known/croncoil') {
+      if (req.method !== 'GET') return new Response(null, { status: 405, headers: { allow: 'GET' } });
+      if (!env.CRONCOIL_INSTALL_ID || !env.CRONCOIL_RELEASE) {
+        return new Response(null, { status: 404, headers: { 'cache-control': 'no-store' } });
+      }
+      const asset = await env.ASSETS.fetch(new Request(new URL('/index.html', url))).catch(() => null);
+      await asset?.body?.cancel().catch(() => {});
+      const ready = asset?.ok === true && validToken(env.CRONCOIL_OWNER_TOKEN) && validEncryptionKey(env.CRONCOIL_ENCRYPTION_KEY);
+      return secured(Response.json({ product: 'croncoil', version: env.CRONCOIL_RELEASE, ready },
+        { status: ready ? 200 : 503, headers: { 'cache-control': 'no-store' } }));
+    }
     const scheduler = env.SCHEDULER.getByName('croncoil-installation');
     if (url.pathname.startsWith('/api/')) {
       if (!url.pathname.startsWith('/api/v1/')) return secured(new Response('Not found', { status: 404 }));

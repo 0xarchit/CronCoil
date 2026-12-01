@@ -1,0 +1,294 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { createInterface } from 'node:readline/promises';
+import { setTimeout as delay } from 'node:timers/promises';
+import { parseArgs } from 'node:util';
+import { checkBindings, cloudflare, installId } from './cloudflare.mjs';
+import { authenticate, deployWithWrangler, localState } from './local.mjs';
+import { compare, loadBundle, loadManifest } from './release.mjs';
+
+const version = JSON.parse(await readFile(new URL('./package.json', import.meta.url))).version;
+const accountId = /^[a-f0-9]{32}$/i;
+const workerName = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const repo = 'https://github.com/0xarchit/CronCoil';
+const links = 'Setup and troubleshooting: ' + repo + '#readme\nIf CronCoil helps you, star the repo: ' + repo;
+const help = [
+  'CronCoil CLI',
+  '  npx croncoil deploy     Create a Worker in your Cloudflare account.',
+  '  npx croncoil update     Update one of your CronCoil Workers.',
+  '  npx croncoil update --dry-run  Review the target without changing it.',
+  '',
+  'Use Node.js 24 and enable a workers.dev subdomain in Cloudflare.',
+  'Wrangler opens Cloudflare sign-in when needed. Keep the credentials backup from deploy.',
+  '',
+  'Options:',
+  '  --account ID                  Select a Cloudflare account ID.',
+  '  --worker NAME                 Select a Worker by name.',
+  '  --expect-worker-tag TAG       Pin the Worker identity for unattended updates.',
+  '  --yes                         Confirm with explicit account and Worker options.',
+  '  --release-config FILE         Use a trusted release source for owner testing.',
+  '  --version                     Print the CLI version.',
+  '',
+  links,
+].join('\n');
+
+function output() {
+  return {
+    interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY),
+    print: console.log,
+    async ask(prompt) {
+      const reader = createInterface({ input: process.stdin, output: process.stdout });
+      try { return (await reader.question(prompt)).trim(); }
+      finally { reader.close(); }
+    },
+  };
+}
+
+async function choose(rows, label, describe, io) {
+  if (!rows.length) throw new Error('No eligible ' + label + ' found');
+  if (rows.length === 1) return rows[0];
+  if (!io.interactive) throw new Error('Select a ' + label + ' explicitly');
+  rows.forEach((row, index) => io.print(String(index + 1) + '. ' + describe(row)));
+  const selected = Number(await io.ask('Choose ' + label + ': '));
+  if (!Number.isInteger(selected) || selected < 1 || selected > rows.length) throw new Error('Invalid ' + label + ' selection');
+  return rows[selected - 1];
+}
+
+async function confirm(io, yes) {
+  if (yes) return;
+  if (!io.interactive) throw new Error('Confirmation requires a terminal or explicit --yes options');
+  if ((await io.ask('Continue? [y/N] ')).toLowerCase() !== 'y') throw new Error('Cancelled');
+}
+
+export async function health(fetcher, url, release, headers) {
+  try {
+    const response = await fetcher(new URL('/.well-known/croncoil', url), {
+      headers, redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(5_000),
+    });
+    const status = await response.json();
+    if (status?.product !== 'croncoil' || status.version !== release) return 'unknown';
+    return response.ok && status.ready === true ? 'ready' : response.status === 503 && status.ready === false ? 'failed' : 'unknown';
+  } catch { return 'unknown'; }
+}
+
+async function probe(io, origin, release, headers) {
+  let last = 'unknown';
+  for (let attempt = 0; attempt < 5; attempt++) {
+    last = await io.probe(origin, release, headers);
+    if (last === 'ready') return last;
+    if (attempt < 4) await io.wait(1_500 * (attempt + 1));
+  }
+  return last;
+}
+
+async function current(api, account, name, tag) {
+  const worker = (await api.workers(account)).find(item => item.id === name);
+  if (!worker || worker.tag !== tag) throw new Error('Worker identity changed. Stop and reselect the target.');
+  return api.active(account, worker);
+}
+
+async function switchVersion(api, account, worker, versionId) {
+  try {
+    const promoted = await api.promote(account, worker.id, versionId);
+    if (promoted?.id) return promoted.id;
+  }
+  catch {
+    // A failed reply can follow a successful switch. Reconcile through a read.
+  }
+  const state = await current(api, account, worker.id, worker.tag);
+  if (state?.versionId !== versionId) throw new Error('Could not confirm deployment. Inspect the active Cloudflare deployment before retrying.');
+  return state.deploymentId;
+}
+
+function requireKnownIdentity(record, worker, active) {
+  if (!worker.tag || (record && (worker.tag !== record.tag || active.uuid !== record.uuid))) {
+    throw new Error('Saved Worker identity no longer matches this installation');
+  }
+}
+
+async function deploy(options, ctx) {
+  const { api, account, io, state, manifest, getBundle, deployWorker } = ctx;
+  const name = options.worker ?? ((io.interactive ? await io.ask('Worker name [croncoil]: ') : '') || 'croncoil');
+  if (!workerName.test(name)) throw new Error('Use a lowercase Worker name with letters, digits or hyphens');
+  const lookup = async () => (await api.workers(account.id)).find(worker => worker.id === name);
+  const existing = await lookup();
+  const url = await api.dashboard(account.id, name, !existing);
+  io.print(account.name + ' (' + account.id + ') / ' + name + ' / ' + manifest.version + ' / ' + url);
+  if (options['dry-run']) {
+    if (existing) throw new Error('Worker name is occupied');
+    io.print('Dry run complete. This name is available.');
+    return;
+  }
+  await state.lock(account.id, name, async journal => {
+    const record = await journal.readRecord();
+    const occupied = await lookup();
+    if (occupied) {
+      const active = await api.active(account.id, occupied);
+      if (!record?.pending || !occupied.tag || !active?.managed || active.uuid !== record.uuid) {
+        throw new Error('Worker name is occupied. Choose a different name or use update.');
+      }
+      checkBindings(active.bindings);
+      io.print('Found your pending Worker. Verifying its dashboard.');
+      if (await probe(io, url, active.release) !== 'ready') throw new Error('Pending deployment exists. Its dashboard is not ready.');
+      await journal.saveRecord({ uuid: active.uuid, tag: occupied.tag, url });
+      io.print('Deployment verified: ' + url + '/login');
+      io.print('Credentials backup: ' + journal.backup);
+      return;
+    }
+    if (record && !record.pending) throw new Error('A previous installation used this name. Choose a new Worker name.');
+    await confirm(io, options.yes);
+    io.print('Downloading and verifying CronCoil ' + manifest.version + '.');
+    const bundle = await getBundle();
+    const uuid = record?.uuid ?? randomUUID();
+    let keys = await journal.readBackup();
+    if (!keys) {
+      if (record) throw new Error('Pending deployment credentials backup is missing');
+      keys = { CRONCOIL_OWNER_TOKEN: randomBytes(32).toString('base64url'), CRONCOIL_ENCRYPTION_KEY: randomBytes(32).toString('base64') };
+      await journal.saveBackup(keys);
+    }
+    if (!/^[\w-]{43}$/.test(keys.CRONCOIL_OWNER_TOKEN ?? '') ||
+        !/^[A-Za-z0-9+/]{43}=$/.test(keys.CRONCOIL_ENCRYPTION_KEY ?? '')) {
+      throw new Error('Saved credentials backup is invalid');
+    }
+    await journal.saveRecord({ pending: true, uuid, url });
+    io.print('Save these credentials in your password manager: ' + journal.backup);
+    if (await lookup()) throw new Error('Worker name became occupied before deployment');
+    io.print('Deploying the Worker, dashboard assets, and scheduler with Wrangler.');
+    await deployWorker({ account: account.id, name, uuid, keys, bundle, token: ctx.token, env: ctx.env });
+    const created = await lookup();
+    io.print('Checking the deployed Worker and dashboard.');
+    const active = created && await api.active(account.id, created);
+    if (!created?.tag || active?.uuid !== uuid || active.release !== manifest.version || await probe(io, url, active.release) !== 'ready') {
+      throw new Error('Deployment was submitted. Run deploy again with the same account and name to verify it.');
+    }
+    checkBindings(active.bindings);
+    await journal.saveRecord({ uuid, tag: created.tag, url });
+    io.print('Deployed: ' + url + '/login');
+  });
+}
+
+async function update(options, ctx) {
+  const { api, account, io, state, manifest, getBundle } = ctx;
+  const workers = await api.workers(account.id);
+  let worker;
+  if (options.worker) worker = workers.find(item => item.id === options.worker);
+  else {
+    const installs = [];
+    for (const item of workers) {
+      const active = await api.active(account.id, item);
+      if (active?.managed) installs.push({ ...item, release: active.release });
+    }
+    worker = await choose(installs, 'Worker', item => item.id + ' (' + item.release + ', ' + item.tag?.slice(-8) + ')', io);
+  }
+  if (!worker || !worker.tag || (options['expect-worker-tag'] && worker.tag !== options['expect-worker-tag'])) {
+    throw new Error('Worker was not found or its identity does not match');
+  }
+  const baseline = await api.active(account.id, worker);
+  if (baseline?.split) throw new Error('Resolve split production traffic before updating');
+  if (!baseline?.managed || !installId.test(baseline.uuid)) throw new Error('This Worker is not a managed CronCoil CLI installation');
+  checkBindings(baseline.bindings);
+  requireKnownIdentity(await state.readRecord(account.id, worker.id), worker, baseline);
+  await api.assertUnlinked(account.id, worker);
+  const url = await api.dashboard(account.id, worker.id);
+  if (compare(baseline.release, manifest.version) >= 0) {
+    io.print(worker.id + ' is already on ' + baseline.release + '.');
+    return;
+  }
+  if (compare(baseline.release, manifest.minSource) < 0) throw new Error('This release does not support updating from ' + baseline.release);
+  io.print(account.name + ' (' + account.id + ') / ' + worker.id + ' (' + worker.tag + ') / ' +
+    baseline.release + ' → ' + manifest.version + ' / ' + url);
+  if (options['dry-run']) {
+    io.print('Dry run complete. This Worker is eligible for the selected release.');
+    return;
+  }
+  await state.lock(account.id, worker.id, async journal => {
+    requireKnownIdentity(await journal.readRecord(), worker, baseline);
+    await confirm(io, options.yes);
+    io.print('Downloading and verifying CronCoil ' + manifest.version + '.');
+    const bundle = await getBundle();
+    async function requireBaseline() {
+      const latest = await current(api, account.id, worker.id, worker.tag);
+      if (latest?.deploymentId !== baseline.deploymentId || latest.versionId !== baseline.versionId ||
+          latest.uuid !== baseline.uuid) throw new Error('Active deployment changed. Run update again to review the new baseline.');
+    }
+    await requireBaseline();
+    io.print('Uploading a candidate version while the current version stays live.');
+    const candidate = await api.stage(account.id, worker, baseline, bundle);
+    const { bindings, flags } = await api.version(account.id, worker.id, candidate);
+    checkBindings(bindings, baseline);
+    if (bindings.CRONCOIL_RELEASE?.text !== manifest.version ||
+        JSON.stringify([...flags].sort()) !== JSON.stringify([...baseline.flags].sort())) {
+      throw new Error('Candidate release or runtime flags do not match the update');
+    }
+    const access = ctx.env.CF_ACCESS_CLIENT_ID && ctx.env.CF_ACCESS_CLIENT_SECRET;
+    if (access && /^[a-f0-9]{8}-/i.test(candidate)) {
+      const preview = new URL(url);
+      preview.hostname = candidate.slice(0, 8) + '-' + preview.hostname;
+      const previewStatus = await probe(io, preview, manifest.version, {
+        'CF-Access-Client-Id': ctx.env.CF_ACCESS_CLIENT_ID,
+        'CF-Access-Client-Secret': ctx.env.CF_ACCESS_CLIENT_SECRET,
+      });
+      if (previewStatus !== 'ready') throw new Error('Protected Version URL health check failed');
+    }
+    await api.assertUnlinked(account.id, worker);
+    await requireBaseline();
+    await journal.saveRecord({ uuid: baseline.uuid, tag: worker.tag, url, previous: baseline.versionId, candidate });
+    io.print('Candidate checks passed. Switching production traffic.');
+    const promoted = await switchVersion(api, account.id, worker, candidate);
+    io.print('Checking the live dashboard.');
+    const live = await probe(io, url, manifest.version);
+    const active = await current(api, account.id, worker.id, worker.tag);
+    if (live === 'ready' && active?.versionId === candidate) {
+      io.print('Updated to ' + manifest.version + ': ' + url);
+      return;
+    }
+    if (live === 'failed' && active?.versionId === candidate && active.deploymentId === promoted && manifest.rollbackCompatible) {
+      const rollback = await switchVersion(api, account.id, worker, baseline.versionId);
+      const restored = await current(api, account.id, worker.id, worker.tag);
+      if (restored?.versionId === baseline.versionId && restored.deploymentId === rollback) {
+        throw new Error('Candidate health check failed. Restored ' + baseline.release + '.');
+      }
+    }
+    throw new Error('Live update could not be verified. Inspect Cloudflare Deployments. Previous version: ' + baseline.versionId);
+  });
+}
+
+export async function run(args, overrides = {}) {
+  const { values: options, positionals } = parseArgs({ args, allowPositionals: true, options: {
+    account: { type: 'string' }, worker: { type: 'string' }, 'expect-worker-tag': { type: 'string' },
+    'release-config': { type: 'string' }, 'dry-run': { type: 'boolean' }, yes: { type: 'boolean' },
+    help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
+  } });
+  const io = { ...output(), ...overrides.io };
+  if (options.version) return io.print(version);
+  if (options.help || !positionals.length) return io.print(help);
+  const [command] = positionals;
+  if (positionals.length !== 1 || !['deploy', 'update'].includes(command)) throw new Error(help);
+  const env = overrides.env ?? process.env;
+  const requested = options.account ?? env.CLOUDFLARE_ACCOUNT_ID;
+  if ((options.account && env.CLOUDFLARE_ACCOUNT_ID && options.account !== env.CLOUDFLARE_ACCOUNT_ID) ||
+      (requested !== undefined && !accountId.test(requested))) throw new Error('Cloudflare account ID is invalid or conflicts with the environment');
+  if (options.worker !== undefined && !workerName.test(options.worker)) throw new Error('Invalid Worker name');
+  if ((options.yes || !io.interactive) && !options['dry-run'] &&
+      (!options.account || !options.worker || !options.yes || (command === 'update' && !options['expect-worker-tag']))) {
+    throw new Error('Unattended writes require --account, --worker, --yes and, for update, --expect-worker-tag');
+  }
+  const config = overrides.config ?? JSON.parse(await readFile(options['release-config'] ??
+    new URL('./release-config.json', import.meta.url), 'utf8'));
+  const fetcher = overrides.fetcher ?? fetch;
+  io.print('Checking the approved CronCoil release.');
+  const manifest = await loadManifest(config, version, fetcher);
+  io.print('Checking Cloudflare access and available accounts.');
+  const token = await (overrides.authenticate ?? authenticate)(env, io.interactive && !options['dry-run']);
+  const api = cloudflare(token, fetcher);
+  const accounts = await api.accounts();
+  const account = requested ? accounts.find(row => row.id === requested) :
+    await choose(accounts, 'account', row => row.name + ' (' + row.id.slice(-8) + ')', io);
+  if (!account || !accountId.test(account.id)) throw new Error('Cloudflare account was not found or is inaccessible');
+  io.probe ??= (...probeArgs) => health(fetcher, ...probeArgs);
+  io.wait ??= delay;
+  const ctx = { api, account, io, state: overrides.state ?? localState(env), manifest, env, token,
+    getBundle: () => loadBundle(manifest, fetcher), deployWorker: overrides.deployWorker ?? deployWithWrangler };
+  await (command === 'deploy' ? deploy : update)(options, ctx);
+  io.print(links);
+}

@@ -1,0 +1,223 @@
+import assert from 'node:assert/strict';
+import { generateKeyPairSync, sign } from 'node:crypto';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { test } from 'node:test';
+
+const directory = process.env.CRONCOIL_TEST_CLI_DIR ?? new URL('../cli/', import.meta.url);
+const moduleUrl = name => typeof directory === 'string' ? pathToFileURL(resolve(directory, name)) : new URL(name, directory);
+const { run } = await import(moduleUrl('commands.mjs'));
+const { digest } = await import(moduleUrl('release.mjs'));
+const account = 'a'.repeat(32), other = 'b'.repeat(32);
+const uuid = '878dd444-b203-4f32-bef1-033ac3abbcab';
+const candidate = '7f9de777-e211-49d4-a649-ea59d2c060a1';
+const release = '0.3.0', original = '0.2.0';
+const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+const bundle = { schema: 1, version: release, compatibilityDate: '2026-11-27', module: 'export default {};',
+  assets: [{ path: 'index.html', content: Buffer.from('test page').toString('base64') }] };
+const blob = JSON.stringify(bundle);
+const signed = data => {
+  const payload = Buffer.from(JSON.stringify(data));
+  return { payload: payload.toString('base64'), signature: sign(null, payload, privateKey).toString('base64') };
+};
+const manifest = { schema: 1, expiresAt: '2099-01-01T00:00:00Z', version: release, minCli: '0.1.0', minSource: original,
+  bundleUrl: 'https://release.example/bundle.json', rollbackCompatible: true, sha256: digest(blob) };
+const config = { publicKey: publicKey.export({ type: 'spki', format: 'pem' }), manifestUrl: 'https://release.example/stable.json' };
+const plain = text => ({ type: 'plain_text', text });
+const bindings = (version, install = uuid) => ({
+  CRONCOIL_INSTALL_ID: plain(install), CRONCOIL_RELEASE: plain(version), ASSETS: { type: 'assets' },
+  SCHEDULER: { type: 'durable_object_namespace', class_name: 'Scheduler', namespace_id: 'object-namespace' },
+  CRONCOIL_OWNER_TOKEN: { type: 'secret_text' }, CRONCOIL_ENCRYPTION_KEY: { type: 'secret_text' },
+  CRONCOIL_PROXY_RELAY_TOKEN: { type: 'secret_text' },
+});
+
+function fixture(opts = {}) {
+  const writes = [], lines = [], assetHashes = [], records = new Map(), backups = new Map();
+  const workers = new Map([[account, [{ id: 'croncoil', tag: 'tag-a' }]], [other, [{ id: 'croncoil', tag: 'tag-b' }]]]);
+  if (opts.empty) workers.set(account, []);
+  if (opts.multi) workers.get(account).push({ id: 'croncoil-test', tag: 'tag-test' });
+  let current = 'baseline';
+  let deployment = 'deployment-a';
+  let uuidOnWorker = uuid;
+  let stageCounter = 0;
+  let lostReply = opts.lostReply;
+  const yes = value => Response.json({ success: true, result: value });
+  const error = status => Response.json({ success: false, errors: [{ code: 1000 }] }, { status });
+  const staged = new Map();
+  const state = {
+    readRecord: async (id, name) => records.get(id + name),
+    lock: async (id, name, scope) => scope({
+      backup: 'local-backup.json', readRecord: async () => records.get(id + name),
+      readBackup: async () => backups.get(id + name), saveBackup: async value => backups.set(id + name, value),
+      saveRecord: async value => records.set(id + name, value),
+    }),
+  };
+  const dependencies = {
+    env: {}, state, config, authenticate: async () => 'fixture-api-token',
+    io: { interactive: false, print: line => lines.push(line), wait: async () => {} },
+    async fetcher(input, init) {
+      const url = new URL(input);
+      if (url.host === 'release.example') {
+        assert.equal(init.headers, undefined);
+        if (url.pathname === '/stable.json') return Response.json(opts.envelope ?? signed(manifest));
+        return new Response(opts.badDigest ? blob + ' ' : blob);
+      }
+      if (url.hostname.endsWith('.workers.dev')) {
+        const pending = url.hostname.startsWith('7f9de777-');
+        const newVersion = pending || staged.has(current) || current === 'first';
+        const failed = pending ? opts.previewFails : newVersion && opts.healthFails;
+        return Response.json({ product: 'croncoil', ready: !failed, version: newVersion ? release : original },
+          { status: failed ? 503 : 200 });
+      }
+      assert.equal(url.host, 'api.cloudflare.com');
+      const path = url.pathname.replace('/client/v4', '');
+      if (init.method === 'POST') writes.push(path);
+      if (path.endsWith('/workers/assets/upload')) {
+        assert.equal(init.headers.authorization, 'Bearer asset-jwt');
+        assert.equal(url.searchParams.get('base64'), 'true');
+        assert.ok(init.body instanceof FormData);
+        const part = init.body.get(assetHashes[0]);
+        assert.equal(part.type, 'text/html');
+        assert.equal(await part.text(), bundle.assets[0].content);
+        return opts.assetFails ? error(500) : yes({ jwt: 'asset-completion' });
+      }
+      assert.equal(init.headers.authorization, 'Bearer fixture-api-token');
+      if (path === '/accounts') return yes([{ id: account, name: 'Personal' }, { id: other, name: 'Team' }]);
+      const id = path.split('/')[2];
+      if (/\/workers\/scripts$/.test(path)) return yes(workers.get(id));
+      if (path.endsWith('/triggers')) return opts.noPermission ? error(403) : yes(opts.linked ? [{}] : []);
+      if (path.endsWith('/subdomain')) return yes({ enabled: true, subdomain: id === account ? 'personal' : 'team' });
+      if (path.endsWith('/assets-upload-session')) {
+        assetHashes.push(Object.values(JSON.parse(init.body).manifest)[0].hash);
+        return yes({ jwt: 'asset-jwt', buckets: [assetHashes.slice(-1)] });
+      }
+      if (path.endsWith('/versions') && init.method === 'POST') {
+        assert.ok(path.includes('/workers/workers/'));
+        const payload = JSON.parse(init.body);
+        assert.equal(payload.assets.jwt, 'asset-completion');
+        assert.equal(payload.modules[0].content_base64, Buffer.from(bundle.module).toString('base64'));
+        assert.deepEqual(payload.bindings.find(item => item.name === 'CRONCOIL_ENCRYPTION_KEY'),
+          { type: 'inherit', name: 'CRONCOIL_ENCRYPTION_KEY', version_id: 'baseline' });
+        const version = stageCounter++ ? candidate.replace('7f9de777', '7f9de778') : candidate;
+        const next = bindings(release);
+        if (opts.bindingChanged) next.SCHEDULER.namespace_id = 'other-namespace';
+        staged.set(version, next);
+        if (opts.concurrent) { deployment = 'external-deployment'; current = 'external'; }
+        return yes({ id: version });
+      }
+      if (/\/versions\/[^/]+$/.test(path)) {
+        const version = path.split('/').at(-1);
+        const source = staged.get(version) ?? bindings(version === 'first' ? release : original, uuidOnWorker);
+        if (opts.unmanaged) delete source.CRONCOIL_INSTALL_ID;
+        return yes({ bindings: Object.entries(source).map(([name, value]) => ({ name, ...value })), compatibility_flags: [] });
+      }
+      if (path.endsWith('/deployments')) {
+        if (init.method === 'POST') {
+          current = JSON.parse(init.body).versions[0].version_id;
+          deployment = 'deployment-' + current;
+          if (lostReply) { lostReply = false; throw new Error('Response lost'); }
+          return yes({ id: deployment });
+        }
+        return yes({ deployments: [{ id: deployment, created_on: '2026-12-01T00:00:00Z',
+          versions: opts.split ? [{ version_id: current, percentage: 50 }, { version_id: 'another', percentage: 50 }] :
+            [{ version_id: current, percentage: 100 }] }] });
+      }
+      throw new Error('Unmocked URL ' + path);
+    },
+    async deployWorker(opts) {
+      assert.equal(opts.account, account);
+      assert.equal(opts.token, 'fixture-api-token');
+      assert.equal(opts.bundle.version, release);
+      assert.equal(Buffer.from(opts.keys.CRONCOIL_ENCRYPTION_KEY, 'base64').length, 32);
+      writes.push('wrangler deploy');
+      workers.get(account).push({ id: opts.name, tag: 'new-tag' });
+      uuidOnWorker = opts.uuid;
+      current = 'first';
+      if (dependencies.failFirstDeploy) throw new Error('Deploy response lost');
+    },
+  };
+  return { dependencies, writes, lines, records, active: () => current };
+}
+
+const byAccount = ['--account', account, '--worker', 'croncoil'];
+const deploy = ['deploy', ...byAccount, '--yes'];
+const update = ['update', ...byAccount, '--expect-worker-tag', 'tag-a', '--yes'];
+
+test('packed deploy uses an empty account, journals credentials, and verifies a lost deploy reply', async () => {
+  const mock = fixture({ empty: true });
+  await run(['deploy', ...byAccount, '--dry-run'], mock.dependencies);
+  assert.deepEqual(mock.writes, []);
+  mock.dependencies.failFirstDeploy = true;
+  await assert.rejects(run(deploy, mock.dependencies), /Deploy response lost/);
+  assert.equal(mock.records.get(account + 'croncoil').pending, true);
+  await run(deploy, mock.dependencies);
+  assert.deepEqual(mock.writes, ['wrangler deploy']);
+  assert.match(mock.lines.join('\n'), /credentials|Credentials/);
+  assert.match(mock.lines.at(-1), /star the repo/);
+  assert.equal(mock.records.get(account + 'croncoil').tag, 'new-tag');
+  await assert.rejects(run(deploy, mock.dependencies), /occupied/);
+});
+
+test('packed update stages assets and exact bindings, then reconciles a lost promotion reply', async () => {
+  const mock = fixture({ lostReply: true });
+  await run(update, mock.dependencies);
+  assert.equal(mock.active(), candidate);
+  assert.match(mock.lines.join('\n'), /candidate version while the current version stays live/);
+  assert.match(mock.lines.join('\n'), /Updated to 0.3.0/);
+  assert.equal(mock.writes.length, 4);
+  await run(update, mock.dependencies);
+  assert.equal(mock.writes.length, 4);
+});
+
+test('offline CLI dry run selects account and Worker separately and refuses stale identity', async () => {
+  const mock = fixture({ multi: true });
+  const answers = ['1', '2'];
+  mock.dependencies.io.interactive = true;
+  mock.dependencies.io.ask = async () => answers.shift();
+  await run(['update', '--dry-run'], mock.dependencies);
+  assert.match(mock.lines.join('\n'), /croncoil-test \(tag-test\).*personal\.workers\.dev/);
+  assert.deepEqual(mock.writes, []);
+  await assert.rejects(run(['update', '--account', other, '--worker', 'croncoil', '--expect-worker-tag', 'tag-a', '--yes'],
+    mock.dependencies), /identity/);
+  mock.records.set(account + 'croncoil', { tag: 'deleted-worker', uuid });
+  await assert.rejects(run(update, mock.dependencies), /Saved Worker identity/);
+  assert.deepEqual(mock.writes, []);
+});
+
+test('signatures, digests, pause and unsupported installations fail before writes', async () => {
+  for (const [options, reason] of [
+    [{ envelope: { ...signed(manifest), signature: 'd3Jvbmc=' } }, /signature/],
+    [{ envelope: signed({ ...manifest, paused: true }) }, /paused/],
+    [{ envelope: signed({ ...manifest, minSource: '0.2.1' }) }, /does not support/],
+    [{ badDigest: true }, /digest mismatch/],
+    [{ noPermission: true }, /HTTP 403/], [{ linked: true }, /Workers Builds/],
+    [{ split: true }, /split/], [{ unmanaged: true }, /managed/],
+  ]) {
+    const mock = fixture(options);
+    await assert.rejects(run(update, mock.dependencies), reason);
+    assert.deepEqual(mock.writes, []);
+  }
+});
+
+test('failed asset or binding checks, protected candidate health and concurrent changes block promotion', async () => {
+  for (const [options, reason] of [
+    [{ assetFails: true }, /HTTP 500/], [{ bindingChanged: true }, /binding/],
+    [{ previewFails: true }, /Version URL/], [{ concurrent: true }, /Active deployment changed/],
+  ]) {
+    const mock = fixture(options);
+    if (options.previewFails) Object.assign(mock.dependencies.env, { CF_ACCESS_CLIENT_ID: 'fixture', CF_ACCESS_CLIENT_SECRET: 'fixture' });
+    await assert.rejects(run(update, mock.dependencies), reason);
+    assert.ok(!mock.writes.some(path => path.endsWith('/deployments')));
+    assert.equal(mock.active(), options.concurrent ? 'external' : 'baseline');
+  }
+});
+
+test('confirmed live failure restores the previous version and permits another update', async () => {
+  const options = { healthFails: true };
+  const mock = fixture(options);
+  await assert.rejects(run(update, mock.dependencies), /Restored 0.2.0/);
+  assert.equal(mock.active(), 'baseline');
+  options.healthFails = false;
+  await run(update, mock.dependencies);
+  assert.equal(mock.active(), candidate.replace('7f9de777', '7f9de778'));
+});
