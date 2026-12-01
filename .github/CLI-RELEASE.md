@@ -12,7 +12,7 @@ node scripts/cli-release.mjs bundle --version 0.2.0
 npm run check:cli-package
 ```
 
-The build writes `.wrangler/cli-release/bundle.json`. The package check runs from an empty directory against the contents of the actual tarball and writes the verified tarball beside the bundle. The default CLI release configuration stays empty until the maintainer configures a trusted source.
+The build writes `.wrangler/cli-release/bundle.json`. The package check runs from an empty directory against the contents of the actual tarball and writes the verified tarball beside the bundle.
 
 ## Prepare and test a release
 
@@ -28,16 +28,25 @@ Use a short future expiry and host the manifest at a separate HTTPS URL for cana
 
 Rehearse first install and a subsequent update on a disposable Worker before signing and promoting the stable manifest. Pass `--release-config FILE` to the packed CLI for each canary command. In particular, verify:
 
-- Wrangler login and Workers Builds trigger inspection. A scoped token needs account and Worker access plus Workers CI Read for trigger inspection.
+- Wrangler login and Workers Builds trigger inspection. If Wrangler cannot read Builds, create a user-owned token in **My Profile → API Tokens** with **Workers CI Read** on the test account and pass it as `CRONCOIL_CLOUDFLARE_BUILDS_TOKEN`. The CLI uses it only to inspect Git links. Wrangler continues to handle Worker deployment.
 - Fresh-machine selection, re-created Worker identity rejection, version upload by explicit active version ID, real assets and secret inheritance, and the live dashboard.
 - Old job history, encrypted request credentials, proxy secrets, and pending scheduler work after upgrade and rollback. Cloudflare code rollback leaves SQLite state in place.
 - Direct updates from all supported source versions and a repeat update after a failed candidate. Use one operator per Worker. The CLI checks the active deployment before switching traffic, but Cloudflare can still receive writes from another client.
 
 Version URL testing is optional. Enable and protect Version URLs on the canary before supplying `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET`. Otherwise the CLI validates the candidate bindings and probes the `workers.dev` URL after promotion. CLI-managed installs require an enabled `workers.dev` URL.
 
-After the rehearsal passes, prepare the public package with the production `release-config.json`, including the public key and stable manifest URL. Rerun packaging and publish the checked tarball from the authorized npm account or a trusted publishing workflow. Promote the already-tested bundle by signing and publishing its manifest at the stable URL. Verify the public npm package name first.
+The packaged public key trusts `releases/stable.json` on the repository’s main branch. The bootstrap manifest is signed and paused. For activation, sign a manifest that points to the tested bundle under `releases/bundles/` at an immutable Git commit URL. Verify its download and SHA-256 before replacing the paused manifest. Retain that commit in the release history.
+
+After the rehearsal passes and the maintainer approves the release, rerun packaging and publish the checked tarball from the authorized npm account or a trusted publishing workflow. Verify the public npm package name first. Activate the stable manifest after publishing.
 
 Legacy Git-connected installs stay on their existing deployment flow. Keep the Worker name, SQLite Scheduler identity and encryption key when redeploying one. Use an isolated Cloudflare Preview with separate secrets for branch testing.
+
+## December 2, 2026 rehearsal
+
+- Packed CLI deployed release `0.2.0` to `croncoil-cli-test-3eb0f429`. Owner login, a scheduled job and its success log passed.
+- Live discovery encountered an unrelated Worker whose version had no bindings. The CLI now handles that response and checks Workers in small batches. Packed regression tests cover discovery and identity checks.
+- The live control plane accepted an inactive `0.2.1` upload using the packed CLI adapter. The candidate retained the Scheduler namespace, install identity and secret bindings. The temporary Worker still serves `0.2.0`.
+- Wrangler received HTTP 403 on the Workers Builds trigger lookup. Finish the packed CLI update, rollout verification, rollback and repeat update using the scoped read token above.
 
 ## HTTP proxy relay
 

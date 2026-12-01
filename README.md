@@ -45,6 +45,8 @@ npx croncoil@latest update
 
 Review the account, Worker name, and version before confirming. Use `npx croncoil@latest update --dry-run` to check the target first, or `npx croncoil --help` for options. CLI updates work with installs created by the CLI.
 
+If the CLI reports missing Workers Builds access, [set up a read-only Builds token](.github/CLI-RELEASE.md#prepare-and-test-a-release) for that Cloudflare account.
+
 ## Troubleshooting
 
 - **The job’s URL is blocked.** Check that its exact public HTTPS hostname is approved in **Settings**.
