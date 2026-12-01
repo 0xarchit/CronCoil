@@ -17,7 +17,7 @@ export async function bundleWorker() {
   if (run.status !== 0) throw run.error ?? new Error('Wrangler dry run failed');
 }
 
-export async function runtime({ persist, token = owner, encryptionKey = key, onFetch, onDns, bundle = workerBundle } = {}) {
+export async function runtime({ persist, token = owner, encryptionKey = key, onFetch, onDns, bundle = workerBundle, bindings } = {}) {
   const js = resolve(bundle, 'index.js');
   const { assets, compatibility_date } = JSON.parse(await readFile('wrangler.jsonc', 'utf8'));
   const options = convertV4MiniflareOptions({
@@ -26,6 +26,7 @@ export async function runtime({ persist, token = owner, encryptionKey = key, onF
     compatibilityDate: compatibility_date,
     durableObjects: { SCHEDULER: { className: 'Scheduler', useSQLite: true } },
     bindings: {
+      ...bindings,
       ...(token === null ? {} : { CRONCOIL_OWNER_TOKEN: token }),
       ...(encryptionKey === null ? {} : { CRONCOIL_ENCRYPTION_KEY: encryptionKey }),
     },

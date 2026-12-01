@@ -121,7 +121,7 @@ export class Queue {
       if (available <= 0) break;
     }
   }
-  private claim(now: number, limit: number, jobLimit: number, budget: number): Work[] {
+  private claim(now: number, limit: number, jobLimit: number, budget: number, saveWriteMode: boolean): Work[] {
     const work: Work[] = [];
     const own = this.db.get('hostname', '');
     // Pick both work types by deadline so a busy job queue cannot starve notifications.
@@ -160,9 +160,11 @@ export class Queue {
         continue;
       }
       this.db.write('UPDATE pending SET lease = ?, lease_until = ? WHERE run_id = ?', lease, now + LEASE_MS, run.id);
-      this.db.write(`INSERT INTO attempts (id, run_id, job_id, job_name, source, scheduled, started, drift, attempt, outcome)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running')`, crypto.randomUUID(), run.id, run.job_id, run.job_name, run.source,
-        run.scheduled, now, now - run.scheduled, run.attempt);
+      if (!saveWriteMode) {
+        this.db.write(`INSERT INTO attempts (id, run_id, job_id, job_name, source, scheduled, started, drift, attempt, outcome)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running')`, crypto.randomUUID(), run.id, run.job_id, run.job_name, run.source,
+          run.scheduled, now, now - run.scheduled, run.attempt);
+      }
       work.push({ type: item.kind, run, lease, payload, started: now, own });
       budget -= cost;
     }
@@ -219,13 +221,29 @@ export class Queue {
     return false;
   }
   private finishAttempt(run: RunRow, lease: string, result: Result, now: number, config?: RequestConfig) {
-    if (this.db.one<{ lease: string }>('SELECT lease FROM pending WHERE run_id = ?', run.id)?.lease !== lease) return;
+    const pending = this.db.one<{ lease: string; lease_until: number }>('SELECT lease, lease_until FROM pending WHERE run_id = ?', run.id);
+    if (pending?.lease !== lease) return;
     const retrying = this.finishRun(run, result, now, config);
+    const saved = this.db.one<{ started: number }>('SELECT started FROM attempts WHERE run_id = ? AND attempt = ?', run.id, run.attempt);
+    if (this.db.settings().saveWriteMode && (result.outcome === 'success' || result.outcome === 'cancelled')) {
+      if (saved) this.db.write('DELETE FROM attempts WHERE run_id = ? AND attempt = ?', run.id, run.attempt);
+      return;
+    }
+    const started = saved?.started ?? pending.lease_until - LEASE_MS;
     const readiness = !config?.wake ? null : result.outcome === 'success' ? 'ready' : retrying ? 'retrying' : 'not_ready';
-    const elapsed = readiness === 'ready' ? now - this.db.value('SELECT MIN(started) AS value FROM attempts WHERE run_id = ?', run.id) : null;
-    this.db.write(`UPDATE attempts SET finished = ?, duration = ? - started, status = ?, outcome = ?, preview = ?, error = ?,
-      readiness = ?, ready_elapsed = ? WHERE run_id = ? AND attempt = ?`,
-      now, now, result.status, result.outcome, result.preview, result.error, readiness, elapsed, run.id, run.attempt);
+    const first = readiness === 'ready' ? this.db.one<{ started: number | null }>(
+      'SELECT MIN(started) AS started FROM attempts WHERE run_id = ?', run.id)?.started : null;
+    const elapsed = readiness === 'ready' ? now - (first ?? started) : null;
+    if (saved) {
+      this.db.write(`UPDATE attempts SET finished = ?, duration = ?, status = ?, outcome = ?, preview = ?, error = ?,
+        readiness = ?, ready_elapsed = ? WHERE run_id = ? AND attempt = ?`,
+        now, now - started, result.status, result.outcome, result.preview, result.error, readiness, elapsed, run.id, run.attempt);
+    } else {
+      this.db.write(`INSERT INTO attempts (id, run_id, job_id, job_name, source, scheduled, started, drift, attempt, finished,
+        duration, status, outcome, preview, error, readiness, ready_elapsed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        crypto.randomUUID(), run.id, run.job_id, run.job_name, run.source, run.scheduled, started, started - run.scheduled,
+        run.attempt, now, now - started, result.status, result.outcome, result.preview, result.error, readiness, elapsed);
+    }
   }
   private finishDelivery(delivery: DeliveryRow, lease: string, error: string | null, now: number) {
     const retry = error && delivery.tries < 1;
@@ -250,7 +268,10 @@ export class Queue {
   private async perform(work: Work, settings: Settings) {
     if (work.type === 'run') {
       const config = await decrypt<RequestConfig>(work.payload, this.env.CRONCOIL_ENCRYPTION_KEY).catch(() => undefined);
-      const result = config ? await executeHttp(config, work.run.id, settings.allowlist, work.own)
+      const endpoint = this.env.CRONCOIL_PROXY_RELAY_URL;
+      const token = this.env.CRONCOIL_PROXY_RELAY_TOKEN;
+      const result = config ? await executeHttp(config, work.run.id, settings.allowlist, work.own,
+        endpoint && token ? { endpoint, token } : undefined)
         : failed('Saved request could not be decrypted', false);
       await this.change(() => this.finishAttempt(work.run, work.lease, result, Date.now(), config));
     } else {
@@ -278,7 +299,7 @@ export class Queue {
           const slots = Math.max(0, settings.concurrency - active.size);
           const jobLimit = Math.min(this.remaining(settings, now), slots, Math.floor(budget / RUN_COST));
           this.stageDue(now, jobLimit, settings);
-          return { work: this.claim(now, slots, jobLimit, budget), settings };
+          return { work: this.claim(now, slots, jobLimit, budget, settings.saveWriteMode), settings };
         }, false);
         for (const item of work) {
           budget -= item.type === 'run' ? RUN_COST : DELIVERY_COST;

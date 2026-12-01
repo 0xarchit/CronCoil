@@ -14,6 +14,7 @@ export type Assertion = { type: 'contains'; text: string } | { type: 'exists'; p
 export const methods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'] as const;
 export interface RequestConfig {
   wake?: { readyText: string | null } | null;
+  proxy?: string | null;
   method: typeof methods[number];
   url: string;
   headers: [string, string][];
@@ -39,7 +40,7 @@ export const defaultRequest: RequestConfig = {
 export const wakeDefaults = { retries: 3, delay: 20000, timeout: 20000, exponential: false };
 export const defaultSettings = {
   timezone: 'Asia/Kolkata', allowlist: [] as string[], retention: 7, maxJobs: 100,
-  concurrency: 5, dailyAttempts: 4000, minInterval: 1,
+  concurrency: 5, dailyAttempts: 4000, minInterval: 1, saveWriteMode: true,
 };
 export type Settings = typeof defaultSettings;
 export interface Notification {

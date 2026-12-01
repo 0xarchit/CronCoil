@@ -15,14 +15,16 @@ export function failed(error: string, retryable: boolean, outcome: Result['outco
   return { status: null, outcome, error, preview: null, retryable };
 }
 
-export async function executeHttp(config: RequestConfig, run: string, hosts: string[], own: string): Promise<Result> {
+export async function executeHttp(config: RequestConfig, run: string, hosts: string[], own: string,
+  relay?: { endpoint: string; token: string }): Promise<Result> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), config.timeout);
   let status: number | null = null;
   try {
     const url = new URL(config.url);
+    if (config.proxy && !relay) return failed('HTTP proxy relay is not configured', false);
     const credentialFree = !config.headers.length && !config.query.length && !url.search &&
-      config.auth.type === 'none' && config.body.type === 'none';
+      config.auth.type === 'none' && config.body.type === 'none' && !config.proxy;
     for (const [key, val] of config.query) url.searchParams.append(key, val);
     const headers = new Headers(config.headers);
     if (config.auth.type === 'bearer') headers.set('authorization', 'Bearer ' + config.auth.token);
@@ -35,7 +37,7 @@ export async function executeHttp(config: RequestConfig, run: string, hosts: str
     if (config.body.type !== 'none' && !headers.has('content-type')) headers.set('content-type', types[config.body.type]);
     const { response, redirected } = await approvedFetch(url, { method: config.method, headers, body, signal: controller.signal,
       ...(config.wake ? { cache: 'no-store' as const } : {}) },
-      config.follow, hosts, own);
+      config.follow, hosts, own, config.proxy && relay ? { ...relay, name: config.proxy } : undefined);
     status = response.status;
     let error: string | null = statusRanges(config.expected).some(([low, high]) => status! >= low && status! <= high)
       ? null : 'Unexpected HTTP status';

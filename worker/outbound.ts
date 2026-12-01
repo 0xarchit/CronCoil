@@ -41,7 +41,7 @@ export async function boundedBody(response: Response | Request, limit: number) {
   } finally { reader.releaseLock(); }
 }
 
-function publicAddress(address: string): boolean {
+export function publicAddress(address: string): boolean {
   if (!ipaddr.isValid(address)) return false;
   const parsed = ipaddr.process(address);
   return parsed.range() === 'unicast' && (parsed.kind() === 'ipv4' ||
@@ -75,11 +75,23 @@ async function verifyDns(host: string, signal: AbortSignal) {
 export async function approvedFetch(
   input: string | URL, init: RequestInit & { signal: AbortSignal }, follow: boolean,
   hosts: string[], own: string,
+  proxy?: { name: string; endpoint: string; token: string },
 ) {
   let url = destination(input, hosts, own);
+  const endpoint = proxy && destination(proxy.endpoint, hosts, own);
   for (let hop = 0; ; hop++) {
-    await verifyDns(url.hostname, init.signal);
-    const response = await fetch(url.toString(), { ...init, redirect: 'manual' });
+    await verifyDns((endpoint ?? url).hostname, init.signal);
+    const response = proxy && endpoint ? await fetch(endpoint.href, {
+      method: 'POST', redirect: 'manual', signal: init.signal,
+      headers: { authorization: `Bearer ${proxy.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ proxy: proxy.name, url: url.href, method: init.method,
+        headers: [...new Headers(init.headers)], body: init.body }),
+    }) : await fetch(url.href, { ...init, redirect: 'manual' });
+    if (proxy && response.headers.get('x-croncoil-proxy-result') !== 'upstream-v1') {
+      await response.body?.cancel().catch(() => {});
+      if ([400, 401, 403, 404].includes(response.status)) throw new DestinationError('HTTP proxy relay refused the request');
+      throw new Error('HTTP proxy relay could not reach the destination');
+    }
     const location = response.headers.get('location');
     if (!follow || !location || ![301, 302, 303, 307, 308].includes(response.status)) return { response, redirected: hop > 0 };
     await response.body?.cancel().catch(() => {});

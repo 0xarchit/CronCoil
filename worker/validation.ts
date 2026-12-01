@@ -1,4 +1,4 @@
-import { defaultRequest, methods, wakeDefaults, type Assertion, type JobInput, type NotificationPolicy, type RequestConfig, type Schedule, type Settings } from '../src/model';
+import { defaultRequest, defaultSettings, methods, wakeDefaults, type Assertion, type JobInput, type NotificationPolicy, type RequestConfig, type Schedule, type Settings } from '../src/model';
 import { scheduleInfo } from './engine';
 import { destination, hostname } from './outbound';
 
@@ -86,6 +86,8 @@ export function readRequest(input: unknown, current: RequestConfig | undefined, 
   const value = { ...defaultRequest, ...current, ...(wake && !current?.wake ? wakeDefaults : {}), ...fields };
   const url = string(value.url, 'Request URL', 2048, 1);
   try { destination(url, hosts, own); } catch { invalid('Use an approved public HTTPS host on port 443'); }
+  const proxy = value.proxy == null ? null : string(value.proxy, 'Proxy name', 64, 1);
+  if (proxy !== null && !/^[a-z0-9][a-z0-9_-]*$/.test(proxy)) invalid('Use lowercase letters, digits, underscores or hyphens for the proxy name');
   const headers = list(value.headers, 24).map(item => {
     const [rawKey, rawValue] = list(item, 2);
     const key = string(rawKey, 'Header name', 100, 1);
@@ -132,7 +134,7 @@ export function readRequest(input: unknown, current: RequestConfig | undefined, 
     if (!('value' in rule) || JSON.stringify(rule.value).length > 4096) invalid('Invalid JSON assertion value');
     return { type, pointer, value: rule.value };
   });
-  return { method, url, headers, query, body, auth, expected, assertions: rules, wake,
+  return { method, url, headers, query, body, auth, expected, assertions: rules, wake, ...(proxy ? { proxy } : {}),
     timeout: integer(value.timeout, 'Timeout in milliseconds', 100, 30000),
     follow: value.follow === true, retries: integer(value.retries, 'Retry count', 0, 3),
     delay: integer(value.delay, 'Retry delay', 1000, 3600000), exponential: value.exponential === true,
@@ -159,14 +161,18 @@ export function readJob(input: Record<string, unknown>, settings: Settings, now:
       ['default', 'custom', 'off'], 'Notification mode'),
   };
 }
-export function readSettings(input: unknown): Settings {
+export function readSettings(input: unknown, saveWriteMode = defaultSettings.saveWriteMode): Settings {
   const v = object(input);
   const timezone = string(v.timezone, 'Default timezone', 64, 1);
   readSchedule({ timezone, kind: { type: 'interval', minutes: 1 } }, Date.now());
+  if ('saveWriteMode' in v) {
+    if (typeof v.saveWriteMode !== 'boolean') invalid('Select a valid Save Write Mode setting');
+    saveWriteMode = v.saveWriteMode;
+  }
   return { timezone, allowlist: [...new Set(list(v.allowlist, 100).map(item => {
     try { return hostname(string(item, 'Hostname', 253, 1)); } catch { invalid('Enter an exact public hostname'); }
   }))], retention: integer(v.retention, 'Retention days', 1, 30),
     maxJobs: integer(v.maxJobs, 'Maximum jobs', 1, 100), concurrency: integer(v.concurrency, 'Concurrency', 1, 5),
     dailyAttempts: integer(v.dailyAttempts, 'Daily attempt cap', 1, 5000),
-    minInterval: integer(v.minInterval, 'Minimum interval', 1, 1440) };
+    minInterval: integer(v.minInterval, 'Minimum interval', 1, 1440), saveWriteMode };
 }

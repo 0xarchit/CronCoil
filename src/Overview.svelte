@@ -23,7 +23,7 @@
   <section class="stat"><h2><ArrowUpRight size={16}/> Success rate</h2>
     <strong>{total ? (100 * data.success / total).toFixed(1) + '%' : '—'}</strong><p>Last 7 UTC days</p>
   </section>
-  <section class="stat"><h2><Timer size={16}/> Average latency</h2>
+  <section class="stat"><h2><Timer size={16}/> Average logged latency</h2>
     <strong>{data.latency == null ? '—' : count(Math.round(data.latency))}{#if data.latency != null}<span class="stat-unit">ms</span>{/if}</strong>
     <p>Completed HTTP attempts</p>
   </section>

@@ -37,6 +37,8 @@
       exponential: exponential ?? true, idempotency: idempotency ?? false, preview: preview ?? false };
   }
   let request = $state(initialRequest());
+  function savedProxy() { return job?.request.proxy ?? ''; }
+  let proxy = $state(savedProxy());
   function savedCheck() { return job?.request.wakeCheck ?? ''; }
   let wakeCheck = $state<'' | 'text' | 'status'>(savedCheck());
   let readyText = $state('');
@@ -142,7 +144,7 @@
         notificationMode: form.notificationMode, ...$state.snapshot(form.policy) };
       if (!job || editingRequest) {
         const { method, timeout, follow, expected, retries, delay, exponential, idempotency, preview } = request;
-        draft.request = { method, timeout, follow, expected, retries, delay, exponential, idempotency, preview };
+        draft.request = { method, timeout, follow, expected, retries, delay, exponential, idempotency, preview, proxy: proxy.trim() || null };
         if (wakeCheck) {
           draft.request.method = 'GET';
           draft.request.body = { type: 'none', value: '' };
@@ -223,6 +225,8 @@
         <p class="help">Use a health URL that returns a 2xx status only when the app is ready.</p>
       {/if}
       <p class="help">Approve the destination hostname in <a href="/settings">Settings</a> before saving.</p>
+      <label>HTTP proxy name (optional)<input bind:value={proxy} maxlength="64" placeholder="Leave blank for a direct request"/>
+        <small>Use a proxy name configured on your installation’s HTTP proxy relay.</small></label>
       <details open={!job}>
         <summary>{wakeCheck ? 'Headers and query' : 'Headers, query and body'}</summary>
         <div class="fields">

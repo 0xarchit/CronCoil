@@ -59,6 +59,7 @@ test('production dashboard schedules an India-time job that executes with the br
       await page.getByRole('link', { name: 'Settings' }).click();
       assert.equal(await page.getByLabel('Default timezone').inputValue(), 'Asia/Kolkata');
       await page.getByLabel('Approved destination hosts').fill(receiver + '\napi.telegram.org');
+      await page.getByRole('checkbox', { name: 'Save Write Mode', exact: false }).uncheck();
       await page.getByRole('button', { name: 'Save settings' }).click();
       await page.getByText('Settings saved.').waitFor();
       const notification = page.getByRole('form', { name: 'New notification destination' });

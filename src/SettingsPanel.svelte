@@ -20,7 +20,7 @@
   let target = $state(newTarget());
   let issue = $state('');
   let info = $state('');
-  type Action = 'settings' | 'defaults' | 'target' | 'remove' | 'revoke';
+  type Action = 'settings' | 'defaults' | 'target' | 'test' | 'remove' | 'revoke';
   let busy = $state<Action>();
   let appliedSettings: Settings | undefined;
   let appliedDefaults: NotificationPolicy | undefined;
@@ -81,6 +81,11 @@
   function editDestination(item: Notification) {
     target = { ...newTarget(), id: item.id, name: item.name, type: item.type, topicId: item.topicId };
   }
+  function testDestination(item: Notification) {
+    return act('test', async () => {
+      await api('notifications/' + item.id + '/test', 'POST');
+    }, 'Test notification delivered to ' + item.name + '.');
+  }
   function removeDestination(item: Notification) {
     if (!confirm('Remove ' + item.name + '?')) return;
     return act('remove', async () => {
@@ -100,6 +105,8 @@
   <div class="fields">
     <label>Default timezone<input bind:value={draft.timezone} required/></label>
     <label>Log retention (days)<input type="number" min="1" max="30" bind:value={draft.retention} required/></label>
+    <label class="wide"><span><input type="checkbox" bind:checked={draft.saveWriteMode}/> Save Write Mode</span>
+      <small>Save detailed logs for errors only. Recommended on the Workers Free plan. Scheduling, retries, and run counts still work.</small></label>
     <label>Maximum jobs<input type="number" min="1" max="100" bind:value={draft.maxJobs} required/></label>
     <label>Concurrent requests<input type="number" min="1" max="5" bind:value={draft.concurrency} required/></label>
     <label>Daily attempt limit<input type="number" min="1" max="5000" bind:value={draft.dailyAttempts} required/></label>
@@ -121,6 +128,7 @@
     {#each targets as item (item.id)}
       <li><span><strong>{item.name}</strong><small>{item.type}{item.topicId != null ? ' · Topic ' + item.topicId : ''}</small></span>
         <div class="actions">
+          <button type="button" disabled={!!busy} aria-label={'Send test to ' + item.name} onclick={() => testDestination(item)}>Send test</button>
           <button class="icon" type="button" disabled={!!busy} aria-label={'Edit ' + item.name} onclick={() => editDestination(item)}><Pencil size={16}/></button>
           <button class="icon" type="button" disabled={!!busy} aria-label={'Remove ' + item.name} onclick={() => removeDestination(item)}><Trash2 size={16}/></button>
         </div>

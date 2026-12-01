@@ -113,7 +113,7 @@ export class Store {
   set(key: string, value: unknown) {
     this.write('INSERT INTO settings VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', key, JSON.stringify(value));
   }
-  settings(): Settings { return this.get('preferences', defaultSettings); }
+  settings(): Settings { return { ...defaultSettings, ...this.get('preferences', defaultSettings) }; }
   notificationDefaults() { return this.get('notificationDefaults', emptyNotificationDefaults); }
   job(id: string) { return this.one<JobRow>('SELECT * FROM jobs WHERE id = ? AND deleted = 0', id); }
   config(job: JobRow): Omit<JobInput, 'request'> {

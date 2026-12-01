@@ -45,9 +45,7 @@ Keep the production encryption key in a secure backup. Keep the same `CRONCOIL_E
 
 Keep the Worker name and scheduler identity when updating an installation. Deploying under a new name starts a separate scheduler with its own SQLite database. Moving existing jobs and history requires a data migration.
 
-### Update an installation created with the deploy button
-
-Update proposals are off by default. After deploying, open **Enable update proposals** on the project site. On GitHub, choose **Only select repositories** and select your private CronCoil repo. The app needs Contents and Pull requests write access. If you installed the app before it opened pull requests, approve the new permission in GitHub.
+### Test changes in a Cloudflare Preview
 
 Keep `main` as GitHub's default branch and Cloudflare's production branch. The Wrangler configuration defines an isolated scheduler for each Cloudflare Preview. The Worker's **Settings → Build → Branch control → Enable Preview Builds** setting controls whether Cloudflare builds non-production branches. Use `npx wrangler preview` as the Preview command. [Cloudflare build branches](https://developers.cloudflare.com/workers/ci-cd/builds/build-branches/) · [Durable Object isolation](https://developers.cloudflare.com/workers/previews/resources/#durable-objects)
 
@@ -55,18 +53,24 @@ To open and sign in to a preview, enable Preview URLs for the Worker and set sep
 
 Enable GitHub Actions in the installation repository. If the Cloudflare import omitted `.github/workflows/check.yml`, copy the [Check CronCoil workflow](.github/workflows/check.yml) to that path in your installation's `main` branch. Verify that it runs on pull requests. Where branch protection is available, require its **app** check and an up-to-date branch before merging.
 
-New stable releases go to canary installations first. After the maintainer approves the tested release, the updater proposes it to other opted-in installations. Review the changes and merge after the checks on the merged code pass. Cloudflare deploys from `main`. The updater waits for an existing update PR to be resolved before proposing a later version. Remove the app's repository access to stop receiving proposals. [Enable update proposals](https://0xarchit.github.io/CronCoil/#automatic-updates) · [Release runbook](RELEASING.md)
-
-The updater preserves compatible local edits and skips the installation if a release conflicts or changes its Worker identity. It recognizes unchanged source snapshots imported from upstream between releases and respects branch protection. The maintainer can run **Distribute CronCoil release** again from upstream `main` to catch up on the latest published release. To update manually, apply the desired upstream commits on an update branch and merge after reviewing them. Keep your Worker name, scheduler identity, and encryption key to preserve jobs, history, and encrypted credentials.
-
 ### Confirm the first run
 
 1. Open the Worker URL, then sign in with the generated owner token.
 2. Open **Settings** and approve the exact hostname of a public HTTPS endpoint you control or trust. Save settings.
 3. Create a one-time job a few minutes ahead and close the dashboard.
-4. Confirm receipt at the destination, then return to **Logs** and check the outcome.
+4. Confirm receipt at the destination and check the job’s last result. **Logs** records errors with Save Write Mode enabled.
 
 The default timezone is **Asia/Kolkata**. Choose a different default in Settings or select a timezone per job. The job editor uses that job's timezone for date inputs.
+
+### Reduce history writes
+
+**Save Write Mode** is on by default and recommended for Workers Free. It keeps detailed error attempts and the operational records needed for scheduling, retries, notifications, and run counts. Turn it off under **Settings → Scheduling and resources** to save detailed success logs. The change affects future attempts. Use **Send test** next to a saved notification destination to check delivery. It sends one test message without creating a job run.
+
+### Route a job through an HTTP proxy
+
+Run the Node relay on infrastructure you control and expose its `/forward` endpoint through HTTPS. Configure it with a shared random `CRONCOIL_PROXY_RELAY_TOKEN` of at least 32 characters, an exact hostname list in `CRONCOIL_PROXY_TARGETS`, and an alias map in `CRONCOIL_HTTP_PROXIES`. For example, `{"office":"http://proxy.example.com:3128"}` configures the `office` alias. Proxy URLs may include Basic credentials. Use an HTTPS proxy URL when your proxy supports TLS. Start the relay with `node --experimental-strip-types scripts/http-proxy-relay.mjs`. It listens on loopback port `8788` by default.
+
+Set `CRONCOIL_PROXY_RELAY_URL` to the relay’s full HTTPS `/forward` URL and `CRONCOIL_PROXY_RELAY_TOKEN` to the shared value in the CronCoil Worker’s secrets. Approve the relay and destination hostnames in CronCoil Settings. In the job editor, enter `office` as the **HTTP proxy name**. Leave that field blank for a direct request. The relay handles the job’s request URL, headers, and body, so run it where you can trust access to those values.
 
 ## Local development
 

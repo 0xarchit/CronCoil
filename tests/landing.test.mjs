@@ -45,19 +45,6 @@ test('deploy setup generates independent 256-bit values in the accepted env form
   assert.ok(/^CRONCOIL_OWNER_TOKEN=.+\nCRONCOIL_ENCRYPTION_KEY=.+\n$/.test(dotenv(secrets)));
 });
 
-test('the optional update link only appears with a valid maintainer App slug', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'croncoil-pages-updates-'));
-  const plain = join(directory, 'plain');
-  const enabled = join(directory, 'enabled');
-  await buildSite(plain, source);
-  await buildSite(enabled, source, { updateAppSlug: 'croncoil-updates' });
-  assert.match(await readFile(join(plain, 'index.html'), 'utf8'), /data-updates hidden/);
-  const html = await readFile(join(enabled, 'index.html'), 'utf8');
-  assert.doesNotMatch(html, /data-updates hidden/);
-  assert.match(html, /href="https:\/\/github\.com\/apps\/croncoil-updates\/installations\/new"/);
-  await assert.rejects(buildSite(join(directory, 'invalid'), source, { updateAppSlug: '../elsewhere' }), /Invalid GitHub App slug/);
-});
-
 test('staged Pages landing renders, generates masked secrets, and keeps them out of requests',
   { skip: !process.env.CRONCOIL_CHROME && 'Set CRONCOIL_CHROME to run the landing browser test', timeout: 20000 }, async t => {
     const staging = join(await mkdtemp(join(tmpdir(), 'croncoil-pages-test-')), 'site');

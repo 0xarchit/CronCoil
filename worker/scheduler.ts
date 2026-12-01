@@ -4,6 +4,7 @@ import { Auth, cookie, sameOrigin } from './auth';
 import { decrypt, encrypt } from './crypto';
 import { nextSchedule, scheduleInfo } from './engine';
 import type { Env } from './env';
+import { notify } from './http';
 import { boundedBody, destination } from './outbound';
 import { Queue } from './queue';
 import { Store, type JobRow } from './storage';
@@ -53,7 +54,7 @@ export class Scheduler extends DurableObject<Env> {
     const job = this.view(this.required(id), now);
     const saved = await this.savedRequest(id);
     const { timeout, follow, expected, retries, delay, exponential, idempotency, preview, wake } = saved;
-    return { ...job, request: { ...job.request, timeout, follow, expected, retries, delay, exponential, idempotency, preview,
+    return { ...job, request: { ...job.request, timeout, follow, expected, retries, delay, exponential, idempotency, preview, proxy: saved.proxy,
       wakeCheck: wake ? (wake.readyText === null ? 'status' : 'text') : undefined } };
   }
   private capacity() {
@@ -76,6 +77,9 @@ export class Scheduler extends DurableObject<Env> {
     const saved = input.request !== undefined && currentPayload
       ? await decrypt<RequestConfig>(currentPayload, this.env.CRONCOIL_ENCRYPTION_KEY) : undefined;
     const request = input.request !== undefined ? readRequest(input.request, saved, settings.allowlist, own) : undefined;
+    if (request?.proxy && (!this.env.CRONCOIL_PROXY_RELAY_URL || !this.env.CRONCOIL_PROXY_RELAY_TOKEN)) {
+      invalid('Configure the HTTP proxy relay on this Worker before using a proxy');
+    }
     if (!request && !old) invalid('Enter a request configuration');
     const requestChanged = request !== undefined && JSON.stringify(request) !== JSON.stringify(saved);
     const payload = requestChanged ? await encrypt(request, this.env.CRONCOIL_ENCRYPTION_KEY) : undefined;
@@ -85,6 +89,10 @@ export class Scheduler extends DurableObject<Env> {
       if (request) {
         try { destination(request.url, this.db.settings().allowlist, own); }
         catch { invalid('The destination is no longer approved'); }
+        if (request.proxy) {
+          try { destination(this.env.CRONCOIL_PROXY_RELAY_URL!, this.db.settings().allowlist, own); }
+          catch { invalid('Approve the HTTP proxy relay HTTPS hostname in Settings'); }
+        }
       }
       const current = old ? this.required(id) : undefined;
       if (current && current.revision !== old?.revision) conflict('Job changed. Reload before saving.');
@@ -202,9 +210,14 @@ export class Scheduler extends DurableObject<Env> {
       config.url = string(input.url ?? current?.url, 'Webhook URL', 2048, 1);
     }
     const url = type === 'telegram' ? 'https://api.telegram.org' : config.url!;
+    let address: URL;
+    try { address = new URL(url); } catch { invalid('Enter a valid HTTPS webhook URL'); }
+    if (address.protocol !== 'https:' || address.port || address.username || address.password || address.hash) {
+      invalid('Use an HTTPS webhook URL without a custom port, credentials or fragment');
+    }
     const payload = await encrypt(config, this.env.CRONCOIL_ENCRYPTION_KEY);
     await this.queue.change(() => {
-      try { destination(url, this.db.settings().allowlist, own); } catch { invalid('Approve the notification hostname in Settings first'); }
+      try { destination(address, this.db.settings().allowlist, own); } catch { invalid('Use an approved public notification hostname'); }
       if (old) {
         const saved = this.db.write('UPDATE notifications SET name = ?, encrypted = ?, topic_id = ? WHERE id = ? AND encrypted = ?',
           config.name, payload, config.topicId ?? null, config.id, old.encrypted);
@@ -272,13 +285,15 @@ export class Scheduler extends DurableObject<Env> {
     if (resource === 'settings' && !id) {
       if (method === 'GET') return json(this.db.settings());
       if (method === 'PUT') {
-        const settings = readSettings(await body(req));
-        await this.queue.change(() => {
+        const input = await body(req);
+        const settings = await this.queue.change(() => {
           const previous = this.db.settings();
+          const settings = readSettings(input, previous.saveWriteMode);
           if (previous.retention !== settings.retention) this.db.set('cleanupAt', 0);
           this.db.set('preferences', settings);
           if (previous.minInterval !== settings.minInterval) this.queue.reconcileIntervals(Date.now());
           this.db.cleanup(now, settings.retention);
+          return settings;
         });
         return json(settings);
       }
@@ -288,7 +303,17 @@ export class Scheduler extends DurableObject<Env> {
       return json(this.db.logs(url.searchParams));
     }
     if (resource === 'analytics' && !id && method === 'GET') return json(this.db.analytics(now, url.searchParams.get('job') ?? undefined));
-    if (resource === 'notifications' && !action) return this.notifications(req, id, now, url.hostname);
+    if (resource === 'notifications') {
+      if (!action) return this.notifications(req, id, now, url.hostname);
+      if (id && action === 'test' && method === 'POST') {
+        const target = this.db.one<{ encrypted: string }>('SELECT encrypted FROM notifications WHERE id = ?', id) ?? notFound();
+        const config = await decrypt<Notification>(target.encrypted, this.env.CRONCOIL_ENCRYPTION_KEY);
+        const result = await notify(config, 'CronCoil test notification', this.db.settings().allowlist, url.hostname);
+        if (result.error) throw new ApiError(422, 'notification_test_failed', result.error);
+        return json({ ok: true });
+      }
+      notFound();
+    }
     if (resource !== 'jobs') notFound();
     if (!id && method === 'GET') return json(this.db.rows<JobRow>('SELECT * FROM jobs WHERE deleted = 0 ORDER BY name').map(row => this.view(row, now)));
     if (!id && method === 'POST') return json(await this.save(await body(req), url.hostname, now), 201);

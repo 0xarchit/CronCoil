@@ -24,10 +24,78 @@ async function setup(t, options, preferences = {}) {
   t.after(() => mf.dispose());
   const api = sessionClient(mf);
   assert.equal((await api('login', 'POST', { token: owner })).status, 200);
-  const settings = { ...(await api('settings')).result, allowlist: [receiver], ...preferences };
+  const settings = { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver], ...preferences };
   assert.equal((await api('settings', 'PUT', settings)).status, 200);
   return { api, settings, mf };
 }
+
+test('Save Write Mode defaults on, logs failed attempts and keeps run counts', async t => {
+  const mf = await runtime({ onFetch: req => new Response(null, { status: req.url.endsWith('/fail') ? 503 : 204 }) });
+  t.after(() => mf.dispose());
+  const api = sessionClient(mf);
+  await api('login', 'POST', { token: owner });
+  const settings = (await api('settings')).result;
+  assert.equal(settings.saveWriteMode, true);
+  await api('settings', 'PUT', { ...settings, allowlist: [receiver] });
+  const at = Date.now() + 60_000;
+  const good = (await api('jobs', 'POST', configuration('Good', at))).result;
+  const bad = (await api('jobs', 'POST', configuration('Bad', at, { url: `https://${receiver}/fail` }))).result;
+  await api(`jobs/${good.id}/run`, 'POST');
+  await api(`jobs/${bad.id}/run`, 'POST');
+  await eventually(async () => (await api(`jobs/${good.id}`)).result.last === 'success' &&
+    (await api(`jobs/${bad.id}`)).result.last === 'failure');
+  assert.deepEqual((await api('logs')).result.rows.map(row => row.outcome), ['failure']);
+  const analytics = (await api('analytics')).result;
+  assert.equal(analytics.success, 1);
+  assert.equal(analytics.failures, 1);
+
+  const full = { ...(await api('settings')).result, saveWriteMode: false };
+  await api('settings', 'PUT', full);
+  delete full.saveWriteMode; // Older clients omit the flag.
+  assert.equal((await api('settings', 'PUT', full)).result.saveWriteMode, false);
+  await api(`jobs/${good.id}/run`, 'POST');
+  await eventually(async () => (await api('logs')).result.rows.some(row => row.outcome === 'success'));
+});
+
+test('webhook validation rejects bad URLs and can test delivery as the owner', async t => {
+  const sent = [];
+  const { api } = await setup(t, { onFetch: async req => {
+    sent.push(await req.json());
+    return new Response(null, { status: req.url.endsWith('/bad') ? 410 : 204 });
+  } });
+  const create = url => api('notifications', 'POST', { name: url.split('/').at(-1), type: 'webhook', url });
+  assert.equal((await create(`http://${receiver}/insecure`)).status, 400);
+  assert.equal((await create('https://127.0.0.1/private')).status, 400);
+  const good = (await create(`https://${receiver}/good`)).result.id;
+  const bad = (await create(`https://${receiver}/bad`)).result.id;
+  assert.equal((await api(`notifications/${good}/test`, 'POST', undefined, { origin: 'https://wrong.example.com' })).status, 403);
+  assert.equal((await api(`notifications/${good}/test`, 'POST')).status, 200);
+  const failed = await api(`notifications/${bad}/test`, 'POST');
+  assert.equal(failed.status, 422);
+  assert.match(failed.result.message, /HTTP 410/);
+  assert.deepEqual(sent, [{ message: 'CronCoil test notification' }, { message: 'CronCoil test notification' }]);
+  assert.deepEqual((await api('notifications')).result.deliveries, []);
+});
+
+test('proxy jobs use the authorized relay and still reject unapproved destinations', async t => {
+  const gateway = 'relay.example.com';
+  const secret = 'relay-fixture-secret';
+  const got = [];
+  const { api } = await setup(t, { bindings: { CRONCOIL_PROXY_RELAY_URL: `https://${gateway}/forward`,
+    CRONCOIL_PROXY_RELAY_TOKEN: secret }, onFetch: async req => {
+    assert.equal(req.url, `https://${gateway}/forward`);
+    assert.equal(req.headers.get('authorization'), `Bearer ${secret}`);
+    got.push(await req.json());
+    return new Response(null, { status: 204, headers: { 'x-croncoil-proxy-result': 'upstream-v1' } });
+  } }, { allowlist: [receiver, gateway] });
+  const at = Date.now() + 60_000;
+  assert.equal((await api('jobs', 'POST', configuration('Blocked', at, { url: 'https://other.example.com/', proxy: 'office' }))).status, 400);
+  const { result: job } = await api('jobs', 'POST', configuration('Proxy job', at, { proxy: 'office' }));
+  assert.equal((await api(`jobs/${job.id}`)).result.request.proxy, 'office');
+  assert.equal((await api(`jobs/${job.id}/run`, 'POST')).status, 202);
+  await eventually(async () => (await api(`jobs/${job.id}`)).result.last === 'success');
+  assert.deepEqual(got, [{ url: `https://${receiver}/`, proxy: 'office', method: 'GET', headers: [] }]);
+});
 
 test('metadata edits preserve an outstanding scheduled retry', async t => {
   let calls = 0;
@@ -195,7 +263,7 @@ test('history expires even when the installation has no enabled jobs', async t =
   t.after(() => mf?.dispose());
   const api = sessionClient(mf);
   await api('login', 'POST', { token: owner });
-  await api('settings', 'PUT', { ...(await api('settings')).result, retention: 1, allowlist: [receiver] });
+  await api('settings', 'PUT', { ...(await api('settings')).result, retention: 1, saveWriteMode: false, allowlist: [receiver] });
   const { result: job } = await api('jobs', 'POST', { ...configuration('Paused', Date.now() + 60_000), enabled: false });
   await api('jobs/' + job.id + '/run', 'POST');
   await eventually(async () => (await api('logs')).result.rows.some(row => row.outcome === 'success'));
@@ -272,7 +340,7 @@ test('durable alarms execute simultaneous jobs, persist attempts, and stop pause
   const api = sessionClient(mf);
   const apiCookie = await api('login', 'POST', { token: owner });
   const settings = (await api('settings')).result;
-  assert.equal((await api('settings', 'PUT', { ...settings, allowlist: [receiver] })).status, 200);
+  assert.equal((await api('settings', 'PUT', { ...settings, saveWriteMode: false, allowlist: [receiver] })).status, 200);
   const at = Date.now() + 4000;
   const first = await api('jobs', 'POST', configuration('first', at, {
     url: 'https://' + receiver + '/first', preview: true, assertions: [{ type: 'equals', pointer: '/ok', value: true }],
@@ -328,7 +396,7 @@ test('resuming a one-time job during its scheduled request leaves the active run
   t.after(async () => { finish(); await mf.dispose(); });
   const api = sessionClient(mf);
   await api('login', 'POST', { token: owner });
-  await api('settings', 'PUT', { ...(await api('settings')).result, allowlist: [receiver] });
+  await api('settings', 'PUT', { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver] });
   const created = await api('jobs', 'POST', configuration('One-time job', Date.now() + 1500));
   assert.equal(created.status, 201);
   const { id, revision } = created.result;
@@ -359,7 +427,7 @@ test('replacing the Worker bundle preserves jobs, execution history, and encrypt
   mf = await runtime({ persist, onFetch });
   const api = sessionClient(mf);
   assert.equal((await api('login', 'POST', { token: owner })).status, 200);
-  assert.equal((await api('settings', 'PUT', { ...(await api('settings')).result, allowlist: [receiver] })).status, 200);
+  assert.equal((await api('settings', 'PUT', { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver] })).status, 200);
   const job = await api('jobs', 'POST', configuration('Authenticated job', Date.now() + 60_000, { auth: { type: 'bearer', token } }));
   assert.equal(job.status, 201);
   const path = `jobs/${job.result.id}`;
@@ -395,7 +463,7 @@ test('runtime blocks private DNS and redirects, redacts credentials, and retries
   t.after(() => mf.dispose());
   const api = sessionClient(mf);
   await api('login', 'POST', { token: owner });
-  await api('settings', 'PUT', { ...(await api('settings')).result, allowlist: [receiver, 'blocked.example.com'] });
+  await api('settings', 'PUT', { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver, 'blocked.example.com'] });
   const at = Date.now() + 60000;
   assert.equal((await api('jobs', 'POST', configuration('private literal', at, { url: 'https://127.0.0.1/' }))).status, 400);
   const blocked = (await api('jobs', 'POST', configuration('private DNS', at, { url: 'https://blocked.example.com/' }))).result;
@@ -427,7 +495,7 @@ test('migrates an expired claim with encrypted credentials, resumes its retry an
   t.after(() => mf?.dispose());
   const api = sessionClient(mf);
   await api('login', 'POST', { token: owner });
-  await api('settings', 'PUT', { ...(await api('settings')).result, allowlist: [receiver] });
+  await api('settings', 'PUT', { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver] });
   const at = Date.now() + 60000;
   const secret = 'migration-test-credential';
   const input = configuration('interrupted', at, { retries: 1, delay: 1000, auth: { type: 'bearer', token: secret } });
@@ -498,7 +566,7 @@ test('timeouts, webhook delivery, recovery events and daily attempt budgets', as
   t.after(() => mf.dispose());
   const api = sessionClient(mf);
   await api('login', 'POST', { token: owner });
-  const preferences = { ...(await api('settings')).result, allowlist: [receiver], dailyAttempts: 2 };
+  const preferences = { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver], dailyAttempts: 2 };
   await api('settings', 'PUT', preferences);
   const target = (await api('notifications', 'POST', { type: 'webhook', name: 'Test webhook', url: 'https://' + receiver + '/notify' })).result;
   const job = (await api('jobs', 'POST', { ...configuration('timeout fixture', Date.now() + 60000, { timeout: 150 }),
@@ -540,7 +608,7 @@ test('Wake & Verify retries loading responses and records time to readiness', as
   t.after(() => mf.dispose());
   const api = sessionClient(mf);
   await api('login', 'POST', { token: owner });
-  await api('settings', 'PUT', { ...(await api('settings')).result, allowlist: [receiver] });
+  await api('settings', 'PUT', { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver] });
   const at = Date.now() + 60000;
   const wake = { readyText: marker };
   assert.equal((await api('jobs', 'POST', configuration('Invalid method', at, { method: 'POST', wake }))).status, 400);
@@ -588,7 +656,7 @@ test('Telegram sends to the regular chat, a saved topic, then the regular chat a
   t.after(() => mf.dispose());
   const api = sessionClient(mf);
   await api('login', 'POST', { token: owner });
-  await api('settings', 'PUT', { ...(await api('settings')).result, allowlist: [receiver, 'api.telegram.org'] });
+  await api('settings', 'PUT', { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver, 'api.telegram.org'] });
   const saved = await api('notifications', 'POST', { type: 'telegram', name: 'Telegram alerts', token, chat });
   assert.equal(saved.status, 201);
   const { id } = saved.result;
@@ -619,7 +687,7 @@ test('random intervals persist each sampled slot and draw again after a schedule
   t.after(() => mf.dispose());
   const api = sessionClient(mf);
   await api('login', 'POST', { token: owner });
-  await api('settings', 'PUT', { ...(await api('settings')).result, allowlist: [receiver] });
+  await api('settings', 'PUT', { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver] });
   const schedule = { timezone: zone, start: null, end: null, kind: { type: 'random', minMinutes: 7, maxMinutes: 10 } };
   assert.equal((await api('preview', 'POST', { ...schedule, kind: { ...schedule.kind, maxMinutes: 6 } })).status, 400);
   const start = Date.now();
@@ -669,7 +737,7 @@ test('jobs use default notifications, override them, or turn delivery off', asyn
   t.after(() => mf.dispose());
   const api = sessionClient(mf);
   await api('login', 'POST', { token: owner });
-  await api('settings', 'PUT', { ...(await api('settings')).result, allowlist: [receiver] });
+  await api('settings', 'PUT', { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver] });
   const at = Date.now() + 60000;
   const fallback = (await api('notifications', 'POST', {
     type: 'webhook', name: 'Default alerts', url: 'https://' + receiver + '/defaults',
