@@ -36,3 +36,13 @@ jobs:
         run: |
           export CRONCOIL_CHROME="$(node -p "require('playwright-core').chromium.executablePath()")"
           npm test
+      - run: node scripts/cli-release.mjs bundle --version 0.0.0
+      - run: npm run check:cli-package
+      - name: Save offline CLI artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: croncoil-cli-offline
+          path: |
+            .wrangler/cli-release/bundle.json
+            .wrangler/cli-release/*.tgz
+          if-no-files-found: error

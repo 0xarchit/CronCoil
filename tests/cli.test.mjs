@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign } from 'node:crypto';
-import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { spawnSync } from 'node:child_process';
+import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 
 const directory = process.env.CRONCOIL_TEST_CLI_DIR ?? new URL('../cli/', import.meta.url);
 const moduleUrl = name => typeof directory === 'string' ? pathToFileURL(resolve(directory, name)) : new URL(name, directory);
 const { run } = await import(moduleUrl('commands.mjs'));
-const { digest } = await import(moduleUrl('release.mjs'));
+const { digest, loadManifest } = await import(moduleUrl('release.mjs'));
 const account = 'a'.repeat(32), other = 'b'.repeat(32);
 const uuid = '878dd444-b203-4f32-bef1-033ac3abbcab';
 const candidate = '7f9de777-e211-49d4-a649-ea59d2c060a1';
@@ -220,4 +223,21 @@ test('confirmed live failure restores the previous version and permits another u
   options.healthFails = false;
   await run(update, mock.dependencies);
   assert.equal(mock.active(), candidate.replace('7f9de777', '7f9de778'));
+});
+
+test('maintainer signing command produces a manifest the packaged CLI trusts', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'croncoil-sign-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const keyPath = join(directory, 'fixture.pem');
+  await writeFile(keyPath, privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
+  await writeFile(join(directory, 'bundle.json'), blob);
+  const script = fileURLToPath(new URL('../scripts/cli-release.mjs', import.meta.url));
+  const result = spawnSync(process.execPath, [script, 'manifest', '--out', directory, '--key-file', keyPath,
+    '--expires', manifest.expiresAt, '--bundle-url', manifest.bundleUrl,
+    '--min-cli', manifest.minCli, '--min-source', manifest.minSource, '--rollback-compatible'], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  const envelope = await readFile(join(directory, 'stable.json'));
+  const verified = await loadManifest(config, '0.1.0', async () => new Response(envelope));
+  assert.equal(verified.version, release);
+  assert.equal(verified.sha256, manifest.sha256);
 });

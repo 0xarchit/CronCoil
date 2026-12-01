@@ -46,7 +46,7 @@ export async function authenticate(env, interactive) {
   });
 }
 
-export async function deployWithWrangler({ account, name, uuid, keys, bundle, token, env }) {
+export async function deployWithWrangler({ account, name, uuid, keys, bundle, token, env, dryRun = false }) {
   await withTemp(async cwd => {
     await writeFile(join(cwd, 'index.js'), bundle.module);
     for (const asset of bundle.assets) {
@@ -63,8 +63,9 @@ export async function deployWithWrangler({ account, name, uuid, keys, bundle, to
       migrations: [{ tag: 'v1', new_sqlite_classes: ['Scheduler'] }],
     }));
     await writeFile(join(cwd, 'secrets.json'), JSON.stringify(keys), { mode: 0o600 });
-    await wrangler(['deploy', '--no-bundle', '--config', 'wrangler.json', '--secrets-file', 'secrets.json'], {
-      cwd, env: { ...env, CLOUDFLARE_ACCOUNT_ID: account, CLOUDFLARE_API_TOKEN: token },
+    await wrangler(['deploy', '--no-bundle', '--config', 'wrangler.json', '--secrets-file', 'secrets.json',
+      ...(dryRun ? ['--dry-run'] : [])], {
+      cwd, env: { ...env, CLOUDFLARE_ACCOUNT_ID: account, CLOUDFLARE_API_TOKEN: token ?? '' },
     });
   });
 }

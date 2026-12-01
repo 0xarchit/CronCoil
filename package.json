@@ -17,6 +17,7 @@
     "dev": "npm run build && wrangler dev",
     "build": "vite build",
     "check": "wrangler types && svelte-check --tsconfig ./tsconfig.json",
+    "check:cli-package": "node scripts/check-cli-package.mjs",
     "test": "npm run build && node --experimental-strip-types --test --test-concurrency=1 tests/*.test.mjs",
     "deploy": "npm run build && wrangler deploy"
   },
