@@ -22,6 +22,7 @@ const help = [
   'Use Node.js 24 and enable a workers.dev subdomain in Cloudflare.',
   'Wrangler opens Cloudflare sign-in when needed. Keep the credentials backup from deploy.',
   'Interactive deploy copies the dashboard login token when a clipboard is available.',
+  'For updates, enter the Worker name or press Enter to search the selected account.',
   'Manage the Worker through CronCoil CLI and keep it separate from Git deployments.',
   '',
   'Options:',
@@ -188,9 +189,11 @@ async function deploy(options, ctx) {
 
 async function update(options, ctx) {
   const { api, account, io, state, manifest, getBundle } = ctx;
+  const name = options.worker ?? (io.interactive ? await io.ask('Worker name (press Enter to find CronCoil Workers): ') : '');
+  if (name && !workerName.test(name)) throw new Error('Use a lowercase Worker name with letters, digits or hyphens');
   const workers = await api.workers(account.id);
   let worker;
-  if (options.worker) worker = workers.find(item => item.id === options.worker);
+  if (name) worker = workers.find(item => item.id === name);
   else {
     io.print('Looking for CronCoil installations among ' + workers.length + ' Workers.');
     const installs = [];

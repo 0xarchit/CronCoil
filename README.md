@@ -40,7 +40,9 @@ For a Worker installed with the CLI, run the update command and confirm the Clou
 npx croncoil@latest update
 ```
 
-To inspect the target without deploying, run `npx croncoil@latest update --dry-run` from a Cloudflare session that is already signed in. If you know your Worker name, pass `--worker YOUR_WORKER_NAME` to select it directly. Run `npx croncoil@latest --help` to see available options.
+Type your Worker name to select it directly, or press Enter to find CronCoil Workers in the selected account. You can also pass `--worker YOUR_WORKER_NAME` on the command line.
+
+To inspect the target without deploying, run `npx croncoil@latest update --dry-run` from a Cloudflare session that is already signed in. Run `npx croncoil@latest --help` to see available options.
 
 Use the CLI to manage this Worker. If you connect it to Git, future builds from that repository can overwrite the CLI deployment.
 

@@ -211,10 +211,12 @@ test('packed update uses the sign-in credential, preserves bindings, and reconci
 
 test('offline CLI dry run skips workers with no bindings and refuses stale identity', async () => {
   const mock = fixture({ multi: true, unboundWorker: true });
-  const answers = ['1', '2'];
+  const answers = ['1', '', '2'];
   mock.dependencies.io.interactive = true;
   mock.dependencies.io.ask = async () => answers.shift();
   await run(['update', '--dry-run'], mock.dependencies);
+  assert.deepEqual(answers, []);
+  assert.match(mock.lines.join('\n'), /Looking for CronCoil installations among 3 Workers/);
   assert.match(mock.lines.join('\n'), /croncoil-test \(tag-test\).*personal\.workers\.dev/);
   assert.doesNotMatch(mock.lines.join('\n'), /unbound-worker/);
   assert.deepEqual(mock.writes, []);
@@ -222,6 +224,30 @@ test('offline CLI dry run skips workers with no bindings and refuses stale ident
     mock.dependencies), /identity/);
   mock.records.set(account + 'croncoil', { tag: 'deleted-worker', uuid });
   await assert.rejects(run(update, mock.dependencies), /Saved Worker identity/);
+  assert.deepEqual(mock.writes, []);
+});
+
+test('typing a Worker name checks only that Worker and still verifies the installation', async () => {
+  const mock = fixture({ multi: true, unboundWorker: true });
+  const inspected = [];
+  const { fetcher } = mock.dependencies;
+  mock.dependencies.fetcher = (url, init) => {
+    const path = new URL(url).pathname;
+    if (path.endsWith('/deployments')) inspected.push(path.split('/').at(-2));
+    return fetcher(url, init);
+  };
+  mock.dependencies.io.interactive = true;
+  mock.dependencies.io.ask = async prompt => {
+    assert.match(prompt, /Worker name.*press Enter/);
+    return 'croncoil-test';
+  };
+  const dryRun = ['update', '--account', account, '--dry-run'];
+  await run(dryRun, mock.dependencies);
+  assert.deepEqual(inspected, ['croncoil-test']);
+  assert.match(mock.lines.join('\n'), /croncoil-test \(tag-test\).*personal\.workers\.dev/);
+  mock.dependencies.io.ask = async () => { throw new Error('Unexpected interactive prompt'); };
+  await assert.rejects(run([...dryRun, '--worker', 'unbound-worker'], mock.dependencies), /not a managed CronCoil/);
+  assert.deepEqual(inspected, ['croncoil-test', 'unbound-worker']);
   assert.deepEqual(mock.writes, []);
 });
 
