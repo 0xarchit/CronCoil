@@ -13,12 +13,14 @@ test('the visible Jobs page refreshes after a scheduled run', { skip: !executabl
   await api('login', 'POST', { token: owner });
   await api('settings', 'PUT', { ...(await api('settings')).result, allowlist: [receiver] });
   const { result: job } = await api('jobs', 'POST', {
-    name: 'Refresh fixture', enabled: false, schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 5 } },
+    name: 'Refresh fixture', tags: ['monitor'], enabled: false, schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 5 } },
     request: { url: 'https://' + receiver + '/' },
   });
   const browser = await chromium.launch({ executablePath, headless: true });
   t.after(() => browser.close());
   const page = await browser.newPage();
+  let jobsReads = 0;
+  page.on('request', request => { if (new URL(request.url()).pathname === '/api/v1/jobs') jobsReads++; });
   await page.clock.install();
   await page.goto((await mf.ready).origin + '/jobs');
   await page.getByLabel('Owner token', { exact: true }).fill(owner);
@@ -26,6 +28,12 @@ test('the visible Jobs page refreshes after a scheduled run', { skip: !executabl
   await page.getByRole('link', { name: 'Jobs', exact: true }).click();
   const row = page.getByRole('row', { name: /Refresh fixture/ });
   await row.waitFor();
+  const readsBeforeNavigation = jobsReads;
+  await page.getByRole('link', { name: 'Monitors', exact: true }).click();
+  await page.getByRole('table', { name: 'Endpoint monitors' }).getByRole('row', { name: /Refresh fixture/ }).waitFor();
+  await page.getByRole('link', { name: 'Jobs', exact: true }).click();
+  await row.waitFor();
+  assert.equal(jobsReads, readsBeforeNavigation, 'Jobs and Monitors reuse the same fresh list');
   assert.equal(await row.getByText('success', { exact: true }).count(), 0);
   await api('jobs/' + job.id + '/run', 'POST');
   await eventually(async () => (await api('jobs/' + job.id)).result.last === 'success');

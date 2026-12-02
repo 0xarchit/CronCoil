@@ -5,9 +5,9 @@
   import NotificationFields from './NotificationFields.svelte';
   import { defaultRequest, methods, wakeDefaults, type Assertion, type Job, type JobInput, type Notification, type NotificationPolicy, type RequestConfig, type Schedule, type Settings } from './model';
 
-  let { job, settings, targets, defaults, saved, back }: {
+  let { job, settings, targets, defaults, saved, back, monitor = false }: {
     job?: Job; settings: Settings; targets: Notification[]; saved: (job: Job) => void; back: string;
-    defaults: NotificationPolicy;
+    defaults: NotificationPolicy; monitor?: boolean;
   } = $props();
 
   function initial() {
@@ -20,7 +20,8 @@
       threshold: job?.threshold ?? 3,
     };
     return { zone, kind: kind?.type ?? 'interval', name: job?.name ?? '', description: job?.description ?? '',
-      tags: job?.tags.join(', ') ?? '', interval: kind?.type === 'interval' ? kind.minutes : 5,
+      tags: job?.tags.join(', ') ?? (monitor ? 'monitor' : ''),
+      interval: kind?.type === 'interval' ? kind.minutes : monitor ? Math.max(5, settings.minInterval) : 5,
       minMinutes: kind?.type === 'random' ? kind.minMinutes : minimum,
       maxMinutes: kind?.type === 'random' ? kind.maxMinutes : Math.max(10, minimum),
       cron: kind?.type === 'cron' ? kind.expression : '0 9 * * *', start: localTime(job?.schedule.start ?? null, zone),
@@ -168,8 +169,8 @@
   }
 </script>
 
-<a class="back" href={back}><ChevronLeft size={16}/> {job ? 'Job details' : 'Jobs'}</a>
-<header class="page-head"><h1>{job ? 'Edit job' : 'Create job'}</h1></header>
+<a class="back" href={back}><ChevronLeft size={16}/> {job ? 'Job details' : monitor ? 'Monitors' : 'Jobs'}</a>
+<header class="page-head"><h1>{job ? 'Edit job' : monitor ? 'Create monitor' : 'Create job'}</h1></header>
 <nav class="editor-nav" aria-label="Job editor sections">
   <button type="button" onclick={() => goToSection('job-basics')}>Details</button>
   <button type="button" onclick={() => goToSection('job-request')}>Request</button>

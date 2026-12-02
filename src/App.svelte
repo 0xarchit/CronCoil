@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
-  import { ArrowRight, CalendarClock, CheckCircle2, ChevronLeft, CircleHelp, Clock3, Copy, Eye, EyeOff, Gauge, List, LoaderCircle, LogOut, Menu, Moon, Pause, Pencil, Play, Plus, RefreshCw, Search, Settings as SettingsIcon, Shield, Sun, Trash2, X, Zap } from '@lucide/svelte';
+  import { Activity, ArrowRight, ArrowUpRight, CalendarClock, CheckCircle2, ChevronLeft, ChevronRight, CircleHelp, Copy, Eye, EyeOff, LoaderCircle, PanelLeftClose, PanelLeftOpen, Pause, Pencil, Play, Plus, RefreshCw, Search, Shield, Trash2, X, Zap } from '@lucide/svelte';
   import { api, ApiFailure, message, onSessionExpired, setCsrf, when } from './client';
   import { defaultSettings, emptyNotificationDefaults, type Analytics, type Delivery, type Job, type Notification, type NotificationPolicy, type Settings } from './model';
   import JobEditor from './JobEditor.svelte';
@@ -8,16 +8,18 @@
   import Overview from './Overview.svelte';
   import SettingsPanel from './SettingsPanel.svelte';
   import PageSkeleton from './PageSkeleton.svelte';
+  import DashboardSidebar from './DashboardSidebar.svelte';
 
-  let { initialCsrf }: { initialCsrf?: string } = $props();
+  let { initialCsrf, release }: { initialCsrf?: string; release?: string } = $props();
   type JobCommand = 'duplicate' | 'pause' | 'resume' | 'run' | 'delete';
   const FRESH_MS = 30_000;
   const path = () => location.pathname.replace(/\/+$/, '') || '/';
 
-  const nav = [
-    { label: 'Overview', path: '/', icon: Gauge }, { label: 'Jobs', path: '/jobs', icon: CalendarClock },
-    { label: 'Logs', path: '/logs', icon: List }, { label: 'Settings', path: '/settings', icon: SettingsIcon },
-  ];
+  const pageLabels: Record<string, string> = { '/': 'Overview', '/monitors': 'Monitors', '/jobs': 'Jobs', '/logs': 'Logs', '/settings': 'Settings' };
+  const dataPage = (page: string) => page === '/monitors' ? '/jobs' : page;
+  function savedSidebar() {
+    try { return localStorage.getItem('croncoil-sidebar') === 'collapsed'; } catch { return false; }
+  }
   const routes = /^\/jobs\/([^/]+)(\/edit)?\/?$/;
   let route = $state(path());
   let routeSearch = $state(location.search);
@@ -45,6 +47,7 @@
   let logsRefresh = $state(0);
   let mobileOpen = $state(false);
   let mobileToggle = $state<HTMLButtonElement>();
+  let sidebarCollapsed = $state(savedSidebar());
   let dark = $state(document.documentElement.dataset.theme === 'dark' ||
     (!document.documentElement.dataset.theme && matchMedia('(prefers-color-scheme: dark)').matches));
   let main = $state<HTMLElement>();
@@ -56,12 +59,16 @@
   let analytics = $derived(analyticsByPage[route]);
   let editor = $derived(route === '/jobs/new' || !!currentJob?.[2]);
   let refreshing = $derived(loadingPath === route);
-  let pageLoading = $derived(refreshing && !(route in loadedAt) && route !== '/logs');
-  let pageLabel = $derived(editor ? (route === '/jobs/new' ? 'New job' : 'Edit job') :
-    details?.name ?? nav.find(section => route === section.path)?.label ?? 'Page unavailable');
+  let pageReady = $derived(dataPage(route) in loadedAt);
+  let pageLoading = $derived(refreshing && !pageReady && route !== '/logs');
+  let monitors = $derived(route === '/monitors');
+  let monitorTemplate = $derived(route === '/jobs/new' && new URLSearchParams(routeSearch).get('type') === 'monitor');
+  let pageLabel = $derived(editor ? (route === '/jobs/new' ? monitorTemplate ? 'New monitor' : 'New job' : 'Edit job') :
+    details?.name ?? pageLabels[route] ?? 'Page unavailable');
   let timezone = $derived(settings.timezone);
   let query = $derived(search.trim().toLowerCase());
-  let shown = $derived(jobs.filter(job => (!filter || filter === job.state) && (!query ||
+  let listed = $derived(monitors ? jobs.filter(job => job.tags.some(tag => tag.toLowerCase() === 'monitor')) : jobs);
+  let shown = $derived(listed.filter(job => (!filter || filter === job.state) && (!query ||
     [job.name, job.description, ...job.tags, job.request.origin].some(part => part.toLowerCase().includes(query))))
     .sort((a, b) => sort === 'name' ? a.name.localeCompare(b.name) : (a.next ?? Infinity) - (b.next ?? Infinity)));
 
@@ -74,6 +81,10 @@
   function toggleTheme() {
     dark = !dark;
     try { localStorage.setItem('croncoil-theme', dark ? 'dark' : 'light'); } catch { /* Storage can be unavailable. */ }
+  }
+  function toggleSidebar() {
+    sidebarCollapsed = !sidebarCollapsed;
+    try { localStorage.setItem('croncoil-sidebar', sidebarCollapsed ? 'collapsed' : 'pinned'); } catch { /* Storage can be unavailable. */ }
   }
   function changeRoute(path: string, replace = false) {
     if (path === location.pathname + location.search) { mobileOpen = false; return; }
@@ -153,10 +164,11 @@
   async function load(force = false, quiet = false) {
     if (!authenticated) return;
     const page = route;
+    const cacheKey = dataPage(page);
     if (loadingPath === page) return;
     activeLoad?.abort();
     loadingPath = undefined;
-    if (!force && Date.now() - (loadedAt[page] ?? 0) < FRESH_MS) return;
+    if (!force && Date.now() - (loadedAt[cacheKey] ?? 0) < FRESH_MS) return;
     const controller = new AbortController();
     activeLoad = controller;
     loadingPath = page;
@@ -167,7 +179,7 @@
     try {
       const [preferences, list, stats, job, channels] = await Promise.all([
         page === '/settings' || !settingsLoaded ? get<Settings>('settings') : undefined,
-        page === '/jobs' ? get<Job[]>('jobs') : undefined,
+        cacheKey === '/jobs' ? get<Job[]>('jobs') : undefined,
         (page === '/' || (id && !isEditor)) ? get<Analytics>('analytics' + (id ? '?job=' + id : '')) : undefined,
         id ? get<Job>('jobs/' + id) : undefined,
         page === '/settings' || isEditor ? get<{ targets: Notification[]; deliveries: Delivery[]; defaults: NotificationPolicy }>('notifications') : undefined,
@@ -182,7 +194,7 @@
         notifications = channels.deliveries;
         notificationDefaults = channels.defaults;
       }
-      loadedAt[page] = Date.now();
+      loadedAt[cacheKey] = Date.now();
       if (quiet) logsRefresh++;
       else if (force) logsVersion++;
     } catch (error) {
@@ -198,15 +210,15 @@
   }
   function refreshMonitoring() {
     if (!document.hidden && authenticated && !editor && !busy && !refreshing &&
-        (route === '/' || route === '/jobs' || route === '/logs' || currentJob)) void load(true, true);
+        (route === '/' || dataPage(route) === '/jobs' || route === '/logs' || currentJob)) void load(true, true);
   }
   function refreshOnVisibility() {
-    if (Date.now() - (loadedAt[route] ?? 0) >= FRESH_MS) refreshMonitoring();
+    if (Date.now() - (loadedAt[dataPage(route)] ?? 0) >= FRESH_MS) refreshMonitoring();
   }
   function handleKeydown(event: KeyboardEvent) {
-    if (event.key !== 'Escape' || !mobileOpen) return;
-    mobileOpen = false;
-    mobileToggle?.focus();
+    if (event.key !== 'Escape') return;
+    if (mobileOpen) { mobileOpen = false; mobileToggle?.focus(); }
+    else if (sidebarCollapsed && document.activeElement?.closest('#dashboard-sidebar')) main?.focus({ preventScroll: true });
   }
   async function sessionAction(all = false) {
     issue = '';
@@ -222,7 +234,7 @@
     const page = '/jobs/' + job.id;
     for (const affected of ['/', '/jobs', page]) {
       if (affected in loadedAt) loadedAt[affected] = 0;
-      if (loadingPath === affected) {
+      if (loadingPath && dataPage(loadingPath) === affected) {
         activeLoad?.abort();
         activeLoad = undefined;
         loadingPath = undefined;
@@ -317,75 +329,70 @@
   </main>
 {:else}
   <a href="#main-content" class="skip-link">Skip to content</a>
-  <div class="shell">
-    <aside class:open={mobileOpen} class="sidebar">
-      <div class="side-top"><a class="brand" href="/"><img class="brand-mark" src="/assets/croncoil.svg" width="34" height="34" alt=""/>CronCoil</a>
-        <button bind:this={mobileToggle} type="button" class="icon menu" aria-expanded={mobileOpen} aria-controls="primary-nav" aria-label="Toggle navigation" onclick={() => mobileOpen = !mobileOpen}>{#if mobileOpen}<X size={21}/>{:else}<Menu size={21}/>{/if}</button>
-      </div>
-      <div class="side-content" id="primary-nav">
-        <nav aria-label="Main navigation">
-          {#each nav as section}
-            {@const active = route === section.path || route.startsWith(section.path + '/')}
-            <a href={section.path} class:active aria-current={active ? 'page' : undefined}><section.icon size={18}/>{section.label}</a>
-          {/each}
-        </nav>
-        <div class="side-foot">
-          <span class="zone"><Clock3 size={16}/><span><small>Schedule timezone</small>{timezone}</span></span>
-          <button class="quiet" onclick={toggleTheme}>{#if dark}<Sun size={17}/>{:else}<Moon size={17}/>{/if}{dark ? 'Light mode' : 'Dark mode'}</button>
-          <button class="quiet" onclick={() => sessionAction()}><LogOut size={17}/> Sign out</button>
-        </div>
-      </div>
-    </aside>
-
+  <div class="shell" class:rail={sidebarCollapsed}>
+    <DashboardSidebar {route} {timezone} {release} {dark} bind:mobileOpen bind:mobileToggle {toggleTheme} signOut={() => sessionAction()}/>
+    <div class="workspace">
+      <header class="workspace-bar">
+        <button type="button" class="icon sidebar-toggle" aria-label={sidebarCollapsed ? 'Pin sidebar open' : 'Collapse sidebar'}
+          title={sidebarCollapsed ? 'Pin sidebar open' : 'Collapse sidebar'} aria-controls="dashboard-sidebar" onclick={toggleSidebar}>
+          {#if sidebarCollapsed}<PanelLeftOpen size={18}/>{:else}<PanelLeftClose size={18}/>{/if}
+        </button>
+        <span class="workspace-label">Workspace</span><ChevronRight size={13} aria-hidden="true"/>
+        <span class="workspace-location">{currentJob ? 'Jobs' : pageLabel}</span>
+      </header>
     <main class="main" id="main-content" tabindex="-1" bind:this={main}>
       {#if issue}<p class="error" role="alert">{issue}<button onclick={refresh}>Retry</button></p>{/if}
       {#if info}<p class="notice status-notice" role="status"><CheckCircle2 size={17}/>{info}<button class="icon" aria-label="Dismiss message" onclick={() => info = ''}><X size={16}/></button></p>{/if}
       {#if pageLoading}
-        <PageSkeleton title={pageLabel} layout={route === '/' ? 'overview' : route === '/jobs' ? 'table' : 'detail'}/>
-      {:else if issue && !(route in loadedAt) && route !== '/logs'}
+        <PageSkeleton title={pageLabel} layout={route === '/' ? 'overview' : dataPage(route) === '/jobs' ? 'table' : 'detail'}/>
+      {:else if issue && !pageReady && route !== '/logs'}
         <header class="page-head"><h1>{pageLabel}</h1></header>
       {:else if editor}
         {#if route === '/jobs/new' || details}
-          {#key route}
+          {#key route + routeSearch}
             <JobEditor job={route === '/jobs/new' ? undefined : details} {settings} {targets} defaults={notificationDefaults}
-              saved={savedJob} back={details ? '/jobs/' + details.id : '/jobs'}/>
+              monitor={monitorTemplate} saved={savedJob} back={details ? '/jobs/' + details.id : monitorTemplate ? '/monitors' : '/jobs'}/>
           {/key}
         {/if}
       {:else if route === '/'}
-        <header class="page-head"><h1>Overview</h1>
-          <div class="actions"><button class="refresh" aria-label="Refresh overview" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={16}/><span>Refresh</span></button>
+        <header class="page-head dashboard-head"><div><h1>Overview</h1>{#if loadedAt['/']}<p>Last refreshed {when(loadedAt['/'], timezone)}</p>{/if}</div>
+          <div class="actions"><button class="icon refresh" aria-label="Refresh overview" title="Refresh overview" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={16}/></button>
+            <a class="button" href="/jobs/new?type=monitor"><Activity size={16}/> New monitor</a>
             <a class="button primary" href="/jobs/new"><Plus size={17}/> New job</a></div></header>
-        {#if analytics}<Overview data={analytics} {timezone}/>{/if}
-      {:else if route === '/jobs'}
-        <header class="page-head"><h1>Jobs</h1>
-          <div class="actions"><button class="icon refresh" aria-label="Refresh jobs" title="Refresh jobs" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={16}/></button>
-            <a class="button primary" href="/jobs/new"><Plus size={17}/> New job</a></div></header>
+        {#if analytics}<Overview data={analytics} {timezone} saveWriteMode={settings.saveWriteMode}/>{/if}
+      {:else if dataPage(route) === '/jobs'}
+        <header class="page-head dashboard-head"><div><h1>{pageLabel}</h1>{#if monitors}<p>Showing jobs tagged <code>monitor</code>.</p>{/if}</div>
+          <div class="actions"><button class="icon refresh" aria-label={monitors ? 'Refresh monitors' : 'Refresh jobs'} title="Refresh" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={16}/></button>
+            <a class="button primary" href={monitors ? '/jobs/new?type=monitor' : '/jobs/new'}><Plus size={17}/> {monitors ? 'New monitor' : 'New job'}</a></div></header>
         <section class="panel table-panel">
-          <div class="toolbar"><label class="search"><Search size={16}/><input aria-label="Search jobs" type="search" bind:value={search} placeholder="Search jobs"/></label>
+          <div class="toolbar"><label class="search"><Search size={16}/><input aria-label={monitors ? 'Search monitors' : 'Search jobs'} type="search" bind:value={search} placeholder={monitors ? 'Search monitors' : 'Search jobs'}/></label>
             <select aria-label="Filter by status" bind:value={filter}><option value="">All statuses</option><option value="active">Active</option><option value="paused">Paused</option><option value="completed">Completed</option><option value="expired">Expired</option><option value="blocked">Blocked by minimum interval</option></select>
             <select aria-label="Sort jobs" bind:value={sort}><option value="next">Next run</option><option value="name">Name</option></select>
-            <span class="toolbar-count" aria-live="polite">{shown.length === jobs.length ? jobs.length : shown.length + ' of ' + jobs.length} {jobs.length === 1 ? 'job' : 'jobs'}</span>
+            <span class="toolbar-count" aria-live="polite">{shown.length === listed.length ? listed.length : shown.length + ' of ' + listed.length} {monitors ? listed.length === 1 ? 'monitor' : 'monitors' : listed.length === 1 ? 'job' : 'jobs'}</span>
           </div>
           {#if !shown.length}
-            <div class="empty"><span class="empty-icon"><CalendarClock size={23}/></span><h2>{jobs.length ? 'No matching jobs' : 'No jobs yet'}</h2>
-              {#if jobs.length}<button onclick={() => { search = ''; filter = ''; }}>Clear filters</button>
+            <div class="empty"><span class="empty-icon">{#if monitors}<Activity size={23}/>{:else}<CalendarClock size={23}/>{/if}</span>
+              <h2>{listed.length ? monitors ? 'No matching monitors' : 'No matching jobs' : monitors ? 'No monitors yet' : 'No jobs yet'}</h2>
+              {#if listed.length}<button onclick={() => { search = ''; filter = ''; }}>Clear filters</button>
+              {:else if monitors}<a class="button" href="/jobs/new?type=monitor"><Plus size={16}/> Create your first monitor</a>
               {:else}<a class="button" href="/jobs/new"><Plus size={16}/> Create your first job</a>{/if}
             </div>
           {:else}
             <!-- svelte-ignore a11y_no_redundant_roles (Preserve table semantics when mobile rows use CSS grid.) -->
-            <div class="table-scroll"><table class="jobs-table" role="table" aria-label="Scheduled jobs">
-              <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Job</th><th role="columnheader" scope="col">Status</th>
-                <th role="columnheader" scope="col">Next run</th><th role="columnheader" scope="col">Last result</th><th role="columnheader" scope="col">Actions</th>
+            <div class="table-scroll"><table class="jobs-table" role="table" aria-label={monitors ? 'Endpoint monitors' : 'Scheduled jobs'}>
+              <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">{monitors ? 'Monitor' : 'Job'}</th><th role="columnheader" scope="col">Schedule state</th>
+                <th role="columnheader" scope="col">{monitors ? 'Next check' : 'Next run'}</th><th role="columnheader" scope="col">Last result</th><th role="columnheader" scope="col">Actions</th>
               </tr></thead>
               <tbody role="rowgroup">{#each shown as job (job.id)}
                 <tr role="row">
                   <td class="job-identity" role="cell"><a class="row-link" href={'/jobs/' + job.id}>{job.name}</a>
-                    <small class="job-summary"><span class="method">{job.request.method}</span><span>{job.scheduleDescription}</span></small>
+                    <small class="job-summary"><span class="method">{job.request.method}</span><span>{monitors ? job.request.origin : job.scheduleDescription}</span></small>
                   </td>
                   <td class="job-state" role="cell"><span class={'badge ' + job.state}>{job.state === 'blocked' ? 'Blocked by minimum interval' : job.state}</span></td>
-                  <td class="job-next" role="cell"><span class="mobile-label" aria-hidden="true">Next run</span>{when(job.next, job.schedule.timezone)}</td>
+                  <td class="job-next" role="cell"><span class="mobile-label" aria-hidden="true">{monitors ? 'Next check' : 'Next run'}</span>{when(job.next, job.schedule.timezone)}</td>
                   <td class="job-result" role="cell"><span class="mobile-label" aria-hidden="true">Last result</span>
-                    {#if job.last}<span class={'badge ' + job.last}>{job.last}</span>{:else}—{/if}
+                    {#if job.last}<span class={'badge ' + job.last}>{job.last}</span>{:else}<small>Awaiting first run</small>{/if}
+                    {#if monitors && job.failures}<small>{job.failures} consecutive {job.failures === 1 ? 'failure' : 'failures'}</small>{/if}
                   </td>
                   <td class="job-actions" role="cell"><div class="actions">
                     <button disabled={!!jobActions[job.id]} class="icon" aria-label={'Run ' + job.name + ' now'} title="Run now" onclick={() => action(job, 'run')}>{#if jobActions[job.id] === 'run'}<LoaderCircle class="spin" size={15}/>{:else}<Zap size={15}/>{/if}</button>
@@ -417,7 +424,7 @@
             <button disabled={!!jobActions[details.id]} class="danger" onclick={() => action(details!, 'delete')}>{#if jobActions[details.id] === 'delete'}<LoaderCircle class="spin" size={16}/>{:else}<Trash2 size={16}/>{/if} Delete</button>
           </div>
         </section>
-        {#if analytics}<Overview data={analytics} {timezone} compact/>{/if}
+        {#if analytics}<Overview data={analytics} timezone={details.schedule.timezone} saveWriteMode={settings.saveWriteMode} compact/>{/if}
         <div class="section-heading"><h2>Execution history</h2><button class="icon refresh" aria-label="Refresh job history" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={17}/></button></div>
         <Logs job={details.id} timezone={details.schedule.timezone} revision={logsVersion} refresh={logsRefresh}/>
       {:else if route === '/logs'}
@@ -428,10 +435,15 @@
         {#if '/settings' in loadedAt}
           <SettingsPanel {settings} {targets} defaults={notificationDefaults} deliveries={notifications}
             {savePreferences} {saveDefaults} {saveTarget} {removeTarget} revoke={() => sessionAction(true)}/>
+          <section class="panel section installation-info">
+            <div class="section-heading"><h2>Installation</h2>{#if release}<a class="subtle-link" href={'https://github.com/0xarchit/CronCoil/releases/tag/v' + release}>Release notes <ArrowUpRight size={14}/></a>{/if}</div>
+            <dl class="details"><div><dt>Installed Worker version</dt><dd class="mono">{release ? 'v' + release : 'Unavailable'}</dd></div></dl>
+          </section>
         {/if}
       {:else if !issue}
         <div class="panel empty"><CircleHelp size={24}/><h1>Page unavailable</h1><a href="/">Return to overview</a></div>
       {/if}
     </main>
+    </div>
   </div>
 {/if}

@@ -3,7 +3,7 @@ import App from './App.svelte';
 import './style.css';
 
 const target = document.getElementById('app')!;
-const initialCsrf = target.dataset.csrf;
+const { csrf: initialCsrf, release } = target.dataset;
 delete target.dataset.csrf;
 target.replaceChildren();
-mount(App, { target, props: { initialCsrf } });
+mount(App, { target, props: { initialCsrf, release } });

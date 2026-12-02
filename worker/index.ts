@@ -52,10 +52,14 @@ export default {
     const asset = await env.ASSETS.fetch(new Request(new URL('/index.html', url), req));
     const result = secured(asset);
     result.headers.set('cache-control', 'no-store');
-    if (!csrf || !result.ok) return result;
+    const release = env.CRONCOIL_RELEASE;
+    if (req.method !== 'GET' || (!csrf && !release) || !result.ok) return result;
     const sessionCsrf = csrf;
     return new HTMLRewriter().on('#app', {
-      element(element) { element.setAttribute('data-csrf', sessionCsrf); },
+      element(element) {
+        if (sessionCsrf) element.setAttribute('data-csrf', sessionCsrf);
+        if (release) element.setAttribute('data-release', release);
+      },
     }).transform(result);
   },
 } satisfies ExportedHandler<Env>;
