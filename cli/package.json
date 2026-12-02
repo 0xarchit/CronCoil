@@ -3,6 +3,11 @@
   "version": "0.2.1",
   "description": "Deploy and update a self-hosted CronCoil Worker",
   "license": "AGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/0xarchit/CronCoil.git",
+    "directory": "cli"
+  },
   "type": "module",
   "engines": { "node": ">=24" },
   "bin": { "croncoil": "./bin.mjs" },

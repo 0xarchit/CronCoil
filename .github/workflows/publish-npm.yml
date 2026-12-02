@@ -16,6 +16,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: npm-release
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Check out release
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -26,6 +29,7 @@ jobs:
         with:
           node-version-file: .node-version
           registry-url: https://registry.npmjs.org
+          package-manager-cache: false
       - name: Install npm with staged publishing support
         run: npm install --global npm@12.0.1 --ignore-scripts
       - name: Read package version
@@ -49,6 +53,5 @@ jobs:
           if-no-files-found: error
       - name: Stage the verified tarball for npm approval
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           RELEASE_VERSION: ${{ steps.package.outputs.version }}
         run: npm stage publish ".wrangler/cli-release/croncoil-$RELEASE_VERSION.tgz" --access public --tag latest --ignore-scripts
