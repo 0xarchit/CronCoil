@@ -1,0 +1,57 @@
+name: Publish CronCoil CLI
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: CLI version from cli/package.json
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: croncoil-npm-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == '0xarchit/CronCoil' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: npm-release
+    steps:
+      - name: Check out release
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Set up Node
+        uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version-file: .node-version
+          registry-url: https://registry.npmjs.org
+      - name: Check requested package version
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            const pkg = JSON.parse(readFileSync("cli/package.json", "utf8"));
+            if (pkg.name !== "croncoil" || pkg.version !== process.env.RELEASE_VERSION) {
+              throw new Error("Requested npm release must match cli/package.json");
+            }
+          '
+      - name: Pack and verify the CLI
+        run: npm run check:cli-package
+      - name: Save the verified publication tarball
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: croncoil-npm-tarball
+          path: .wrangler/cli-release/*.tgz
+          if-no-files-found: error
+      - name: Publish the verified tarball
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPMJS_ACCESS_TOKEN }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: npm publish ".wrangler/cli-release/croncoil-$RELEASE_VERSION.tgz" --access public --tag latest --ignore-scripts
