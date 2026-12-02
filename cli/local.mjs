@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -9,6 +9,18 @@ const require = createRequire(import.meta.url);
 const wranglerBin = () => join(dirname(require.resolve('wrangler/package.json')), 'bin', 'wrangler.js');
 const safeEnv = env => Object.fromEntries(Object.entries(env).filter(([name]) =>
   !['WRANGLER_OUTPUT_FILE_PATH', 'WRANGLER_OUTPUT_FILE_DIRECTORY', 'NODE_OPTIONS', 'CRONCOIL_CLOUDFLARE_BUILDS_TOKEN'].includes(name)));
+
+export function copyOwnerToken(token) {
+  const writers = {
+    win32: [[join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'clip.exe')]],
+    darwin: [['/usr/bin/pbcopy']],
+    linux: [['wl-copy'], ['xclip', '-selection', 'clipboard'], ['xsel', '--clipboard', '--input']],
+  };
+  return (writers[process.platform] ?? []).some(([command, ...args]) =>
+    spawnSync(command, args, {
+      input: token, stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true, timeout: 2_000,
+    }).status === 0);
+}
 
 function wrangler(args, { cwd, env, interactive = false }) {
   return new Promise((resolve, reject) => {

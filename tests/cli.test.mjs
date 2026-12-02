@@ -140,7 +140,7 @@ function fixture(opts = {}) {
       if (dependencies.failFirstDeploy) throw new Error('Deploy response lost');
     },
   };
-  return { dependencies, writes, lines, records, active: () => current };
+  return { dependencies, writes, lines, records, backups, active: () => current };
 }
 
 const byAccount = ['--account', account, '--worker', 'croncoil'];
@@ -149,17 +149,51 @@ const update = ['update', ...byAccount, '--expect-worker-tag', 'tag-a', '--yes']
 
 test('packed deploy uses an empty account, journals credentials, and verifies a lost deploy reply', async () => {
   const mock = fixture({ empty: true });
+  let copyAttempts = 0;
+  mock.dependencies.io.copyOwnerToken = () => { copyAttempts++; return true; };
   await run(['deploy', ...byAccount, '--dry-run'], mock.dependencies);
   assert.deepEqual(mock.writes, []);
   mock.dependencies.failFirstDeploy = true;
   await assert.rejects(run(deploy, mock.dependencies), /Deploy response lost/);
   assert.equal(mock.records.get(account + 'croncoil').pending, true);
+  mock.dependencies.io.interactive = true;
   await run(deploy, mock.dependencies);
   assert.deepEqual(mock.writes, ['wrangler deploy']);
   assert.match(mock.lines.join('\n'), /credentials|Credentials/);
   assert.match(mock.lines.at(-1), /star the repo/);
   assert.equal(mock.records.get(account + 'croncoil').tag, 'new-tag');
+  assert.equal(copyAttempts, 0);
   await assert.rejects(run(deploy, mock.dependencies), /occupied/);
+});
+
+test('interactive deploy copies only the owner token after verification, including after recovery', async () => {
+  for (const scenario of ['fresh', 'recovered', 'clipboard unavailable']) {
+    const mock = fixture({ empty: true });
+    const copied = [];
+    Object.assign(mock.dependencies.io, {
+      interactive: true, ask: async () => 'y',
+      copyOwnerToken: token => {
+        copied.push(token);
+        return scenario !== 'clipboard unavailable';
+      },
+    });
+    await run(['deploy', ...byAccount, '--dry-run'], mock.dependencies);
+    assert.deepEqual(copied, []);
+    if (scenario === 'recovered') {
+      mock.dependencies.failFirstDeploy = true;
+      await assert.rejects(run(['deploy', ...byAccount], mock.dependencies), /Deploy response lost/);
+      assert.deepEqual(copied, []);
+    }
+    await run(['deploy', ...byAccount], mock.dependencies);
+    const keys = mock.backups.get(account + 'croncoil');
+    assert.deepEqual(copied, [keys.CRONCOIL_OWNER_TOKEN]);
+    const output = mock.lines.join('\n');
+    assert.ok(!output.includes(keys.CRONCOIL_OWNER_TOKEN));
+    assert.ok(!output.includes(keys.CRONCOIL_ENCRYPTION_KEY));
+    assert.match(output, scenario === 'clipboard unavailable'
+      ? /Copy CRONCOIL_OWNER_TOKEN from the credentials backup: local-backup\.json/
+      : /Dashboard login token copied to clipboard/);
+  }
 });
 
 test('packed update uses the sign-in credential, preserves bindings, and reconciles a lost promotion reply', async () => {

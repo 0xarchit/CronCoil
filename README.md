@@ -16,7 +16,7 @@ npx croncoil@latest deploy
 
 1. Sign in to Cloudflare when prompted, select your account, and name your Worker.
 2. Open the credentials backup at the location printed by the CLI. Save the owner token and encryption key in your password manager.
-3. Open the dashboard URL printed by the CLI and sign in with the owner token.
+3. Open the dashboard URL printed by the CLI and paste your owner token to sign in. Interactive deploys copy it to your clipboard when available. You can also get it from the credentials backup.
 
 ## Schedule your first job
 

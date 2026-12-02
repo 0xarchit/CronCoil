@@ -4,12 +4,13 @@ import { createInterface } from 'node:readline/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { checkBindings, cloudflare, installId } from './cloudflare.mjs';
-import { authenticate, deployWithWrangler, localState } from './local.mjs';
+import { authenticate, copyOwnerToken, deployWithWrangler, localState } from './local.mjs';
 import { compare, loadBundle, loadManifest } from './release.mjs';
 
 const version = JSON.parse(await readFile(new URL('./package.json', import.meta.url))).version;
 const accountId = /^[a-f0-9]{32}$/i;
 const workerName = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const ownerTokenPattern = /^[\w-]{43}$/;
 const repo = 'https://github.com/0xarchit/CronCoil';
 const links = 'Setup and troubleshooting: ' + repo + '#readme\nIf CronCoil helps you, star the repo: ' + repo;
 const help = [
@@ -20,6 +21,7 @@ const help = [
   '',
   'Use Node.js 24 and enable a workers.dev subdomain in Cloudflare.',
   'Wrangler opens Cloudflare sign-in when needed. Keep the credentials backup from deploy.',
+  'Interactive deploy copies the dashboard login token when a clipboard is available.',
   'Manage the Worker through CronCoil CLI and keep it separate from Git deployments.',
   '',
   'Options:',
@@ -37,6 +39,7 @@ function output() {
   return {
     interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY),
     print: console.log,
+    copyOwnerToken,
     async ask(prompt) {
       const reader = createInterface({ input: process.stdin, output: process.stdout });
       try { return (await reader.question(prompt)).trim(); }
@@ -107,6 +110,19 @@ function requireKnownIdentity(record, worker, active) {
   }
 }
 
+async function reportClipboard(io, options, journal) {
+  if (!io.interactive || options.yes) return;
+  let copied = false;
+  try {
+    const token = (await journal.readBackup())?.CRONCOIL_OWNER_TOKEN;
+    if (typeof token === 'string' && ownerTokenPattern.test(token)) copied = io.copyOwnerToken(token);
+  } catch {
+    // A clipboard or backup read failure does not undo a verified deployment.
+  }
+  io.print(copied ? 'Dashboard login token copied to clipboard.'
+    : 'Copy CRONCOIL_OWNER_TOKEN from the credentials backup: ' + journal.backup);
+}
+
 async function deploy(options, ctx) {
   const { api, account, io, state, manifest, getBundle, deployWorker } = ctx;
   const name = options.worker ?? ((io.interactive ? await io.ask('Worker name [croncoil]: ') : '') || 'croncoil');
@@ -134,6 +150,7 @@ async function deploy(options, ctx) {
       await journal.saveRecord({ uuid: active.uuid, tag: occupied.tag, url });
       io.print('Deployment verified: ' + url + '/login');
       io.print('Credentials backup: ' + journal.backup);
+      await reportClipboard(io, options, journal);
       return;
     }
     if (record && !record.pending) throw new Error('A previous installation used this name. Choose a new Worker name.');
@@ -147,7 +164,7 @@ async function deploy(options, ctx) {
       keys = { CRONCOIL_OWNER_TOKEN: randomBytes(32).toString('base64url'), CRONCOIL_ENCRYPTION_KEY: randomBytes(32).toString('base64') };
       await journal.saveBackup(keys);
     }
-    if (!/^[\w-]{43}$/.test(keys.CRONCOIL_OWNER_TOKEN ?? '') ||
+    if (!ownerTokenPattern.test(keys.CRONCOIL_OWNER_TOKEN ?? '') ||
         !/^[A-Za-z0-9+/]{43}=$/.test(keys.CRONCOIL_ENCRYPTION_KEY ?? '')) {
       throw new Error('Saved credentials backup is invalid');
     }
@@ -165,6 +182,7 @@ async function deploy(options, ctx) {
     checkBindings(active.bindings);
     await journal.saveRecord({ uuid, tag: created.tag, url });
     io.print('Deployed: ' + url + '/login');
+    await reportClipboard(io, options, journal);
   });
 }
 
