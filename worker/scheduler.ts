@@ -300,7 +300,7 @@ export class Scheduler extends DurableObject<Env> {
     }
     if (resource === 'logs' && !id && method === 'GET') {
       this.db.storage.transactionSync(() => this.db.cleanup(now, this.db.settings().retention));
-      return json(this.db.logs(url.searchParams));
+      return json(this.db.logs(url.searchParams, now));
     }
     if (resource === 'analytics' && !id && method === 'GET') return json(this.db.analytics(now, url.searchParams.get('job') ?? undefined));
     if (resource === 'notifications') {

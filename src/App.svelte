@@ -5,6 +5,7 @@
   import { defaultSettings, emptyNotificationDefaults, type Analytics, type Delivery, type Job, type Notification, type NotificationPolicy, type Settings } from './model';
   import JobEditor from './JobEditor.svelte';
   import JobTimings from './JobTimings.svelte';
+  import UpcomingRuns from './UpcomingRuns.svelte';
   import Logs from './Logs.svelte';
   import Overview from './Overview.svelte';
   import SettingsPanel from './SettingsPanel.svelte';
@@ -463,6 +464,7 @@
             <div><dt>Schedule</dt><dd>{details.scheduleDescription}<small>{details.schedule.timezone}</small></dd></div>
             <div><dt>Consecutive failures</dt><dd>{details.failures}</dd></div>
             {#if details.tags.length}<div><dt>Tags</dt><dd>{details.tags.join(', ')}</dd></div>{/if}</dl>
+          {#key details.id}<UpcomingRuns job={details}/>{/key}
           <div class="actions">
             {#if details.state === 'active' || details.state === 'paused' || details.state === 'blocked'}
               <button disabled={!!jobActions[details.id]} onclick={() => action(details!, details!.enabled ? 'pause' : 'resume')}>{#if jobActions[details.id] === 'pause' || jobActions[details.id] === 'resume'}<LoaderCircle class="spin" size={16}/>{:else if details.enabled}<Pause size={16}/>{:else}<Play size={16}/>{/if} {details.enabled ? 'Pause' : 'Resume'}</button>

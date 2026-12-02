@@ -161,17 +161,20 @@ export class Store {
     this.write('DELETE FROM sessions WHERE expires <= ?', now);
     this.set('cleanupAt', removed >= 100 ? now + 300000 : 0);
   }
-  logs(filters: URLSearchParams) {
+  logs(filters: URLSearchParams, now: number) {
     const rawCursor = filters.get('cursor');
     const [startedText, cursorId] = rawCursor?.split('.', 2) ?? [];
     const cursorStarted = startedText ? Number(startedText) : NaN;
     const job = filters.get('job');
     const outcome = filters.get('outcome');
+    const range = filters.get('range');
     const search = (filters.get('q') ?? '').slice(0, 100).toLowerCase();
     const where: string[] = [];
     const values: SqlStorageValue[] = [];
     if (job) { where.push('job_id = ?'); values.push(job); }
-    if (outcome) { where.push('outcome = ?'); values.push(outcome); }
+    if (outcome === 'unsuccessful') where.push("outcome IN ('failure', 'interrupted')");
+    else if (outcome) { where.push('outcome = ?'); values.push(outcome); }
+    if (range === '24h' || range === '7d') { where.push('started >= ?'); values.push(now - (range === '24h' ? DAY : 7 * DAY)); }
     if (search) { where.push("instr(lower(job_name || ' ' || coalesce(error, '')), ?) > 0"); values.push(search); }
     if (Number.isSafeInteger(cursorStarted) && cursorId && cursorId.length <= 64) {
       where.push('(started, id) < (?, ?)');

@@ -46,7 +46,7 @@
 <div class:overview-grid={!compact}>
   {#if !compact}
     <section class="panel section attention-panel">
-      <div class="section-heading"><div><h2>Recent failures</h2><p class="help">Retained attempts</p></div><a class="subtle-link" href="/logs?outcome=failure">View logs <ArrowUpRight size={14}/></a></div>
+      <div class="section-heading"><div><h2>Recent failures</h2><p class="help">Retained attempts</p></div><a class="subtle-link" href="/logs?outcome=unsuccessful">View logs <ArrowUpRight size={14}/></a></div>
       {#if !data.recent.length}
         <div class="empty attention-empty"><span class="empty-icon"><CheckCircle2 size={22}/></span><p>No failed attempts recorded.</p></div>
       {:else}
@@ -93,7 +93,6 @@
       <div class="empty chart-empty"><span class="empty-icon"><Activity size={22}/></span><p>Execution activity appears after your first run.</p></div>
     {/if}
   </section>
-</div>
 {#if !compact}
   <section class="panel section upcoming-panel">
     <div class="section-heading"><div><h2>Upcoming runs</h2><p class="help">{timezone}</p></div><a href="/jobs" class="subtle-link">View jobs <ArrowUpRight size={14}/></a></div>
@@ -105,3 +104,4 @@
     {/each}</ul>
   </section>
 {/if}
+</div>

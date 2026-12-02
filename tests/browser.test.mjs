@@ -39,6 +39,10 @@ test('the visible Jobs page refreshes after a scheduled run', { skip: !executabl
   await page.getByRole('link', { name: 'Jobs', exact: true }).click();
   await row.waitFor();
   assert.equal(jobsReads, readsBeforeNavigation, 'Jobs and Monitors reuse the same fresh list');
+  await page.evaluate(() => Object.defineProperty(document, 'hidden', { configurable: true, value: true }));
+  await page.clock.runFor(31_000);
+  assert.equal(jobsReads, readsBeforeNavigation, 'A hidden dashboard does not poll');
+  await page.evaluate(() => { delete document.hidden; });
   await page.route('**/api/v1/jobs', route => route.fulfill({ status: 503, json: { message: 'Test refresh failure' } }));
   await page.clock.runFor(31_000);
   const stale = page.getByRole('status').filter({ hasText: 'Showing the last loaded data' });
@@ -159,6 +163,9 @@ test('production dashboard schedules an India-time job that executes with the br
       await page.getByLabel('Run at (Asia/Kolkata)').fill(kolkata);
       await page.getByRole('button', { name: 'Save job' }).click();
       await page.getByRole('heading', { name: 'Scheduled from India' }).waitFor();
+      await page.getByRole('button', { name: 'Preview upcoming runs' }).click();
+      await page.locator('#forecast-details time').waitFor();
+      assert.ok(Math.abs(Date.parse(await page.locator('#forecast-details time').getAttribute('datetime')) - at) < 1000);
       assert.deepEqual(calls, []);
       const editUrl = page.url() + '/edit';
       const storageState = await context.storageState();
@@ -174,6 +181,8 @@ test('production dashboard schedules an India-time job that executes with the br
       assert.equal(navigation.headers()['cache-control'], 'no-store');
       await mobile.getByRole('button', { name: 'Scheduled from India' }).click();
       await mobile.getByText('Scheduling drift', { exact: true }).waitFor();
+      await mobile.getByRole('combobox', { name: 'Filter by time' }).selectOption('24h');
+      await mobile.getByRole('button', { name: 'Scheduled from India' }).waitFor();
       assert.equal(mobileRequests.includes('/api/v1/session'), false, 'The protected HTML bootstraps the session');
       assert.equal(await mobile.locator('#app').getAttribute('data-csrf'), null);
       assert.equal((await mobile.request.get(start + '/assets/croncoil.svg')).status(), 200);

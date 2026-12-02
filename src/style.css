@@ -240,6 +240,11 @@ form > button { justify-self: start; }
 .stat a:hover { color: var(--accent); }
 .overview-grid { display: grid; gap: 1.15rem; grid-template-columns: minmax(14.5rem, 1fr) minmax(0, 1.95fr); }
 .overview-grid > section { align-content: start; }
+@media (min-width: 1101px) {
+  .overview-grid { grid-template-rows: auto 1fr; }
+  .overview-grid .activity-panel { grid-column: 2; grid-row: 1 / span 2; }
+  .overview-grid .upcoming-panel { grid-column: 1; grid-row: 2; }
+}
 .activity-head { align-items: flex-start; }
 .activity-head p { margin-top: .16rem; }
 .chart { --chart-height: 11.5rem; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .75rem; margin-top: .45rem; }
@@ -393,6 +398,7 @@ details > * + * { margin-top: .8rem; }
 summary { cursor: pointer; font-weight: 650; }
 .preview { padding: .85rem; background: var(--subtle); border-radius: var(--control-radius); }
 .preview > * + * { margin-top: .42rem; }
+.schedule-forecast .preview { margin-top: .65rem; }
 .preview ol { padding-left: 1.3rem; list-style: decimal; font-variant-numeric: tabular-nums; }
 .form-actions {
   display: flex; justify-content: end; gap: .6rem;
