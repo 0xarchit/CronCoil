@@ -1,4 +1,4 @@
-import { defaultSettings, emptyNotificationDefaults, type Analytics, type Attempt, type JobInput, type Settings } from '../src/model';
+import { defaultSettings, emptyNotificationDefaults, type Analytics, type Attempt, type JobInput, type RunEvidence, type RunHistoryPage, type RunOutcome, type Settings, type TimingSample } from '../src/model';
 
 const migrations = [
   `
@@ -182,6 +182,32 @@ export class Store {
     const page = rows.slice(0, 25);
     const last = page.at(-1);
     return { rows: page, next: rows.length > 25 && last ? `${last.started}.${last.id}` : null };
+  }
+  runHistory(job: string, since: number, filters: URLSearchParams): RunHistoryPage {
+    const source = filters.get('source');
+    const [finished, id] = (filters.get('cursor') ?? '').split('.', 2);
+    const previous = Number(finished);
+    const scoped = source === 'scheduled' || source === 'manual';
+    const paged = !!id && id.length <= 64 && Number.isSafeInteger(previous);
+    const rows = this.rows<RunOutcome>(`SELECT id, source, scheduled, finished, state FROM runs
+      WHERE job_id = ? AND finished >= ?${scoped ? ' AND source = ?' : ''}${paged ? ' AND (finished, id) < (?, ?)' : ''}
+      ORDER BY finished DESC, id DESC LIMIT 26`, job, since, ...(scoped ? [source] : []), ...(paged ? [previous, id] : []));
+    const page = rows.slice(0, 25);
+    const last = page.at(-1);
+    return { rows: page, next: rows.length > 25 && last ? `${last.finished}.${last.id}` : null };
+  }
+  runEvidence(job: string, run: string, since: number): RunEvidence | undefined {
+    if (!this.one('SELECT 1 FROM runs WHERE id = ? AND job_id = ? AND finished >= ?', run, job, since)) return;
+    return {
+      attempts: this.rows(`SELECT id, started, attempt, status, outcome, duration, drift, error
+        FROM attempts WHERE run_id = ? ORDER BY attempt ASC`, run),
+      deliveries: this.rows(`SELECT d.id, n.name, d.event, d.tries, d.finished, d.error
+        FROM deliveries d LEFT JOIN notifications n ON d.target = n.id WHERE d.run_id = ? ORDER BY d.id`, run),
+    };
+  }
+  timings(job: string, since: number) {
+    return this.rows<TimingSample>(`SELECT id, started, source, attempt, outcome, duration, drift
+      FROM attempts WHERE job_id = ? AND started >= ? ORDER BY started DESC, id DESC LIMIT 30`, job, since);
   }
   analytics(now: number, job?: string): Analytics {
     const day = utcDay(now);

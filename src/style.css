@@ -272,6 +272,34 @@ form > button { justify-self: start; }
 .run-title, .failure-item { display: flex; align-items: center; gap: .56rem; min-width: 0; }
 .run-title { color: var(--text); font-weight: 630; }
 .run-title:hover, .run-title svg { color: var(--accent); }
+.run-history { gap: 0; }
+.run-history > div:not([hidden]) + div:not([hidden]) { display: grid; gap: .8rem; margin-top: .85rem; }
+.history-toolbar { display: flex; gap: .75rem; align-items: end; flex-wrap: wrap; }
+.history-toolbar label { min-width: 9.5rem; }
+.outcome-strip { display: flex; flex-wrap: wrap; gap: .33rem; }
+.outcome-mark { min-width: 2.5rem; padding-inline: .5rem; font-variant-numeric: tabular-nums; }
+.outcome-mark.success { background: var(--positive-bg); color: var(--positive); }
+.outcome-mark:is(.failure, .interrupted) { background: var(--negative-bg); color: var(--negative); }
+.outcome-mark[aria-pressed="true"] { border-color: currentColor; box-shadow: inset 0 0 0 1px currentColor; }
+.run-evidence { display: grid; gap: .6rem; padding: .85rem; background: var(--subtle); border-radius: var(--control-radius); }
+.run-history-list > li { display: grid; gap: .55rem; }
+.history-row { display: flex; align-items: center; justify-content: space-between; gap: .55rem; }
+.history-row > small { margin: 0; }
+.run-history-list time { font-size: .77rem; font-variant-numeric: tabular-nums; }
+.job-timings:has(#timing-charts[hidden]) { gap: 0; }
+.timing-charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: 1.1rem; margin-top: .8rem; }
+.timing-chart { min-width: 0; }
+.timing-chart > * + * { margin-top: .45rem; }
+.timing-plot { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .65rem; padding: .5rem .4rem .4rem 0; }
+.timing-axis { display: flex; flex-direction: column; justify-content: space-between; color: var(--muted); font-size: .72rem; font-variant-numeric: tabular-nums; }
+.timing-grid { height: 6rem; position: relative; border-block: 1px solid var(--border); background: linear-gradient(transparent 49%, var(--border) 50%, transparent 51%); }
+.timing-point { position: absolute; width: .58rem; height: .58rem; background: var(--chart-good); border-radius: 50%; transform: translate(-50%, 50%); }
+.timing-point:is(.failure, .interrupted) { background: var(--chart-bad); border-radius: .12rem; }
+.timing-point.selected { outline: 2px solid var(--text); outline-offset: 2px; z-index: 1; }
+.timing-coverage { overflow-wrap: anywhere; }
+.timing-selection { display: flex; gap: .5rem; align-items: baseline; flex-wrap: wrap; font-size: .78rem; color: var(--muted); }
+.timing-selection strong { color: var(--text); font-variant-numeric: tabular-nums; }
+.timing-chart .row-link { display: flex; flex-wrap: wrap; min-height: 2.75rem; gap: .35rem; }
 .run-time { flex: none; text-align: right; color: var(--muted); font-size: .72rem; font-variant-numeric: tabular-nums; }
 .failure-icon { display: grid; place-items: center; width: 2rem; height: 2rem; flex: none; border-radius: var(--control-radius); background: var(--negative-bg); color: var(--negative); }
 .empty {
@@ -476,6 +504,8 @@ summary { cursor: pointer; font-weight: 650; }
   .check { min-height: 2.35rem; }
   button.log-toggle { min-height: 2.75rem; }
   .job-actions .icon { min-width: 2.75rem; min-height: 2.75rem; }
+  .outcome-mark, .run-history-list .row-link { min-height: 2.75rem; }
+  .outcome-mark { min-width: 2.75rem; }
 }
 @media (max-width: 470px) {
   .dashboard-head .actions > :is(button, a) { min-height: 2.75rem; padding-inline: .53rem; }

@@ -97,6 +97,115 @@ test('configured request bodies reach the endpoint and stay out of execution log
   assert.equal((await api('jobs', 'POST', { ...create('text', 'test'), oversized: 'x'.repeat(128 * 1024) })).status, 413);
 });
 
+test('run history keeps successful outcomes, paginates tied finish times, and scopes evidence to the job', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'run-history-'));
+  const onFetch = () => new Response(null, { status: 204 });
+  let mf = await runtime({ persist, onFetch });
+  t.after(() => mf?.dispose());
+  const api = sessionClient(mf);
+  await api('login', 'POST', { token: owner });
+  await api('settings', 'PUT', { ...(await api('settings')).result, allowlist: [receiver] });
+  const at = Date.now() + 120_000;
+  const { result: job } = await api('jobs', 'POST', configuration('Run history fixture', at));
+  const { result: other } = await api('jobs', 'POST', configuration('Other job', at));
+  await mf.dispose();
+  mf = undefined;
+  const db = await openDatabase(persist);
+  const finished = Date.now() - 10_000;
+  try {
+    const insert = db.prepare('INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+    for (let i = 1; i <= 29; i++) {
+      insert.run('scheduled-' + String(i).padStart(2, '0'), job.id, job.name, job.revision, 'scheduled', finished - 60_000 + i, 'success', finished);
+    }
+    const old = finished - 8 * 86_400_000;
+    insert.run('expired-run', job.id, job.name, job.revision, 'scheduled', old, 'success', old);
+  } finally { db.close(); }
+
+  mf = await runtime({ persist, onFetch });
+  const after = sessionClient(mf);
+  const path = 'jobs/' + job.id + '/runs';
+  assert.equal((await after(path)).status, 401);
+  await after('login', 'POST', { token: owner });
+  const first = (await after(path)).result;
+  assert.equal(first.rows.length, 25);
+  assert.equal(first.rows[0].id, 'scheduled-29');
+  const { result: manual } = await after('jobs/' + job.id + '/run', 'POST');
+  const details = await eventually(async () => {
+    const response = await after(path + '?run=' + manual.id);
+    return response.status === 200 && response.result;
+  });
+  assert.deepEqual(details, { attempts: [], deliveries: [] });
+  const older = (await after(path + '?cursor=' + first.next)).result;
+  assert.deepEqual(older.rows.map(run => run.id), ['scheduled-04', 'scheduled-03', 'scheduled-02', 'scheduled-01']);
+  assert.equal(older.next, null);
+  assert.deepEqual((await after(path + '?source=manual')).result.rows.map(run => run.id), [manual.id]);
+  assert.equal((await after('jobs/' + other.id + '/runs?run=' + manual.id)).status, 404);
+});
+
+test('mixed scheduled work stays within the per-alarm outbound budget and resumes after deferral', async t => {
+  const relay = 'relay.example.com';
+  const counts = [];
+  let active, readiness = 0, alerts = 0, relays = 0;
+  const { api } = await setup(t, {
+    bindings: { CRONCOIL_PROXY_RELAY_URL: 'https://' + relay + '/forward', CRONCOIL_PROXY_RELAY_TOKEN: 'test-token' },
+    onAlarm(starting) {
+      if (starting) {
+        assert.equal(active, undefined, 'Fixture records each alarm separately');
+        active = 0;
+      } else {
+        counts.push(active);
+        active = undefined;
+      }
+    },
+    onOutbound() {
+      assert.notEqual(active, undefined, 'Every outbound request is attributed to its alarm');
+      active++;
+    },
+    onFetch(request) {
+      const url = new URL(request.url);
+      if (url.hostname === relay) {
+        relays++;
+        return new Response(null, { status: 204, headers: { 'x-croncoil-proxy-result': 'upstream-v1' } });
+      }
+      if (url.pathname === '/notify') { alerts++; return new Response(null, { status: 204 }); }
+      if (url.pathname.endsWith('/start')) return new Response(null, { status: 302, headers: { location: './hop' } });
+      if (url.pathname.endsWith('/hop')) return new Response(null, { status: 302, headers: { location: './done' } });
+      const failed = url.pathname.includes('/error/') || (url.pathname.includes('/readiness/') && ++readiness === 1);
+      return new Response(null, { status: failed ? 503 : 204 });
+    },
+  }, { saveWriteMode: true, allowlist: [receiver, relay] });
+  const { result: target } = await api('notifications', 'POST', { name: 'Burst alerts', type: 'webhook', url: 'https://' + receiver + '/notify' });
+  const at = Date.now() + 2_000;
+  const jobs = [];
+  for (const name of ['error', 'readiness', 'direct-a', 'direct-b', 'direct-c', 'direct-d', 'direct-e', 'proxy']) {
+    const result = await api('jobs', 'POST', {
+      ...configuration(name, at, { url: 'https://' + receiver + '/' + name + '/start', follow: true,
+        ...(name === 'readiness' ? { wake: { readyText: null }, retries: 1, delay: 1_000, exponential: false } : {}),
+        ...(name === 'proxy' ? { proxy: 'fixture' } : {}) }),
+      ...(name === 'error' ? { notificationMode: 'custom', notificationIds: [target.id], events: ['failure'] } : {}),
+    });
+    assert.equal(result.status, 201, JSON.stringify(result.result));
+    jobs.push(result.result);
+  }
+  await eventually(async () => alerts === 1 && readiness === 2 && active === undefined &&
+    (await api('analytics')).result.success === 7);
+  assert.equal((await api('jobs/' + jobs[0].id)).result.last, 'failure');
+  assert.equal(relays, 1);
+  assert.equal(counts.reduce((sum, calls) => sum + calls, 0), 78);
+  assert.ok(counts.filter(Boolean).length > 1, 'Expected work to span multiple alarms');
+  assert.ok(counts.every(calls => calls <= 45), JSON.stringify(counts));
+  t.diagnostic('External requests by alarm: ' + counts.join(', '));
+  const evidence = await api('jobs/' + jobs[0].id + '/runs');
+  const { result: failure } = await api('jobs/' + jobs[0].id + '/runs?run=' + evidence.result.rows[0].id);
+  assert.equal(failure.attempts[0].status, 503);
+  assert.equal(failure.deliveries[0].name, 'Burst alerts');
+  const timings = await api('jobs/' + jobs[0].id + '/runs?timings=1');
+  assert.equal(timings.result.length, 1);
+  assert.equal(timings.result[0].source, 'scheduled');
+  assert.equal(timings.result[0].duration, failure.attempts[0].duration);
+  assert.equal(timings.result[0].drift, failure.attempts[0].drift);
+});
+
 test('webhook validation rejects bad URLs and can test delivery as the owner', async t => {
   const sent = [];
   const { api } = await setup(t, { onFetch: async req => {

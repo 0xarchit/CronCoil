@@ -20,7 +20,12 @@ test('the visible Jobs page refreshes after a scheduled run', { skip: !executabl
   t.after(() => browser.close());
   const page = await browser.newPage();
   let jobsReads = 0;
-  page.on('request', request => { if (new URL(request.url()).pathname === '/api/v1/jobs') jobsReads++; });
+  let historyReads = 0;
+  page.on('request', request => {
+    const path = new URL(request.url()).pathname;
+    if (path === '/api/v1/jobs') jobsReads++;
+    if (path.endsWith('/runs')) historyReads++;
+  });
   await page.clock.install();
   await page.goto((await mf.ready).origin + '/jobs');
   await page.getByLabel('Owner token', { exact: true }).fill(owner);
@@ -51,6 +56,20 @@ test('the visible Jobs page refreshes after a scheduled run', { skip: !executabl
   await page.getByRole('heading', { name: 'No matching jobs' }).waitFor();
   await page.getByRole('button', { name: 'Clear filters' }).click();
   await row.getByRole('link', { name: 'Edit Refresh fixture' }).waitFor();
+  await row.getByRole('link', { name: 'Refresh fixture', exact: true }).click();
+  await page.getByRole('heading', { name: 'Check history' }).waitFor();
+  assert.equal(historyReads, 0, 'Opening a job does not load run history');
+  await page.getByRole('button', { name: 'Show history' }).click();
+  await page.getByText('There are no completed runs in the retained history for this filter.').waitFor();
+  await page.getByLabel('Run source').selectOption('manual');
+  const results = page.getByRole('group', { name: /Recent check results/ });
+  await results.getByRole('button', { name: /Success/ }).click();
+  await page.getByText('No attempt details were retained for this run.').waitFor();
+  assert.equal(historyReads, 3);
+  await page.getByRole('button', { name: 'Show timing charts' }).click();
+  await page.getByText('No completed attempts with recorded duration.').waitFor();
+  await page.getByText('No first scheduled attempts were retained.').waitFor();
+  assert.equal(historyReads, 4, 'One timing fetch supplies both charts');
 });
 
 test('production dashboard schedules an India-time job that executes with the browser closed',

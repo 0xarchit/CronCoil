@@ -17,12 +17,29 @@ export async function bundleWorker() {
   if (run.status !== 0) throw run.error ?? new Error('Wrangler dry run failed');
 }
 
-export async function runtime({ persist, token = owner, encryptionKey = key, onFetch, onDns, bundle = workerBundle, bindings } = {}) {
+export async function runtime({ persist, token = owner, encryptionKey = key, onFetch, onDns, onOutbound, onAlarm,
+  bundle = workerBundle, bindings } = {}) {
   const js = resolve(bundle, 'index.js');
+  const modules = [{ type: 'ESModule', path: js }];
+  if (onAlarm) modules.unshift({
+    type: 'ESModule', path: resolve(bundle, 'alarm-fixture.js'),
+    contents: `
+      import app, { Scheduler as CronCoilScheduler } from './index.js';
+      export default app;
+      export class Scheduler extends CronCoilScheduler {
+        async alarm() {
+          const observer = this.env.ALARM_OBSERVER;
+          await observer.fetch('https://fixture.invalid/start');
+          try { await super.alarm(); }
+          finally { await observer.fetch('https://fixture.invalid/finish'); }
+        }
+      }
+    `,
+  });
   const { assets, compatibility_date } = JSON.parse(await readFile('wrangler.jsonc', 'utf8'));
   const options = convertV4MiniflareOptions({
     modulesRoot: dirname(js),
-    modules: [{ type: 'ESModule', path: js }],
+    modules,
     compatibilityDate: compatibility_date,
     durableObjects: { SCHEDULER: { className: 'Scheduler', useSQLite: true } },
     bindings: {
@@ -30,6 +47,10 @@ export async function runtime({ persist, token = owner, encryptionKey = key, onF
       ...(token === null ? {} : { CRONCOIL_OWNER_TOKEN: token }),
       ...(encryptionKey === null ? {} : { CRONCOIL_ENCRYPTION_KEY: encryptionKey }),
     },
+    ...(onAlarm && { serviceBindings: { ALARM_OBSERVER: request => {
+      onAlarm(new URL(request.url).pathname === '/start');
+      return new Response(null, { status: 204 });
+    } } }),
     assets: {
       directory: resolve(assets.directory), binding: assets.binding,
       assetConfig: { html_handling: assets.html_handling, not_found_handling: assets.not_found_handling },
@@ -37,6 +58,7 @@ export async function runtime({ persist, token = owner, encryptionKey = key, onF
       routerConfig: { has_user_worker: true },
     },
     outboundService: async req => {
+      onOutbound?.(req);
       const url = new URL(req.url);
       if (url.hostname === 'cloudflare-dns.com') {
         const host = url.searchParams.get('name');

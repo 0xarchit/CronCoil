@@ -7,7 +7,7 @@ import type { Env } from './env';
 import { notify } from './http';
 import { boundedBody, destination } from './outbound';
 import { Queue } from './queue';
-import { Store, type JobRow } from './storage';
+import { DAY, Store, type JobRow } from './storage';
 import { ApiError, integer, invalid, meetsMinimumInterval, object, readJob, readNotificationPolicy, readRequest, readSchedule, readSettings, string } from './validation';
 
 function json(value: unknown, status = 200, headers?: Record<string, string>) {
@@ -318,6 +318,14 @@ export class Scheduler extends DurableObject<Env> {
     if (!id && method === 'GET') return json(this.db.rows<JobRow>('SELECT * FROM jobs WHERE deleted = 0 ORDER BY name').map(row => this.view(row, now)));
     if (!id && method === 'POST') return json(await this.save(await body(req), url.hostname, now), 201);
     if (!id) notFound();
+    if (action === 'runs' && method === 'GET') {
+      this.required(id);
+      const since = now - this.db.settings().retention * DAY;
+      const run = url.searchParams.get('run');
+      if (run) return json(this.db.runEvidence(id, run, since) ?? notFound());
+      if (url.searchParams.get('timings') === '1') return json(this.db.timings(id, since));
+      return json(this.db.runHistory(id, since, url.searchParams));
+    }
     if (!action && method === 'GET') return json(await this.detail(id, now));
     if (!action && method === 'PUT') return json(await this.save(await body(req), url.hostname, now, this.required(id)));
     if (!action && method === 'DELETE') return this.jobAction(id, 'delete', now);

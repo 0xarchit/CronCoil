@@ -4,11 +4,13 @@
   import { api, ApiFailure, message, onSessionExpired, setCsrf, when } from './client';
   import { defaultSettings, emptyNotificationDefaults, type Analytics, type Delivery, type Job, type Notification, type NotificationPolicy, type Settings } from './model';
   import JobEditor from './JobEditor.svelte';
+  import JobTimings from './JobTimings.svelte';
   import Logs from './Logs.svelte';
   import Overview from './Overview.svelte';
   import SettingsPanel from './SettingsPanel.svelte';
   import PageSkeleton from './PageSkeleton.svelte';
   import DashboardSidebar from './DashboardSidebar.svelte';
+  import RunHistory from './RunHistory.svelte';
 
   let { initialCsrf, release }: { initialCsrf?: string; release?: string } = $props();
   type JobCommand = 'duplicate' | 'pause' | 'resume' | 'run' | 'delete';
@@ -20,6 +22,7 @@
     active: 'Active', paused: 'Paused', completed: 'Completed', expired: 'Expired', blocked: 'Blocked',
   };
   const dataPage = (page: string) => page === '/monitors' ? '/jobs' : page;
+  const isMonitor = (job: Job) => job.tags.some(tag => tag.toLowerCase() === 'monitor');
   function savedSidebar() {
     try { return localStorage.getItem('croncoil-sidebar') === 'collapsed'; } catch { return false; }
   }
@@ -81,7 +84,7 @@
     details?.name ?? pageLabels[route] ?? 'Page unavailable');
   let timezone = $derived(settings.timezone);
   let query = $derived(search.trim().toLowerCase());
-  let listed = $derived(monitors ? jobs.filter(job => job.tags.some(tag => tag.toLowerCase() === 'monitor')) : jobs);
+  let listed = $derived(monitors ? jobs.filter(isMonitor) : jobs);
   let shown = $derived(listed.filter(job => (!filter || filter === job.state) &&
     (!resultFilter || resultFilter === (job.last ?? 'unrecorded')) && (!query ||
     [job.name, job.description, ...job.tags, job.request.origin].some(part => part.toLowerCase().includes(query))))
@@ -445,7 +448,8 @@
           {/if}
         </section>
       {:else if currentJob && details}
-        <a class="back" href="/jobs"><ChevronLeft size={16}/> Jobs</a>
+        {@const monitor = isMonitor(details)}
+        <a class="back" href={monitor ? '/monitors' : '/jobs'}><ChevronLeft size={16}/> {monitor ? 'Monitors' : 'Jobs'}</a>
         <header class="page-head"><div><h1>{details.name}</h1><p>{details.description || details.scheduleDescription}</p></div>
           <div class="actions"><button disabled={!!jobActions[details.id]} onclick={() => action(details!, 'run')}>{#if jobActions[details.id] === 'run'}<LoaderCircle class="spin" size={16}/>{:else}<Zap size={16}/>{/if} Run now</button>
             <a class="button primary" href={'/jobs/' + details.id + '/edit'}><Pencil size={16}/> Edit</a></div></header>
@@ -468,7 +472,11 @@
           </div>
         </section>
         {#if analytics}<Overview data={analytics} {timezone} retention={settings.retention} saveWriteMode={settings.saveWriteMode} compact/>{/if}
-        <div class="section-heading"><h2>Execution history</h2><button class="icon refresh" aria-label="Refresh job history" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={17}/></button></div>
+        {#key details.id}
+          <RunHistory job={details.id} {timezone} {monitor}/>
+          <JobTimings job={details.id} {timezone} saveWriteMode={settings.saveWriteMode}/>
+        {/key}
+        <div class="section-heading"><h2>Attempt logs</h2><button class="icon refresh" aria-label="Refresh job history" title="Refresh attempt logs" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={17}/></button></div>
         <Logs job={details.id} {timezone} revision={logsVersion} refresh={logsRefresh}/>
       {:else if route === '/logs'}
         <header class="page-head"><h1>Logs</h1><button class="refresh" aria-label="Refresh logs" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={16}/><span>Refresh</span></button></header>

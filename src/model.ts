@@ -111,6 +111,19 @@ export interface Attempt {
   readiness: 'ready' | 'retrying' | 'not_ready' | null;
   ready_elapsed: number | null;
 }
+export interface RunOutcome {
+  id: string;
+  source: 'scheduled' | 'manual';
+  scheduled: number;
+  finished: number;
+  state: 'success' | 'failure' | 'interrupted' | 'cancelled';
+}
+export interface RunHistoryPage { rows: RunOutcome[]; next: string | null }
+export interface RunEvidence {
+  attempts: Pick<Attempt, 'id' | 'started' | 'attempt' | 'status' | 'outcome' | 'duration' | 'drift' | 'error'>[];
+  deliveries: Delivery[];
+}
+export type TimingSample = Pick<Attempt, 'id' | 'started' | 'source' | 'attempt' | 'outcome' | 'duration' | 'drift'>;
 export interface Analytics {
   total: number;
   active: number;
