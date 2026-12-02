@@ -159,7 +159,7 @@ test('packed deploy uses an empty account, journals credentials, and verifies a 
   mock.dependencies.io.interactive = true;
   await run(deploy, mock.dependencies);
   assert.deepEqual(mock.writes, ['wrangler deploy']);
-  assert.match(mock.lines.join('\n'), /credentials|Credentials/);
+  assert.equal(mock.lines.at(-2), 'Credentials backup: local-backup.json');
   assert.match(mock.lines.at(-1), /star the repo/);
   assert.equal(mock.records.get(account + 'croncoil').tag, 'new-tag');
   assert.equal(copyAttempts, 0);
@@ -190,9 +190,10 @@ test('interactive deploy copies only the owner token after verification, includi
     const output = mock.lines.join('\n');
     assert.ok(!output.includes(keys.CRONCOIL_OWNER_TOKEN));
     assert.ok(!output.includes(keys.CRONCOIL_ENCRYPTION_KEY));
-    assert.match(output, scenario === 'clipboard unavailable'
-      ? /Copy CRONCOIL_OWNER_TOKEN from the credentials backup: local-backup\.json/
-      : /Dashboard login token copied to clipboard/);
+    assert.equal(mock.lines.at(-3), 'Credentials backup: local-backup.json');
+    assert.equal(mock.lines.at(-2), scenario === 'clipboard unavailable'
+      ? 'Copy CRONCOIL_OWNER_TOKEN from the credentials backup to sign in.'
+      : 'Dashboard login token copied to clipboard.');
   }
 });
 

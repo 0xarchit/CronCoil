@@ -110,7 +110,8 @@ function requireKnownIdentity(record, worker, active) {
   }
 }
 
-async function reportClipboard(io, options, journal) {
+async function reportCredentials(io, options, journal) {
+  io.print('Credentials backup: ' + journal.backup);
   if (!io.interactive || options.yes) return;
   let copied = false;
   try {
@@ -120,7 +121,7 @@ async function reportClipboard(io, options, journal) {
     // A clipboard or backup read failure does not undo a verified deployment.
   }
   io.print(copied ? 'Dashboard login token copied to clipboard.'
-    : 'Copy CRONCOIL_OWNER_TOKEN from the credentials backup: ' + journal.backup);
+    : 'Copy CRONCOIL_OWNER_TOKEN from the credentials backup to sign in.');
 }
 
 async function deploy(options, ctx) {
@@ -149,8 +150,7 @@ async function deploy(options, ctx) {
       if (await probe(io, url, active.release) !== 'ready') throw new Error('Pending deployment exists. Its dashboard is not ready.');
       await journal.saveRecord({ uuid: active.uuid, tag: occupied.tag, url });
       io.print('Deployment verified: ' + url + '/login');
-      io.print('Credentials backup: ' + journal.backup);
-      await reportClipboard(io, options, journal);
+      await reportCredentials(io, options, journal);
       return;
     }
     if (record && !record.pending) throw new Error('A previous installation used this name. Choose a new Worker name.');
@@ -182,7 +182,7 @@ async function deploy(options, ctx) {
     checkBindings(active.bindings);
     await journal.saveRecord({ uuid, tag: created.tag, url });
     io.print('Deployed: ' + url + '/login');
-    await reportClipboard(io, options, journal);
+    await reportCredentials(io, options, journal);
   });
 }
 
