@@ -3,7 +3,8 @@
   import { CalendarClock, ChevronLeft, LoaderCircle, Save } from '@lucide/svelte';
   import { api, localTime, message, parseLocal, when } from './client';
   import NotificationFields from './NotificationFields.svelte';
-  import { defaultRequest, methods, wakeDefaults, type Assertion, type Job, type JobInput, type Notification, type NotificationPolicy, type RequestConfig, type Schedule, type Settings } from './model';
+  import RequestBodyEditor from './RequestBodyEditor.svelte';
+  import { acceptsBody, defaultRequest, methods, requestBodyLimit, wakeDefaults, type Assertion, type Job, type JobInput, type Notification, type NotificationPolicy, type RequestConfig, type Schedule, type Settings } from './model';
 
   let { job, settings, targets, defaults, saved, back, monitor = false }: {
     job?: Job; settings: Settings; targets: Notification[]; saved: (job: Job) => void; back: string;
@@ -21,7 +22,7 @@
     };
     return { zone, kind: kind?.type ?? 'interval', name: job?.name ?? '', description: job?.description ?? '',
       tags: job?.tags.join(', ') ?? (monitor ? 'monitor' : ''),
-      interval: kind?.type === 'interval' ? kind.minutes : monitor ? Math.max(5, settings.minInterval) : 5,
+      interval: kind?.type === 'interval' ? kind.minutes : Math.max(5, settings.minInterval),
       minMinutes: kind?.type === 'random' ? kind.minMinutes : minimum,
       maxMinutes: kind?.type === 'random' ? kind.maxMinutes : Math.max(10, minimum),
       cron: kind?.type === 'cron' ? kind.expression : '0 9 * * *', start: localTime(job?.schedule.start ?? null, zone),
@@ -53,6 +54,7 @@
   let replaceHeaders = $state(false);
   let replaceQuery = $state(false);
   let replaceBody = $state(false);
+  let bodySubmitted = $state(false);
   let replaceAuth = $state(false);
   let replaceRules = $state(false);
   let editingRequest = $state(false);
@@ -63,6 +65,16 @@
   let waiting = $state(false);
   let previewing = $state(false);
   let formReady = $state(false);
+  let bodyAllowed = $derived(!wakeCheck && acceptsBody(request.method));
+  let bodyIssue = $derived.by(() => {
+    if (!bodyAllowed || (job && !replaceBody) || request.body.type === 'none') return '';
+    if (request.body.value.length > requestBodyLimit) return 'Shorten the request body to fit the limit.';
+    if (request.body.type === 'json') {
+      try { JSON.parse(request.body.value); }
+      catch { return 'Enter valid JSON.'; }
+    }
+    return '';
+  });
 
   function readSchedule(): Schedule {
     const zone = form.zone.trim();
@@ -137,6 +149,11 @@
   async function save(event: SubmitEvent) {
     event.preventDefault();
     if (waiting) return;
+    if ((!job || editingRequest) && bodyIssue) {
+      bodySubmitted = true;
+      document.getElementById('request-body')?.focus();
+      return;
+    }
     waiting = true;
     issue = '';
     try {
@@ -154,7 +171,9 @@
           else if (savedCheck() !== 'text') throw new Error('Enter the text that signals readiness');
         } else {
           draft.request.wake = null;
-          if (!job || replaceBody) draft.request.body = $state.snapshot(request.body);
+          if (!job || replaceBody) {
+            draft.request.body = bodyAllowed && request.body.type !== 'none' ? $state.snapshot(request.body) : { type: 'none', value: '' };
+          }
           if (!job || replaceRules) draft.request.assertions = rules.trim() ? JSON.parse(rules) as Assertion[] : [];
         }
         if (!job || url.trim()) draft.request.url = url.trim();
@@ -202,10 +221,11 @@
         <option value="status">Wake &amp; Verify — health endpoint</option>
       </select></label>
       <div class="request-line">
-        <label>Method
-          {#if wakeCheck}<input value="GET" readonly/>
-          {:else}<select bind:value={request.method}>{#each methods as method}<option>{method}</option>{/each}</select>{/if}
-        </label>
+        <div class="method-field">
+          <label for="request-method">Method</label>
+          {#if wakeCheck}<input id="request-method" value="GET" readonly/>
+          {:else}<select id="request-method" bind:value={request.method}>{#each methods as method}<option>{method}</option>{/each}</select>{/if}
+        </div>
         <label>Request URL<input type="url" bind:value={url} required={!job} placeholder={job ? job.request.origin + ' (keep saved URL)' : 'https://api.example.com/task'}/></label>
       </div>
       {#if wakeCheck === 'text'}
@@ -226,22 +246,22 @@
         <p class="help">Use a health URL that returns a 2xx status only when the app is ready.</p>
       {/if}
       <p class="help">Approve the destination hostname in <a href="/settings">Settings</a> before saving.</p>
-      <label>HTTP proxy name (optional)<input bind:value={proxy} maxlength="64" placeholder="Leave blank for a direct request"/>
-        <small>Use a proxy name configured on your installation’s HTTP proxy relay.</small></label>
-      <details open={!job}>
-        <summary>{wakeCheck ? 'Headers and query' : 'Headers, query and body'}</summary>
+      {#if bodyAllowed}
+        {#if job}<label class="check"><input bind:checked={replaceBody} type="checkbox"/> Replace or clear saved body</label>{/if}
+        {#if !job || replaceBody}<RequestBodyEditor bind:body={request.body} validation={bodyIssue} submitted={bodySubmitted}/>{/if}
+      {:else if !wakeCheck && job && acceptsBody(job.request.method)}
+        <label class="check"><input bind:checked={replaceBody} type="checkbox"/> Remove any saved request body</label>
+        <p class="help">GET and HEAD cannot send a body. Remove it if this job has one saved.</p>
+      {/if}
+      <details>
+        <summary>Headers, query and proxy</summary>
+        <label>HTTP proxy name (optional)<input bind:value={proxy} maxlength="64" placeholder="Leave blank for a direct request"/>
+          <small>Use a proxy name configured on your installation’s HTTP proxy relay.</small></label>
         <div class="fields">
           {#if job}<label class="check"><input bind:checked={replaceHeaders} type="checkbox"/> Replace headers</label><label class="check"><input bind:checked={replaceQuery} type="checkbox"/> Replace query parameters</label>{/if}
           {#if !job || replaceHeaders}<label>Headers<textarea bind:value={headers} rows="3" placeholder="Accept: application/json"></textarea><small>One name: value per line</small></label>{/if}
           {#if !job || replaceQuery}<label>Query parameters<textarea bind:value={params} rows="3" placeholder="limit=20"></textarea><small>One name=value per line</small></label>{/if}
         </div>
-        {#if !wakeCheck && job}<label class="check"><input bind:checked={replaceBody} type="checkbox"/> Replace body</label>{/if}
-        {#if !wakeCheck && (!job || replaceBody)}
-          <div class="fields">
-            <label>Body type<select bind:value={request.body.type}><option value="none">None</option><option value="json">JSON</option><option value="text">Plain text</option><option value="form">Form encoded</option></select></label>
-            {#if request.body.type !== 'none'}<label>Body<textarea bind:value={request.body.value} rows="4" placeholder={request.body.type === 'form' ? 'key=value&enabled=true' : ''}></textarea></label>{/if}
-          </div>
-        {/if}
       </details>
       <details>
         <summary>Authentication</summary>

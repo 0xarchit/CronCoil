@@ -196,6 +196,28 @@ test('production dashboard schedules an India-time job that executes with the br
       await mobile.getByRole('checkbox', { name: /Telegram alerts/ }).check();
       await mobile.getByRole('button', { name: 'Save job' }).click();
       await mobile.getByText('Custom policy', { exact: true }).waitFor();
+      await mobile.goto(start + '/jobs/new');
+      await mobile.getByLabel('Name', { exact: true }).fill('Send inventory payload');
+      await mobile.getByLabel('Request URL').fill('https://' + receiver + '/inventory');
+      assert.equal(await mobile.getByLabel('Body format').count(), 0);
+      await mobile.getByLabel('Method', { exact: true }).selectOption('POST');
+      await mobile.getByLabel('Body format').selectOption('json');
+      const payload = mobile.getByRole('textbox', { name: 'Request body' });
+      await payload.fill('{"check":');
+      await mobile.getByText('Enter valid JSON.', { exact: true }).waitFor();
+      await mobile.getByRole('button', { name: 'Save job' }).click();
+      assert.equal(await payload.evaluate(input => input === document.activeElement), true);
+      await payload.fill('{"check":"😀"}');
+      await mobile.getByText('14 / 24,000 UTF-16 code units', { exact: true }).waitFor();
+      await mobile.getByRole('button', { name: 'Save job' }).click();
+      await mobile.getByRole('heading', { name: 'Send inventory payload' }).waitFor();
+      await mobile.getByRole('link', { name: 'Edit', exact: true }).click();
+      await mobile.getByLabel('Edit request').check();
+      assert.equal(await mobile.getByLabel('Body format').count(), 0);
+      await mobile.getByLabel('Method', { exact: true }).selectOption('HEAD');
+      await mobile.getByLabel('Remove any saved request body').check();
+      await mobile.getByRole('button', { name: 'Save job' }).click();
+      await mobile.getByText('HEAD · https://' + receiver, { exact: true }).waitFor();
       assert.deepEqual(errors, []);
     } finally { await browser.close(); }
   });

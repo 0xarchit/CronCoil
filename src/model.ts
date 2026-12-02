@@ -12,6 +12,8 @@ export interface Schedule {
 export type Assertion = { type: 'contains'; text: string } | { type: 'exists'; pointer: string }
   | { type: 'equals'; pointer: string; value: unknown };
 export const methods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'] as const;
+export const requestBodyLimit = 24_000;
+export function acceptsBody(method: typeof methods[number]) { return method !== 'GET' && method !== 'HEAD'; }
 export interface RequestConfig {
   wake?: { readyText: string | null } | null;
   proxy?: string | null;

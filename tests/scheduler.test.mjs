@@ -68,6 +68,35 @@ test('Save Write Mode defaults on, logs failed attempts and keeps run counts', a
   await eventually(async () => (await api('logs')).result.rows.some(row => row.outcome === 'success'));
 });
 
+test('configured request bodies reach the endpoint and stay out of execution logs', async t => {
+  const received = [];
+  const { api } = await setup(t, { onFetch: async req => {
+    received.push([req.headers.get('content-type')?.split(';')[0], await req.text()]);
+    return new Response(null, { status: 204 });
+  } });
+  const at = Date.now() + 60_000;
+  const create = (type, value, method = 'POST') => configuration('Send ' + type, at, { method, body: { type, value } });
+  const bodies = [
+    ['json', '{"name":"café 😀"}', 'application/json'],
+    ['text', '界'.repeat(24_000), 'text/plain'],
+    ['form', 'name=caf%C3%A9&enabled=true', 'application/x-www-form-urlencoded'],
+  ];
+  for (const [type, value, mime] of bodies) {
+    const { request, ...metadata } = create(type, value);
+    const created = await api('jobs', 'POST', { ...metadata, request });
+    assert.equal(created.status, 201);
+    assert.equal((await api('jobs/' + created.result.id, 'PUT', { ...metadata, name: 'Rename ' + type, revision: created.result.revision })).status, 200);
+    await api('jobs/' + created.result.id + '/run', 'POST');
+    await eventually(async () => (await api('jobs/' + created.result.id)).result.last === 'success');
+    assert.deepEqual(received.at(-1), [mime, value]);
+    assert.equal(JSON.stringify((await api('logs')).result).includes(value.slice(0, 16)), false);
+  }
+  assert.equal((await api('jobs', 'POST', create('text', '😀'.repeat(12_001)))).status, 400);
+  assert.equal((await api('jobs', 'POST', create('json', '{"a":'))).status, 400);
+  for (const method of ['GET', 'HEAD']) assert.equal((await api('jobs', 'POST', create('text', 'ignored', method))).status, 400);
+  assert.equal((await api('jobs', 'POST', { ...create('text', 'test'), oversized: 'x'.repeat(128 * 1024) })).status, 413);
+});
+
 test('webhook validation rejects bad URLs and can test delivery as the owner', async t => {
   const sent = [];
   const { api } = await setup(t, { onFetch: async req => {

@@ -23,6 +23,14 @@
   function savedSidebar() {
     try { return localStorage.getItem('croncoil-sidebar') === 'collapsed'; } catch { return false; }
   }
+  type Theme = 'system' | 'light' | 'dark';
+  const systemTheme = matchMedia('(prefers-color-scheme: dark)');
+  function savedTheme(): Theme {
+    try {
+      const value = localStorage.getItem('croncoil-theme');
+      return value === 'dark' || value === 'light' ? value : 'system';
+    } catch { return 'system'; }
+  }
   const routes = /^\/jobs\/([^/]+)(\/edit)?\/?$/;
   let route = $state(path());
   let routeSearch = $state(location.search);
@@ -52,8 +60,9 @@
   let logsRefresh = $state(0);
   let mobileOpen = $state(false);
   let sidebarCollapsed = $state(savedSidebar());
-  let dark = $state(document.documentElement.dataset.theme === 'dark' ||
-    (!document.documentElement.dataset.theme && matchMedia('(prefers-color-scheme: dark)').matches));
+  let theme = $state(savedTheme());
+  let systemDark = $state(systemTheme.matches);
+  let dark = $derived(theme === 'dark' || (theme === 'system' && systemDark));
   let main = $state<HTMLElement>();
   let activeLoad: AbortController | undefined;
   let sessionGeneration = 0;
@@ -84,9 +93,12 @@
   $effect(() => {
     document.title = authenticated ? pageLabel + ' · CronCoil' : 'Sign in · CronCoil';
   });
-  function toggleTheme() {
-    dark = !dark;
-    try { localStorage.setItem('croncoil-theme', dark ? 'dark' : 'light'); } catch { /* Storage can be unavailable. */ }
+  function setTheme(value: Theme) {
+    theme = value;
+    try {
+      if (value === 'system') localStorage.removeItem('croncoil-theme');
+      else localStorage.setItem('croncoil-theme', value);
+    } catch { /* Storage can be unavailable. */ }
   }
   function toggleSidebar() {
     sidebarCollapsed = !sidebarCollapsed;
@@ -154,7 +166,14 @@
     onSessionExpired(signOut);
     void start();
     const poll = setInterval(refreshMonitoring, FRESH_MS);
-    return () => { clearInterval(poll); onSessionExpired(); activeLoad?.abort(); };
+    function changeSystemTheme(event: MediaQueryListEvent) { systemDark = event.matches; }
+    systemTheme.addEventListener('change', changeSystemTheme);
+    return () => {
+      clearInterval(poll);
+      systemTheme.removeEventListener('change', changeSystemTheme);
+      onSessionExpired();
+      activeLoad?.abort();
+    };
   });
   async function login(event: SubmitEvent) {
     event.preventDefault();
@@ -338,13 +357,17 @@
         </div>
         <button class="primary" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'} {#if busy}<LoaderCircle class="spin" size={17}/>{:else}<ArrowRight size={17}/>{/if}</button>
       </form>
+      <details class="login-help">
+        <summary>Where is my owner token?</summary>
+        <p>Open the credentials backup from <code>croncoil deploy</code> and copy <code>CRONCOIL_OWNER_TOKEN</code>.</p>
+      </details>
       <div class="login-footer"><Shield size={14}/> Private workspace</div>
     </section>
   </main>
 {:else}
   <a href="#main-content" class="skip-link">Skip to content</a>
   <div class="shell" class:rail={sidebarCollapsed}>
-    <DashboardSidebar {route} {timezone} {release} {dark} bind:mobileOpen {toggleTheme} signOut={() => sessionAction()}/>
+    <DashboardSidebar {route} {timezone} {release} {dark} bind:mobileOpen toggleTheme={() => setTheme(dark ? 'light' : 'dark')} signOut={() => sessionAction()}/>
     <div class="workspace">
       <header class="workspace-bar">
         <button type="button" class="icon sidebar-toggle" aria-label={sidebarCollapsed ? 'Pin sidebar open' : 'Collapse sidebar'}
@@ -459,6 +482,12 @@
         {#if '/settings' in loadedAt}
           <SettingsPanel {settings} {targets} defaults={notificationDefaults} deliveries={notifications}
             {savePreferences} {saveDefaults} {saveTarget} {removeTarget} revoke={() => sessionAction(true)}/>
+          <section class="panel section">
+            <h2>Appearance</h2>
+            <label class="theme-setting">Color theme<select value={theme} onchange={(event) => setTheme(event.currentTarget.value as Theme)}>
+              <option value="system">Match this device</option><option value="light">Light</option><option value="dark">Dark</option>
+            </select><small>Applies to this browser.</small></label>
+          </section>
           <section class="panel section installation-info">
             <div class="section-heading"><h2>Installation</h2>{#if release}<a class="subtle-link" href={'https://github.com/0xarchit/CronCoil/releases/tag/v' + release}>Release notes <ArrowUpRight size={14}/></a>{/if}</div>
             <dl class="details"><div><dt>Installed Worker version</dt><dd class="mono">{release ? 'v' + release : 'Unavailable'}</dd></div></dl>

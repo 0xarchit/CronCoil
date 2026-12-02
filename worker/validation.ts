@@ -1,4 +1,4 @@
-import { defaultRequest, defaultSettings, methods, wakeDefaults, type Assertion, type JobInput, type NotificationPolicy, type RequestConfig, type Schedule, type Settings } from '../src/model';
+import { acceptsBody, defaultRequest, defaultSettings, methods, requestBodyLimit, wakeDefaults, type Assertion, type JobInput, type NotificationPolicy, type RequestConfig, type Schedule, type Settings } from '../src/model';
 import { scheduleInfo } from './engine';
 import { destination, hostname } from './outbound';
 
@@ -105,8 +105,8 @@ export function readRequest(input: unknown, current: RequestConfig | undefined, 
   if (wake && method !== 'GET') invalid('Wake & Verify uses GET');
   const bodyInput = object(value.body);
   const body = { type: choice(bodyInput.type, ['none', 'json', 'text', 'form'], 'Body type'),
-    value: string(bodyInput.value, 'Body', 24000) };
-  if (body.type !== 'none' && (method === 'GET' || method === 'HEAD')) invalid('GET and HEAD cannot have a body');
+    value: string(bodyInput.value, 'Body', requestBodyLimit) };
+  if (body.type !== 'none' && !acceptsBody(method)) invalid('GET and HEAD cannot have a body');
   if (body.type === 'json') {
     try { JSON.parse(body.value); } catch { invalid('Request body contains invalid JSON'); }
   }

@@ -346,12 +346,20 @@ pre { white-space: pre-wrap; padding: .8rem; max-height: 16rem; overflow: auto; 
 .settings-resources, .settings-defaults, .settings-destinations { grid-column: 1; }
 .settings-access { grid-column: 2; grid-row: 1; }
 .settings-access button { justify-self: start; }
+.settings-group { display: grid; gap: .55rem; }
+.settings-group + .settings-group { border-top: 1px solid var(--border); padding-top: .85rem; }
+.theme-setting select { justify-self: start; min-width: 10rem; }
 .editor, .editor-nav { max-width: 57rem; }
 .editor { padding-bottom: .35rem; }
 .editor-nav { display: flex; flex-wrap: wrap; gap: .45rem; }
 .editor-nav button { font-size: .84rem; }
 .editor-section { scroll-margin-top: 1rem; }
 .request-line { display: grid; gap: .75rem; grid-template-columns: 6.5rem minmax(0, 1fr); }
+.method-field, .request-body { display: grid; gap: .42rem; }
+.request-body select { justify-self: start; min-width: 9rem; }
+.body-size { justify-self: end; font-variant-numeric: tabular-nums; }
+.field-error { color: var(--negative); }
+[aria-invalid="true"] { border-color: var(--negative); }
 details { border-top: 1px solid var(--border); padding-top: .75rem; }
 details > * + * { margin-top: .8rem; }
 summary { cursor: pointer; font-weight: 650; }
@@ -377,6 +385,8 @@ summary { cursor: pointer; font-weight: 650; }
 .boot-card strong { font-size: 1.3rem; letter-spacing: -.04em; }
 .boot-card span, .login-footer { display: flex; align-items: center; gap: .45rem; font-size: .82rem; color: var(--muted); }
 .login-footer { margin-top: 1.3rem; padding-top: .85rem; border-top: 1px solid var(--border); }
+.login-help { border-top: 0; margin-top: .8rem; color: var(--muted); overflow-wrap: anywhere; }
+.login-help summary { min-height: 2.75rem; align-content: center; }
 .token-field { position: relative; }
 .token-field input { padding-inline-end: 3.2rem; }
 .login .token-toggle {
