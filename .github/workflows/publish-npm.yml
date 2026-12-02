@@ -2,6 +2,14 @@ name: Publish CronCoil CLI on npm
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Publish with Trusted Publishing or stage for npm dashboard approval
+        type: choice
+        default: trusted
+        options:
+          - trusted
+          - stage
 
 permissions:
   contents: read
@@ -68,6 +76,21 @@ jobs:
           path: .wrangler/cli-release/*.tgz
           if-no-files-found: error
       - name: Publish the verified tarball with npm Trusted Publishing
+        if: inputs.mode == 'trusted'
         env:
           RELEASE_VERSION: ${{ steps.package.outputs.version }}
         run: npm publish ".wrangler/cli-release/croncoil-$RELEASE_VERSION.tgz" --registry=https://registry.npmjs.org --access public --tag latest --ignore-scripts --loglevel=verbose
+      - name: Stage the verified tarball for npm approval
+        if: inputs.mode == 'stage'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          RELEASE_VERSION: ${{ steps.package.outputs.version }}
+        run: |
+          if [[ -z "$NODE_AUTH_TOKEN" ]]; then
+            echo 'The staging mode requires the NPM_TOKEN repository secret.' >&2
+            exit 1
+          fi
+          npmrc="$RUNNER_TEMP/croncoil-stage.npmrc"
+          printf '%s\n' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' > "$npmrc"
+          NPM_CONFIG_USERCONFIG="$npmrc" npm stage publish ".wrangler/cli-release/croncoil-$RELEASE_VERSION.tgz" \
+            --registry=https://registry.npmjs.org --access public --tag latest --ignore-scripts

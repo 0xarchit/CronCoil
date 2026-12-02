@@ -39,6 +39,8 @@ Each supported release carries schema `1` metadata with `version`, `minCli`, `mi
 3. Run [Publish CronCoil CLI on npm](workflows/publish-npm.yml) on `main`. The job verifies the candidate CLI can read the current Latest Worker release and publishes the tested tarball to npm with OIDC.
 4. Verify the published version and run [Mirror CronCoil to GitHub Packages](workflows/mirror-github-package.yml) if you want to refresh the scoped mirror.
 
+If npm rejects GitHub's OIDC identity, the workflow has a **stage** mode that uses the repository's `NPM_TOKEN` secret. Then approve the staged version with 2FA on npmjs.com. [npm staged publishing](https://docs.npmjs.com/staged-publishing/)
+
 Legacy Git-connected installs stay on their existing deployment flow. Keep their Worker name, SQLite Scheduler identity, and encryption key when redeploying. Keep CLI-managed Workers separate from Git deployments.
 
 ## HTTP proxy relay
