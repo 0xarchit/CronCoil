@@ -32,7 +32,6 @@ jobs:
         uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
         with:
           node-version-file: .node-version
-          registry-url: https://registry.npmjs.org
           package-manager-cache: false
       - name: Install npm for Trusted Publishing
         run: npm install --global npm@12.0.1 --ignore-scripts
@@ -71,4 +70,4 @@ jobs:
       - name: Publish the verified tarball with npm Trusted Publishing
         env:
           RELEASE_VERSION: ${{ steps.package.outputs.version }}
-        run: npm publish ".wrangler/cli-release/croncoil-$RELEASE_VERSION.tgz" --access public --tag latest --ignore-scripts
+        run: npm publish ".wrangler/cli-release/croncoil-$RELEASE_VERSION.tgz" --registry=https://registry.npmjs.org --access public --tag latest --ignore-scripts --loglevel=verbose
