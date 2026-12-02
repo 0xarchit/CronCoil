@@ -16,12 +16,12 @@ The build writes `.wrangler/cli-release/bundle.json`. The package check runs fro
 
 ## Prepare and test a release
 
-1. Choose a version newer than the current release and build it once. Keep that bundle for the canary and stable channels. Host it at an immutable HTTPS URL that returns the file directly.
+1. Choose a version newer than the current release and keep the CLI package and Worker bundle on that version. Build the bundle once. Keep it for the canary and stable channels. Host it at an immutable HTTPS URL that returns the file directly.
 2. Generate an Ed25519 key pair for release signing and keep the private key outside the repo. Put the public PEM and the HTTPS manifest URL in a local JSON file with `publicKey` and `manifestUrl` fields.
 3. Generate a candidate manifest for that exact bundle. Use `--rollback-compatible` only after checking that the prior Worker can run with the resulting SQLite schema.
 
 ```sh
-node scripts/cli-release.mjs manifest --key-file ./release-key.pem --expires EXPIRY_ISO --bundle-url BUNDLE_HTTPS_URL --min-cli 0.1.0 --min-source 0.2.0 --rollback-compatible
+node scripts/cli-release.mjs manifest --key-file ./release-key.pem --expires EXPIRY_ISO --bundle-url BUNDLE_HTTPS_URL --min-cli 0.2.1 --min-source 0.2.0 --rollback-compatible
 ```
 
 Use a short future expiry and host the manifest at a separate HTTPS URL for canary verification. The signing command outputs `stable.json` even for this candidate. With `--paused`, sign a manifest that pauses future installs and updates. Previously deployed Workers keep serving their current version.
@@ -37,7 +37,7 @@ Version URL testing is optional. Enable and protect Version URLs on the canary b
 
 The packaged public key trusts `releases/stable.json` on the repository’s main branch. The bootstrap manifest is signed and paused. For activation, sign a manifest that points to the tested bundle under `releases/bundles/` at an immutable Git commit URL. Verify its download and SHA-256 before replacing the paused manifest. Retain that commit in the release history.
 
-After the rehearsal passes and the maintainer approves the release, run [Publish CronCoil CLI](workflows/publish-npm.yml) on `main` with the version from `cli/package.json`. The workflow packs and tests the tarball, saves it as an artifact, and publishes those bytes. For token-based publishing, set `NPMJS_ACCESS_TOKEN` in the main-only `npm-release` GitHub environment before dispatch, then remove the temporary secret after verification. Activate the stable manifest after verifying the public package.
+After the rehearsal passes and the maintainer approves the release, run [Publish CronCoil CLI](workflows/publish-npm.yml) on `main`. The workflow reads the version from `cli/package.json`, packs and tests the tarball, saves it as an artifact, and publishes those bytes. For token-based publishing, set `NPMJS_ACCESS_TOKEN` in the main-only `npm-release` GitHub environment before dispatch, then remove the temporary secret after verification. Activate the stable manifest after verifying the public package.
 
 Legacy Git-connected installs stay on their existing deployment flow. Keep the Worker name, SQLite Scheduler identity and encryption key when redeploying one. Use an isolated Cloudflare Preview with separate secrets for branch testing.
 

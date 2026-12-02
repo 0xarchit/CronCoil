@@ -2,11 +2,6 @@ name: Publish CronCoil CLI
 
 on:
   workflow_dispatch:
-    inputs:
-      version:
-        description: CLI version from cli/package.json
-        required: true
-        type: string
 
 permissions:
   contents: read
@@ -31,16 +26,16 @@ jobs:
         with:
           node-version-file: .node-version
           registry-url: https://registry.npmjs.org
-      - name: Check requested package version
-        env:
-          RELEASE_VERSION: ${{ inputs.version }}
+      - name: Read package version
+        id: package
         run: |
           node --input-type=module -e '
-            import { readFileSync } from "node:fs";
+            import { appendFileSync, readFileSync } from "node:fs";
             const pkg = JSON.parse(readFileSync("cli/package.json", "utf8"));
-            if (pkg.name !== "croncoil" || pkg.version !== process.env.RELEASE_VERSION) {
-              throw new Error("Requested npm release must match cli/package.json");
+            if (pkg.name !== "croncoil" || !/^\d+\.\d+\.\d+$/.test(pkg.version)) {
+              throw new Error("cli/package.json must declare a stable croncoil version");
             }
+            appendFileSync(process.env.GITHUB_OUTPUT, "version=" + pkg.version + "\n");
           '
       - name: Pack and verify the CLI
         run: npm run check:cli-package
@@ -53,5 +48,5 @@ jobs:
       - name: Publish the verified tarball
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPMJS_ACCESS_TOKEN }}
-          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_VERSION: ${{ steps.package.outputs.version }}
         run: npm publish ".wrangler/cli-release/croncoil-$RELEASE_VERSION.tgz" --access public --tag latest --ignore-scripts
