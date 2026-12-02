@@ -1,4 +1,4 @@
-# CronCoil CLI releases
+# CronCoil releases
 
 ## Offline checks
 
@@ -8,50 +8,38 @@ Run from the repository root with Node.js 24.
 npm ci
 npm run check
 npm test
-node scripts/cli-release.mjs bundle --version 0.2.0
+node scripts/cli-release.mjs bundle --version 0.2.2 --min-cli 0.2.2 --min-source 0.2.2
 npm run check:cli-package
 ```
 
-The build writes `.wrangler/cli-release/bundle.json`. The package check runs from an empty directory against the contents of the actual tarball and writes the verified tarball beside the bundle.
+The Worker build writes `bundle.json` and `release.json` to `.wrangler/cli-release/`. The package check runs from an empty directory against the packaged CLI.
 
-## Prepare and test a release
+## Prepare and test a Worker release
 
-1. Choose a version newer than the current release and keep the CLI package and Worker bundle on that version. Build the bundle once. Keep it for the canary and stable channels. Host it at an immutable HTTPS URL that returns the file directly.
-2. Generate an Ed25519 key pair for release signing and keep the private key outside the repo. Put the public PEM and the HTTPS manifest URL in a local JSON file with `publicKey` and `manifestUrl` fields.
-3. Generate a candidate manifest for that exact bundle. Use `--rollback-compatible` only after checking that the prior Worker can run with the resulting SQLite schema.
+1. Enable **Release immutability** in the repository settings before publishing the first Worker release. [GitHub release immutability](https://docs.github.com/en/repositories/releasing-projects-on-github/preventing-changes-to-your-releases)
+2. Run [Prepare CronCoil Worker release](workflows/prepare-worker-release.yml) on `main`. Set the Worker version, minimum CLI version, and the oldest Worker version tested for a direct upgrade. Set rollback compatibility only after verifying that the previous Worker code can run against the upgraded SQLite state.
+3. Check the draft release's assets and notes, then publish it with `gh release edit vVERSION --draft=false --latest=false`. Test that exact version on disposable Workers using the candidate CLI.
+4. Mark the release Latest with `gh release edit vVERSION --latest` after canary deploy and update pass. When shipping an older maintenance patch, its tag can remain selectable without replacing Latest.
 
-```sh
-node scripts/cli-release.mjs manifest --key-file ./release-key.pem --expires EXPIRY_ISO --bundle-url BUNDLE_HTTPS_URL --min-cli 0.2.1 --min-source 0.2.0 --rollback-compatible
-```
+Use these checks for the canary:
 
-Use a short future expiry and host the manifest at a separate HTTPS URL for canary verification. The signing command outputs `stable.json` even for this candidate. With `--paused`, sign a manifest that pauses future installs and updates. Previously deployed Workers keep serving their current version.
+- Deploy on a fresh Cloudflare Worker with browser sign-in. Confirm credentials backup, dashboard login, and first scheduled job.
+- Update a disposable Worker running the oldest supported source release. Confirm the Worker identity, Scheduler namespace, secrets, jobs, history, and pending work survive the update. Check failure recovery and rollback when supported.
+- Confirm `update --release VERSION` installs the requested version while the default path resolves GitHub Latest. For an unpublished CLI build, run `node cli/bin.mjs` with the same arguments.
+- If Version URLs are enabled and protected, set `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` for the optional pre-promotion health check. With no Version URL configured, the CLI checks candidate bindings and probes the active `workers.dev` URL after promotion.
 
-Rehearse first install and a subsequent update on a disposable Worker before signing and promoting the stable manifest. Pass `--release-config FILE` to the packed CLI for each canary command. In particular, verify:
+For the first GitHub-backed release with a fresh-install baseline, verify a live deploy and an already-current update check. Rehearse the first live forward upgrade when publishing the next supported release.
 
-- Fresh deploy and update with Wrangler browser sign-in. Verify both operations using the same login and the default CLI commands.
-- Fresh-machine selection, re-created Worker identity rejection, version upload by explicit active version ID, real assets and secret inheritance, and the live dashboard.
-- Old job history, encrypted request credentials, proxy secrets, and pending scheduler work after upgrade and rollback. Cloudflare code rollback leaves SQLite state in place.
-- Direct updates from all supported source versions and a repeat update after a failed candidate. Use one operator per Worker. The CLI checks the active deployment before switching traffic, but Cloudflare can still receive writes from another client.
+Each supported release carries schema `1` metadata with `version`, `minCli`, `minSource`, and `rollbackCompatible`. The CLI checks GitHub's SHA-256 digests for both assets. GitHub Releases is the approval source. Historical releases and the signed artifacts used by CLI 0.2.1 remain in the repository history.
 
-Version URL testing is optional. Enable and protect Version URLs on the canary before supplying `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET`. Otherwise the CLI validates the candidate bindings and probes the `workers.dev` URL after promotion. CLI-managed installs require an enabled `workers.dev` URL.
+## Publish the CLI to npm
 
-The packaged public key trusts `releases/stable.json` on the repository’s main branch. Sign a manifest that points to the tested bundle under `releases/bundles/` at an immutable Git commit URL. Verify its download and SHA-256 before committing the manifest. Retain that commit in the release history. Renew the signed manifest before its expiry if the same release remains stable.
+1. In the `croncoil` package's Trusted Publisher settings, authorize **npm publish** for GitHub repository `0xarchit/CronCoil`, workflow `publish-npm.yml`, and environment `npm-release`. [npm Trusted Publishing](https://docs.npmjs.com/trusted-publishers/)
+2. Update the version in `cli/package.json` and `cli/package-lock.json` for a new CLI release.
+3. Run [Publish CronCoil CLI on npm](workflows/publish-npm.yml) on `main`. The job verifies the candidate CLI can read the current Latest Worker release and publishes the tested tarball to npm with OIDC.
+4. Verify the published version and run [Mirror CronCoil to GitHub Packages](workflows/mirror-github-package.yml) if you want to refresh the scoped mirror.
 
-After the rehearsal passes and the maintainer approves the release, run [Stage CronCoil CLI on npm](workflows/publish-npm.yml) on `main`. The workflow reads the version from `cli/package.json`, packs and tests the tarball, saves it as an artifact, and submits those bytes to npm staging.
-
-The workflow uses npm Trusted Publishing with GitHub OIDC. Configure the publisher on npm for owner `0xarchit`, repository `CronCoil`, workflow `publish-npm.yml`, and environment `npm-release`. The workflow stages the package for dashboard approval. [Trusted Publishing setup](https://docs.npmjs.com/trusted-publishers/)
-
-Open **Staged Packages** on npmjs.com and approve the staged version with 2FA. Verify the public npm version before activating the stable manifest. [npm staged publishing](https://docs.npmjs.com/staged-publishing/)
-
-Legacy Git-connected installs stay on their existing deployment flow. Keep the Worker name, SQLite Scheduler identity and encryption key when redeploying one. Use an isolated Cloudflare Preview with separate secrets for branch testing. Keep CLI-managed Workers separate from Git deployments so both systems cannot deploy to the same Worker.
-
-## December 2, 2026 rehearsal
-
-- Packed CLI deployed release `0.2.0` to `croncoil-cli-test-3eb0f429`. Owner login, a scheduled job and its success log passed.
-- Live discovery encountered an unrelated Worker whose version had no bindings. The CLI now handles that response and checks Workers in small batches. Packed regression tests cover discovery and identity checks.
-- The live control plane accepted an inactive `0.2.1` upload using the packed CLI adapter. The candidate retained the Scheduler namespace, install identity and secret bindings.
-- In CLI `0.2.1`, Wrangler received HTTP 403 on the Workers Builds trigger lookup. That lookup has been removed from the CLI source.
-- Live `0.2.0 → 0.2.1 → 0.2.0 → 0.2.1` passed on the temporary Worker. Each transition preserved the Worker and installation identities, Scheduler namespace, owner login, job, and its original history. The saved job also ran successfully after each transition, confirmed through its run count with Save Write Mode enabled.
+Legacy Git-connected installs stay on their existing deployment flow. Keep their Worker name, SQLite Scheduler identity, and encryption key when redeploying. Keep CLI-managed Workers separate from Git deployments.
 
 ## HTTP proxy relay
 

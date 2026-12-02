@@ -1,6 +1,6 @@
 {
   "name": "croncoil",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Deploy and update a self-hosted CronCoil Worker",
   "license": "AGPL-3.0-only",
   "repository": {
@@ -12,6 +12,6 @@
   "engines": { "node": ">=24" },
   "bin": { "croncoil": "./bin.mjs" },
   "exports": "./commands.mjs",
-  "files": ["*.mjs", "release-config.json", "README.md", "LICENSE"],
+  "files": ["*.mjs", "README.md", "LICENSE"],
   "dependencies": { "wrangler": "4.169.0" }
 }

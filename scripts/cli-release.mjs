@@ -1,17 +1,14 @@
-import { sign, createPrivateKey } from 'node:crypto';
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
-import { checkBundle, digest, compare, stableVersion } from '../cli/release.mjs';
+import { checkBundle, checkReleaseMetadata, digest } from '../cli/release.mjs';
 import { assetRouting } from '../cli/cloudflare.mjs';
 import { deployWithWrangler } from '../cli/local.mjs';
 
 const { values, positionals: [command] } = parseArgs({ allowPositionals: true, options: {
   version: { type: 'string' }, out: { type: 'string', default: '.wrangler/cli-release' },
-  'bundle-url': { type: 'string' }, 'min-cli': { type: 'string' }, 'min-source': { type: 'string' },
-  expires: { type: 'string' }, 'key-file': { type: 'string' }, 'rollback-compatible': { type: 'boolean' },
-  paused: { type: 'boolean' },
+  'min-cli': { type: 'string' }, 'min-source': { type: 'string' }, 'rollback-compatible': { type: 'boolean' },
 } });
 const directory = resolve(values.out);
 
@@ -29,7 +26,10 @@ async function assets(directory, prefix = '') {
 }
 
 if (command === 'bundle') {
-  if (!stableVersion(values.version)) throw new Error('Supply --version MAJOR.MINOR.PATCH');
+  const cli = JSON.parse(await readFile(new URL('../cli/package.json', import.meta.url), 'utf8'));
+  const metadata = { schema: 1, version: values.version, minCli: values['min-cli'] ?? cli.version,
+    minSource: values['min-source'] ?? values.version, rollbackCompatible: Boolean(values['rollback-compatible']) };
+  checkReleaseMetadata(metadata, values.version);
   const config = JSON.parse(await readFile('wrangler.jsonc', 'utf8'));
   for (const [key, value] of Object.entries(assetRouting)) {
     if (JSON.stringify(config.assets[key]) !== JSON.stringify(value)) throw new Error('CLI asset routing differs from Wrangler config');
@@ -53,31 +53,6 @@ if (command === 'bundle') {
     }, bundle, env, dryRun: true });
   const bytes = JSON.stringify(bundle);
   await writeFile(join(directory, 'bundle.json'), bytes);
+  await writeFile(join(directory, 'release.json'), JSON.stringify(metadata, null, 2) + '\n');
   console.log('CronCoil ' + bundle.version + ' bundle SHA-256 ' + digest(bytes));
-} else if (command === 'manifest') {
-  const expires = Date.parse(values.expires);
-  if (!values['key-file'] || !Number.isFinite(expires) || expires <= Date.now()) {
-    throw new Error('Supply --key-file and a future --expires timestamp');
-  }
-  const key = createPrivateKey(await readFile(values['key-file']));
-  if (key.asymmetricKeyType !== 'ed25519') throw new Error('The release key must be Ed25519');
-  const manifest = { schema: 1, expiresAt: new Date(expires).toISOString() };
-  if (values.paused) manifest.paused = true;
-  else {
-    const bytes = await readFile(join(directory, 'bundle.json'));
-    const bundle = checkBundle(JSON.parse(bytes));
-    const url = new URL(values['bundle-url']);
-    if (url.protocol !== 'https:' || url.username || url.password || url.hash) throw new Error('Supply an HTTPS bundle URL');
-    const minCli = values['min-cli'], minSource = values['min-source'];
-    if (![minCli, minSource].every(stableVersion) || compare(minSource, bundle.version) > 0) {
-      throw new Error('Supply valid --min-cli and --min-source versions');
-    }
-    Object.assign(manifest, { version: bundle.version, minCli, minSource, sha256: digest(bytes),
-      bundleUrl: url.href, rollbackCompatible: Boolean(values['rollback-compatible']) });
-  }
-  const payload = Buffer.from(JSON.stringify(manifest));
-  await mkdir(directory, { recursive: true });
-  await writeFile(join(directory, 'stable.json'), JSON.stringify({
-    payload: payload.toString('base64'), signature: sign(null, payload, key).toString('base64'),
-  }));
-} else throw new Error('Supply bundle or manifest');
+} else throw new Error('Supply bundle --version MAJOR.MINOR.PATCH');

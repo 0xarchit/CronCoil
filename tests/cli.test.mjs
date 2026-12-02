@@ -1,31 +1,21 @@
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, sign } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
-import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 
 const directory = process.env.CRONCOIL_TEST_CLI_DIR ?? new URL('../cli/', import.meta.url);
 const moduleUrl = name => typeof directory === 'string' ? pathToFileURL(resolve(directory, name)) : new URL(name, directory);
 const { run } = await import(moduleUrl('commands.mjs'));
-const { digest, loadManifest } = await import(moduleUrl('release.mjs'));
+const { digest } = await import(moduleUrl('release.mjs'));
 const account = 'a'.repeat(32), other = 'b'.repeat(32);
 const uuid = '878dd444-b203-4f32-bef1-033ac3abbcab';
 const candidate = '7f9de777-e211-49d4-a649-ea59d2c060a1';
 const release = '0.3.0', original = '0.2.0';
-const { privateKey, publicKey } = generateKeyPairSync('ed25519');
 const bundle = { schema: 1, version: release, compatibilityDate: '2026-11-27', module: 'export default {};',
   assets: [{ path: 'index.html', content: Buffer.from('test page').toString('base64') }] };
 const blob = JSON.stringify(bundle);
-const signed = data => {
-  const payload = Buffer.from(JSON.stringify(data));
-  return { payload: payload.toString('base64'), signature: sign(null, payload, privateKey).toString('base64') };
-};
-const manifest = { schema: 1, expiresAt: '2099-01-01T00:00:00Z', version: release, minCli: '0.1.0', minSource: original,
-  bundleUrl: 'https://release.example/bundle.json', rollbackCompatible: true, sha256: digest(blob) };
-const config = { publicKey: publicKey.export({ type: 'spki', format: 'pem' }), manifestUrl: 'https://release.example/stable.json' };
+const metadata = { schema: 1, version: release, minCli: '0.2.2', minSource: original, rollbackCompatible: true };
+const asset = (name, content) => ({ name, size: Buffer.byteLength(content), state: 'uploaded', digest: 'sha256:' + digest(content) });
 const plain = text => ({ type: 'plain_text', text });
 const bindings = (version, install = uuid) => ({
   CRONCOIL_INSTALL_ID: plain(install), CRONCOIL_RELEASE: plain(version), ASSETS: { type: 'assets' },
@@ -57,14 +47,30 @@ function fixture(opts = {}) {
     }),
   };
   const dependencies = {
-    env: {}, state, config, authenticate: async () => 'fixture-api-token',
+    env: {}, state, authenticate: async () => 'fixture-api-token',
     io: { interactive: false, print: line => lines.push(line), wait: async () => {} },
     async fetcher(input, init) {
       const url = new URL(input);
-      if (url.host === 'release.example') {
+      const releaseMetadata = JSON.stringify({ ...metadata, ...opts.metadata });
+      if (url.host === 'api.github.com') {
+        assert.equal(init.headers.authorization, undefined);
+        const latestRequest = url.pathname === '/repos/0xarchit/CronCoil/releases/latest';
+        if (!latestRequest && url.pathname !== '/repos/0xarchit/CronCoil/releases/tags/v' + release) return error(404);
+        if (latestRequest && opts.noLatest) return error(503);
+        return Response.json({ tag_name: 'v' + (latestRequest ? opts.latest ?? release : release),
+          immutable: !opts.mutable, draft: false, prerelease: !!opts.prerelease,
+          assets: [asset('release.json', releaseMetadata), ...(opts.missingBundle ? [] : [asset('bundle.json', blob)])] });
+      }
+      if (url.host === 'github.com') {
         assert.equal(init.headers, undefined);
-        if (url.pathname === '/stable.json') return Response.json(opts.envelope ?? signed(manifest));
-        return new Response(opts.badDigest ? blob + ' ' : blob);
+        assert.match(url.pathname, /^\/0xarchit\/CronCoil\/releases\/download\/v0\.3\.0\/(release|bundle)\.json$/);
+        if (url.pathname.endsWith('/release.json')) return new Response(opts.badMetadataDigest ? releaseMetadata.slice(0, -1) + ' ' : releaseMetadata);
+        return Response.redirect(opts.untrustedRedirect ? 'https://untrusted.example/bundle.json' :
+          'https://release-assets.githubusercontent.com/bundle.json');
+      }
+      if (url.host === 'release-assets.githubusercontent.com') {
+        assert.equal(init.headers, undefined);
+        return new Response(opts.badDigest ? blob.slice(0, -1) + ' ' : blob);
       }
       if (url.hostname.endsWith('.workers.dev')) {
         const pending = url.hostname.startsWith('7f9de777-');
@@ -251,12 +257,17 @@ test('typing a Worker name checks only that Worker and still verifies the instal
   assert.deepEqual(mock.writes, []);
 });
 
-test('signatures, digests, pause and unsupported installations fail before writes', async () => {
+test('invalid GitHub releases, metadata, and installations fail before writes', async () => {
   for (const [options, reason] of [
-    [{ envelope: { ...signed(manifest), signature: 'd3Jvbmc=' } }, /signature/],
-    [{ envelope: signed({ ...manifest, paused: true }) }, /paused/],
-    [{ envelope: signed({ ...manifest, minSource: '0.2.1' }) }, /does not support/],
+    [{ mutable: true }, /immutable/], [{ prerelease: true }, /published, immutable/],
+    [{ missingBundle: true }, /missing a verified bundle/],
+    [{ metadata: { schema: 2 } }, /unsupported.*schema/i],
+    [{ metadata: { minCli: '1.0.0' } }, /CLI 1\.0\.0 or newer/],
+    [{ metadata: { minSource: '0.2.1' } }, /does not support/],
+    [{ metadata: { version: '0.3.1' } }, /invalid.*metadata/i],
+    [{ badMetadataDigest: true }, /digest mismatch for release\.json/],
     [{ badDigest: true }, /digest mismatch/],
+    [{ untrustedRedirect: true }, /unexpected GitHub release asset redirect/i],
     [{ split: true }, /split/], [{ unmanaged: true }, /managed/],
   ]) {
     const mock = fixture(options);
@@ -288,19 +299,15 @@ test('confirmed live failure restores the previous version and permits another u
   assert.equal(mock.active(), candidate.replace('7f9de777', '7f9de778'));
 });
 
-test('maintainer signing command produces a manifest the packaged CLI trusts', async t => {
-  const directory = await mkdtemp(join(tmpdir(), 'croncoil-sign-'));
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  const keyPath = join(directory, 'fixture.pem');
-  await writeFile(keyPath, privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
-  await writeFile(join(directory, 'bundle.json'), blob);
-  const script = fileURLToPath(new URL('../scripts/cli-release.mjs', import.meta.url));
-  const result = spawnSync(process.execPath, [script, 'manifest', '--out', directory, '--key-file', keyPath,
-    '--expires', manifest.expiresAt, '--bundle-url', manifest.bundleUrl,
-    '--min-cli', manifest.minCli, '--min-source', manifest.minSource, '--rollback-compatible'], { encoding: 'utf8' });
-  assert.equal(result.status, 0, result.stderr);
-  const envelope = await readFile(join(directory, 'stable.json'));
-  const verified = await loadManifest(config, '0.1.0', async () => new Response(envelope));
-  assert.equal(verified.version, release);
-  assert.equal(verified.sha256, manifest.sha256);
+test('a pinned Worker update uses its exact GitHub release regardless of Latest', async () => {
+  for (const [options, latest] of [[{ latest: '0.4.0' }, '0.4.0'], [{ noLatest: true }, 'unavailable']]) {
+    const mock = fixture({ ...options, metadata: { optionalField: true } });
+    await run([...update, '--release', release], mock.dependencies);
+    assert.equal(mock.active(), candidate);
+    assert.ok(mock.lines.includes('Latest Worker release: ' + latest));
+    assert.match(mock.lines.join('\n'), /Updated to 0\.3\.0/);
+  }
+  const mock = fixture();
+  await assert.rejects(run([...update, '--release', '9.9.9'], mock.dependencies), /v9\.9\.9 was not found/);
+  assert.deepEqual(mock.writes, []);
 });

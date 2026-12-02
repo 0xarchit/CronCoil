@@ -1,0 +1,69 @@
+name: Prepare CronCoil Worker release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Worker release version such as 0.2.2
+        required: true
+        type: string
+      min_cli:
+        description: Minimum supported CronCoil CLI version
+        required: true
+        type: string
+      min_source:
+        description: Oldest Worker version tested for a direct upgrade
+        required: true
+        type: string
+      rollback_compatible:
+        description: Prior Worker code can safely use the upgraded SQLite state
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: croncoil-worker-release-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.repository == '0xarchit/CronCoil' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/check.yml
+
+  draft:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Check out release
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Set up Node
+        uses: actions/setup-node@6044e13b6dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Build and validate the Worker assets
+        env:
+          VERSION: ${{ inputs.version }}
+          MIN_CLI: ${{ inputs.min_cli }}
+          MIN_SOURCE: ${{ inputs.min_source }}
+          ROLLBACK_COMPATIBLE: ${{ inputs.rollback_compatible }}
+        run: |
+          args=(bundle --version "$VERSION" --min-cli "$MIN_CLI" --min-source "$MIN_SOURCE")
+          if [[ "$ROLLBACK_COMPATIBLE" == true ]]; then args+=(--rollback-compatible); fi
+          node scripts/cli-release.mjs "${args[@]}"
+      - name: Attach the validated assets to a draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          gh release create "v$VERSION" .wrangler/cli-release/bundle.json .wrangler/cli-release/release.json \
+            --draft --latest=false --target "$GITHUB_SHA" --title "CronCoil $VERSION" --generate-notes

@@ -42,6 +42,14 @@ npx croncoil@latest update
 
 Type your Worker name to select it directly, or press Enter to find CronCoil Workers in the selected account. You can also pass `--worker YOUR_WORKER_NAME` on the command line.
 
+The CLI uses the Latest Worker release from GitHub by default. To choose a published version, add `--release VERSION` to `deploy` or `update`.
+
+```sh
+npx croncoil@latest update --release 0.2.3
+```
+
+The CLI displays the latest Worker version alongside your selection and checks whether your installed version can update directly to it. [Worker releases](https://github.com/0xarchit/CronCoil/releases)
+
 To inspect the target without deploying, run `npx croncoil@latest update --dry-run` from a Cloudflare session that is already signed in. Run `npx croncoil@latest --help` to see available options.
 
 Use the CLI to manage this Worker. If you connect it to Git, future builds from that repository can overwrite the CLI deployment.

@@ -43,7 +43,7 @@ Open the localhost URL printed by the script. Check a desktop and mobile viewpor
 2. Once the GitHub repository exists, enable **GitHub Actions** as its Pages source and run the [Pages workflow](workflows/pages.yml). [Configuring the Pages publishing source](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site)
 3. Confirm the [checks workflow](workflows/check.yml) passes and enable private vulnerability reporting.
 4. Test the published CLI deploy command with a fresh Worker and Cloudflare browser sign-in. Save the generated credentials, open the dashboard, approve a controlled endpoint, and schedule a one-time job. Close the dashboard, then reopen it and confirm the run result in Jobs.
-5. Keep the original encryption key when checking an upgrade. If the update includes SQL migrations, review the [CLI release and recovery checks](CLI-RELEASE.md#prepare-and-test-a-release) before testing rollback.
+5. Keep the original encryption key when checking an upgrade. If the update includes SQL migrations, review the [CLI release and recovery checks](CLI-RELEASE.md#prepare-and-test-a-worker-release) before testing rollback.
 
 ## Review a scheduler or storage change
 

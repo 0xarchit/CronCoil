@@ -5,3 +5,5 @@ Install or update CronCoil in your own Cloudflare account. See the [CronCoil set
 ```sh
 npx croncoil@latest --help
 ```
+
+Run `npx croncoil@latest deploy` to install CronCoil or `npx croncoil@latest update` to update an existing CLI installation. Both commands use the Latest Worker release from GitHub by default. Pass `--release VERSION` to select a published Worker version.

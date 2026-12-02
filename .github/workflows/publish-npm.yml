@@ -1,4 +1,4 @@
-name: Stage CronCoil CLI on npm
+name: Publish CronCoil CLI on npm
 
 on:
   workflow_dispatch:
@@ -11,8 +11,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  publish:
+  check:
     if: github.repository == '0xarchit/CronCoil' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/check.yml
+
+  publish:
+    needs: check
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: npm-release
@@ -30,7 +34,7 @@ jobs:
           node-version-file: .node-version
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
-      - name: Install npm with staged publishing support
+      - name: Install npm for Trusted Publishing
         run: npm install --global npm@12.0.1 --ignore-scripts
       - name: Read package version
         id: package
@@ -45,13 +49,26 @@ jobs:
           '
       - name: Pack and verify the CLI
         run: npm run check:cli-package
+      - name: Verify the public Latest Worker release with the packed CLI
+        env:
+          RELEASE_VERSION: ${{ steps.package.outputs.version }}
+        run: |
+          package_dir=$(mktemp -d)
+          tar -xzf ".wrangler/cli-release/croncoil-$RELEASE_VERSION.tgz" -C "$package_dir"
+          node --input-type=module -e '
+            import { pathToFileURL } from "node:url";
+            const { loadRelease, loadBundle } = await import(pathToFileURL(process.argv[1] + "/package/release.mjs"));
+            const release = await loadRelease(undefined, process.env.RELEASE_VERSION);
+            await loadBundle(release);
+            console.log("Verified Latest Worker release " + release.version);
+          ' "$package_dir"
       - name: Save the verified publication tarball
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: croncoil-npm-tarball
           path: .wrangler/cli-release/*.tgz
           if-no-files-found: error
-      - name: Stage the verified tarball for npm approval
+      - name: Publish the verified tarball with npm Trusted Publishing
         env:
           RELEASE_VERSION: ${{ steps.package.outputs.version }}
-        run: npm stage publish ".wrangler/cli-release/croncoil-$RELEASE_VERSION.tgz" --access public --tag latest --ignore-scripts
+        run: npm publish ".wrangler/cli-release/croncoil-$RELEASE_VERSION.tgz" --access public --tag latest --ignore-scripts

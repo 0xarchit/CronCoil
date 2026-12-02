@@ -44,5 +44,6 @@ jobs:
           name: croncoil-cli-offline
           path: |
             .wrangler/cli-release/bundle.json
+            .wrangler/cli-release/release.json
             .wrangler/cli-release/*.tgz
           if-no-files-found: error
