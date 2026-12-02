@@ -6,13 +6,17 @@
   import PageSkeleton from './PageSkeleton.svelte';
 
   type Filters = { job?: string; q: string; outcome: string };
-  let { timezone, job, revision, refresh }: { timezone: string; job?: string; revision: number; refresh: number } = $props();
+  let { timezone, job, initialOutcome = '', revision, refresh }: {
+    timezone: string; job?: string; initialOutcome?: string; revision: number; refresh: number;
+  } = $props();
   let data = $state<{ rows: Attempt[]; next: string | null }>({ rows: [], next: null });
   let q = $state('');
-  let outcome = $state(new URLSearchParams(location.search).get('outcome') ?? '');
+  let outcome = $state(untrack(() => ['success', 'failure', 'interrupted', 'running'].includes(initialOutcome) ? initialOutcome : ''));
   let loading = $state(true);
   let loadingMore = $state(false);
   let issue = $state('');
+  let stale = $state(false);
+  let hasSnapshot = $state(false);
   let selected = $state<string>();
   let request: AbortController | undefined;
   let previousFilters: Filters | undefined;
@@ -23,6 +27,11 @@
     const filters = { job, q: q.trim(), outcome };
     void revision;
     const delay = previousFilters && previousFilters.q !== filters.q ? 300 : 0;
+    if (!previousFilters || previousFilters.job !== filters.job || previousFilters.q !== filters.q || previousFilters.outcome !== filters.outcome) {
+      hasSnapshot = false;
+      issue = '';
+      stale = false;
+    }
     previousFilters = filters;
     hasOlderPages = false;
     request?.abort();
@@ -54,8 +63,16 @@
       if (controller.signal.aborted) return;
       if (cursor) hasOlderPages = true;
       data = { next: incoming.next, rows: cursor ? [...data.rows, ...incoming.rows] : incoming.rows };
+      hasSnapshot = true;
+      stale = false;
+      issue = '';
       if (selected && !data.rows.some(row => row.id === selected)) selected = undefined;
-    } catch (error) { if (!controller.signal.aborted && !quiet) issue = message(error); }
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        stale = hasSnapshot && cursor === null;
+        issue = message(error);
+      }
+    }
     finally {
       if (request === controller && !controller.signal.aborted) {
         loading = false;
@@ -72,19 +89,21 @@
       <option value="">All outcomes</option><option value="success">Success</option><option value="failure">Failure</option>
       <option value="interrupted">Interrupted</option><option value="running">Running</option>
     </select>
-    {#if loading && data.rows.length && !loadingMore}
+    {#if loading && hasSnapshot && !loadingMore}
       <span class="toolbar-count toolbar-progress" role="status"><LoaderCircle class="spin" size={14}/> Updating…</span>
     {/if}
   </div>
   {#if issue}
-    <p class="error inset" role="alert">{issue}<button disabled={loading} onclick={() => load({ job, q: q.trim(), outcome }, retryCursor)}>Retry</button></p>
+    <p class={stale ? 'notice stale-notice inset' : 'error inset'} role={stale ? 'status' : 'alert'}>
+      {#if stale}Couldn’t refresh. Showing the last loaded history. {/if}{issue}<button disabled={loading} onclick={() => load({ job, q: q.trim(), outcome }, retryCursor)}>Retry</button>
+    </p>
   {/if}
-  {#if loading && !data.rows.length}<PageSkeleton title="Execution history" layout="rows"/>
-  {:else if !data.rows.length && !issue}
+  {#if loading && !hasSnapshot}<PageSkeleton title="Execution history" layout="rows"/>
+  {:else if hasSnapshot && !data.rows.length}
     <div class="empty"><span class="empty-icon"><List size={22}/></span><p>No executions match this view.</p>
       {#if q || outcome}<button onclick={() => { q = ''; outcome = ''; }}>Clear filters</button>{/if}
     </div>
-  {:else if data.rows.length}
+  {:else if hasSnapshot}
     <!-- svelte-ignore a11y_no_redundant_roles (Preserve table semantics when mobile rows use CSS grid.) -->
     <div class="table-scroll"><table class="logs-table" role="table" aria-label="Execution history">
       <thead role="rowgroup"><tr role="row">

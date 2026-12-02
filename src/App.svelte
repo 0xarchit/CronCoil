@@ -27,6 +27,7 @@
   let booting = $state(true);
   let loadingPath = $state<string>();
   let loadedAt = $state<Record<string, number>>({});
+  let refreshIssues = $state<Record<string, string>>({});
   let busy = $state(false);
   let issue = $state('');
   let info = $state('');
@@ -46,7 +47,6 @@
   let logsVersion = $state(0);
   let logsRefresh = $state(0);
   let mobileOpen = $state(false);
-  let mobileToggle = $state<HTMLButtonElement>();
   let sidebarCollapsed = $state(savedSidebar());
   let dark = $state(document.documentElement.dataset.theme === 'dark' ||
     (!document.documentElement.dataset.theme && matchMedia('(prefers-color-scheme: dark)').matches));
@@ -60,6 +60,7 @@
   let editor = $derived(route === '/jobs/new' || !!currentJob?.[2]);
   let refreshing = $derived(loadingPath === route);
   let pageReady = $derived(dataPage(route) in loadedAt);
+  let staleIssue = $derived(refreshIssues[dataPage(route)]);
   let pageLoading = $derived(refreshing && !pageReady && route !== '/logs');
   let monitors = $derived(route === '/monitors');
   let monitorTemplate = $derived(route === '/jobs/new' && new URLSearchParams(routeSearch).get('type') === 'monitor');
@@ -120,6 +121,7 @@
     settingsLoaded = false;
     loadingPath = undefined;
     loadedAt = {};
+    refreshIssues = {};
     jobs = [];
     jobDetails = {};
     analyticsByPage = {};
@@ -194,11 +196,15 @@
         notifications = channels.deliveries;
         notificationDefaults = channels.defaults;
       }
+      if (!(cacheKey in loadedAt)) issue = '';
       loadedAt[cacheKey] = Date.now();
+      delete refreshIssues[cacheKey];
       if (quiet) logsRefresh++;
       else if (force) logsVersion++;
     } catch (error) {
-      if (!controller.signal.aborted && !quiet) issue = message(error);
+      if (controller.signal.aborted) return;
+      if (cacheKey in loadedAt) refreshIssues[cacheKey] = message(error);
+      else issue = message(error);
     } finally {
       if (activeLoad === controller) { activeLoad = undefined; loadingPath = undefined; }
     }
@@ -217,8 +223,7 @@
   }
   function handleKeydown(event: KeyboardEvent) {
     if (event.key !== 'Escape') return;
-    if (mobileOpen) { mobileOpen = false; mobileToggle?.focus(); }
-    else if (sidebarCollapsed && document.activeElement?.closest('#dashboard-sidebar')) main?.focus({ preventScroll: true });
+    if (!mobileOpen && sidebarCollapsed && document.activeElement?.closest('#dashboard-sidebar')) main?.focus({ preventScroll: true });
   }
   async function sessionAction(all = false) {
     issue = '';
@@ -305,7 +310,8 @@
   }
 </script>
 
-<svelte:window onclick={intercept} onkeydown={handleKeydown} onpopstate={() => syncRoute()} />
+<svelte:window onclick={intercept} onkeydown={handleKeydown} onpopstate={() => syncRoute()}
+  onresize={() => { if (mobileOpen && window.innerWidth > 760) mobileOpen = false; }} />
 <svelte:document onvisibilitychange={refreshOnVisibility}/>
 
 {#if booting}
@@ -330,7 +336,7 @@
 {:else}
   <a href="#main-content" class="skip-link">Skip to content</a>
   <div class="shell" class:rail={sidebarCollapsed}>
-    <DashboardSidebar {route} {timezone} {release} {dark} bind:mobileOpen bind:mobileToggle {toggleTheme} signOut={() => sessionAction()}/>
+    <DashboardSidebar {route} {timezone} {release} {dark} bind:mobileOpen {toggleTheme} signOut={() => sessionAction()}/>
     <div class="workspace">
       <header class="workspace-bar">
         <button type="button" class="icon sidebar-toggle" aria-label={sidebarCollapsed ? 'Pin sidebar open' : 'Collapse sidebar'}
@@ -342,6 +348,7 @@
       </header>
     <main class="main" id="main-content" tabindex="-1" bind:this={main}>
       {#if issue}<p class="error" role="alert">{issue}<button onclick={refresh}>Retry</button></p>{/if}
+      {#if staleIssue}<p class="notice stale-notice" role="status">Couldn’t refresh. Showing the last loaded data. {staleIssue}<button disabled={refreshing} onclick={refresh}>Retry</button></p>{/if}
       {#if info}<p class="notice status-notice" role="status"><CheckCircle2 size={17}/>{info}<button class="icon" aria-label="Dismiss message" onclick={() => info = ''}><X size={16}/></button></p>{/if}
       {#if pageLoading}
         <PageSkeleton title={pageLabel} layout={route === '/' ? 'overview' : dataPage(route) === '/jobs' ? 'table' : 'detail'}/>
@@ -361,7 +368,7 @@
             <a class="button primary" href="/jobs/new"><Plus size={17}/> New job</a></div></header>
         {#if analytics}<Overview data={analytics} {timezone} saveWriteMode={settings.saveWriteMode}/>{/if}
       {:else if dataPage(route) === '/jobs'}
-        <header class="page-head dashboard-head"><div><h1>{pageLabel}</h1>{#if monitors}<p>Showing jobs tagged <code>monitor</code>.</p>{/if}</div>
+        <header class="page-head dashboard-head"><div><h1>{pageLabel}</h1>{#if monitors}<p>Track endpoint availability and scheduled health checks.</p>{/if}</div>
           <div class="actions"><button class="icon refresh" aria-label={monitors ? 'Refresh monitors' : 'Refresh jobs'} title="Refresh" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={16}/></button>
             <a class="button primary" href={monitors ? '/jobs/new?type=monitor' : '/jobs/new'}><Plus size={17}/> {monitors ? 'New monitor' : 'New job'}</a></div></header>
         <section class="panel table-panel">
@@ -389,7 +396,7 @@
                     <small class="job-summary"><span class="method">{job.request.method}</span><span>{monitors ? job.request.origin : job.scheduleDescription}</span></small>
                   </td>
                   <td class="job-state" role="cell"><span class={'badge ' + job.state}>{job.state === 'blocked' ? 'Blocked by minimum interval' : job.state}</span></td>
-                  <td class="job-next" role="cell"><span class="mobile-label" aria-hidden="true">{monitors ? 'Next check' : 'Next run'}</span>{when(job.next, job.schedule.timezone)}</td>
+                  <td class="job-next" role="cell"><span class="mobile-label" aria-hidden="true">{monitors ? 'Next check' : 'Next run'}</span>{when(job.next, timezone)}</td>
                   <td class="job-result" role="cell"><span class="mobile-label" aria-hidden="true">Last result</span>
                     {#if job.last}<span class={'badge ' + job.last}>{job.last}</span>{:else}<small>Awaiting first run</small>{/if}
                     {#if monitors && job.failures}<small>{job.failures} consecutive {job.failures === 1 ? 'failure' : 'failures'}</small>{/if}
@@ -413,7 +420,7 @@
           <dl class="details"><div><dt>Request</dt><dd class="mono">{details.request.method} · {details.request.origin}</dd></div>
             {#if details.request.wakeCheck}<div><dt>Readiness</dt><dd>{details.request.wakeCheck === 'text' ? 'Response contains saved text' : 'Health endpoint returns 2xx'}</dd></div>{/if}
             <div><dt>Notifications</dt><dd>{details.notificationMode === 'custom' ? 'Custom policy' : details.notificationMode === 'off' ? 'Off' : 'Uses defaults'}</dd></div>
-            <div><dt>Schedule</dt><dd>{details.scheduleDescription}</dd></div><div><dt>Next run</dt><dd>{when(details.next, details.schedule.timezone)}</dd></div>
+            <div><dt>Schedule</dt><dd>{details.scheduleDescription}<small>{details.schedule.timezone}</small></dd></div><div><dt>Next run</dt><dd>{when(details.next, timezone)}</dd></div>
             <div><dt>Consecutive failures</dt><dd>{details.failures}</dd></div>
             {#if details.tags.length}<div><dt>Tags</dt><dd>{details.tags.join(', ')}</dd></div>{/if}</dl>
           <div class="actions">
@@ -424,9 +431,9 @@
             <button disabled={!!jobActions[details.id]} class="danger" onclick={() => action(details!, 'delete')}>{#if jobActions[details.id] === 'delete'}<LoaderCircle class="spin" size={16}/>{:else}<Trash2 size={16}/>{/if} Delete</button>
           </div>
         </section>
-        {#if analytics}<Overview data={analytics} timezone={details.schedule.timezone} saveWriteMode={settings.saveWriteMode} compact/>{/if}
+        {#if analytics}<Overview data={analytics} {timezone} saveWriteMode={settings.saveWriteMode} compact/>{/if}
         <div class="section-heading"><h2>Execution history</h2><button class="icon refresh" aria-label="Refresh job history" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={17}/></button></div>
-        <Logs job={details.id} timezone={details.schedule.timezone} revision={logsVersion} refresh={logsRefresh}/>
+        <Logs job={details.id} {timezone} revision={logsVersion} refresh={logsRefresh}/>
       {:else if route === '/logs'}
         <header class="page-head"><h1>Logs</h1><button class="refresh" aria-label="Refresh logs" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={16}/><span>Refresh</span></button></header>
         {#key routeSearch}<Logs {timezone} revision={logsVersion} refresh={logsRefresh}/>{/key}
