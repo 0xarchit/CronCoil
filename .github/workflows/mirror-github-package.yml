@@ -1,0 +1,67 @@
+name: Mirror CronCoil to GitHub Packages
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: croncoil-github-packages
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    if: github.repository == '0xarchit/CronCoil' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version-file: .node-version
+          registry-url: https://npm.pkg.github.com
+          scope: '@0xarchit'
+          package-manager-cache: false
+      - name: Pack the public npm release under the GitHub scope
+        id: package
+        run: |
+          version="$(node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            const { name, version } = JSON.parse(readFileSync("cli/package.json", "utf8"));
+            if (name !== "croncoil" || !/^\d+\.\d+\.\d+$/.test(version)) throw new Error("Invalid release version");
+            process.stdout.write(version);
+          ')"
+          work="$(mktemp -d)"
+          npm pack "croncoil@$version" --registry=https://registry.npmjs.org --ignore-scripts --pack-destination "$work"
+          tar -xzf "$work/croncoil-$version.tgz" -C "$work"
+          node --input-type=module - "$work/package/package.json" "$version" <<'NODE'
+          import { readFileSync, writeFileSync } from 'node:fs';
+          const [, , path, version] = process.argv;
+          const manifest = JSON.parse(readFileSync(path, 'utf8'));
+          if (manifest.name !== 'croncoil' || manifest.version !== version) throw new Error('Unexpected npm package');
+          manifest.name = '@0xarchit/croncoil';
+          manifest.repository = { type: 'git', url: 'git+https://github.com/0xarchit/CronCoil.git', directory: 'cli' };
+          manifest.publishConfig = { registry: 'https://npm.pkg.github.com' };
+          writeFileSync(path, JSON.stringify(manifest, null, 2) + '\n');
+          NODE
+          test "$(node "$work/package/bin.mjs" --version)" = "$version"
+          npm pack "$work/package" --ignore-scripts --pack-destination "$work"
+          tarball="$work/0xarchit-croncoil-$version.tgz"
+          test -s "$tarball"
+          printf 'tarball=%s\nversion=%s\n' "$tarball" "$version" >> "$GITHUB_OUTPUT"
+      - name: Publish and verify the GitHub mirror
+        env:
+          NODE_AUTH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
+          TARBALL: ${{ steps.package.outputs.tarball }}
+          VERSION: ${{ steps.package.outputs.version }}
+        run: |
+          npm publish "$TARBALL" --registry=https://npm.pkg.github.com --access public --ignore-scripts
+          npm view "@0xarchit/croncoil@$VERSION" version --registry=https://npm.pkg.github.com
+          gh api /users/0xarchit/packages/npm/croncoil --jq '{url: .html_url, visibility, repository: .repository.full_name}'
