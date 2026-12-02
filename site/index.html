@@ -247,40 +247,17 @@
             <p class="eyebrow"><span></span> Installation</p>
             <h2 id="deploy-title">Run it on your account.</h2>
             <ol class="setup-steps">
-              <li><strong>Generate two secrets.</strong><p>Save the owner token for sign-in. Keep a backup of the encryption key for reading saved requests after a redeploy.</p></li>
-              <li><strong>Open Cloudflare setup.</strong><p>Connect your GitHub account and enter the two values as Worker secrets.</p></li>
-              <li><strong>Sign in and schedule a job.</strong><p>Open the Worker URL, approve a destination hostname in Settings, and create your first job.</p></li>
+              <li><strong>Run the deploy command.</strong><p>Sign in to Cloudflare when prompted, then choose your account and Worker name.</p></li>
+              <li><strong>Save your credentials.</strong><p>The CLI generates an owner token and encryption key. Keep a copy of both from the backup path it prints.</p></li>
+              <li><strong>Open your dashboard.</strong><p>Sign in with the owner token, approve a destination hostname in Settings, and schedule your first job.</p></li>
             </ol>
           </div>
           <div class="setup" aria-labelledby="setup-title">
-            <div class="setup-heading"><span class="setup-tag">LOCAL GENERATOR</span><svg aria-hidden="true" width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3.5" y="8" width="13" height="10" rx="2"/><path d="M6.5 8V5a3.5 3.5 0 017 0v3"/></svg></div>
-            <h3 id="setup-title">Set up your keys</h3>
-            <p class="setup-intro">Keys are generated in this tab. Copy them separately into Cloudflare.</p>
-            <button class="button primary" id="generate" type="button" disabled>Generate secrets</button>
-            <div class="secret-fields" id="secret-fields" hidden>
-              <div class="secret-row">
-                <label for="owner">CRONCOIL_OWNER_TOKEN</label>
-                <input id="owner" readonly type="password" autocomplete="off" spellcheck="false">
-                <button class="button field-button" type="button" data-copy="owner" aria-label="Copy owner token">Copy</button>
-              </div>
-              <div class="secret-row">
-                <label for="encryption">CRONCOIL_ENCRYPTION_KEY</label>
-                <input id="encryption" readonly type="password" autocomplete="off" spellcheck="false">
-                <button class="button field-button" type="button" data-copy="encryption" aria-label="Copy encryption key">Copy</button>
-              </div>
-              <div class="secret-tools">
-                <button class="text-button" id="toggle-secrets" type="button" aria-pressed="false">Show values</button>
-                <button class="text-button" id="download" type="button">Download .env</button>
-              </div>
-            </div>
-            <p class="feedback" id="secret-status" role="status" aria-live="polite"></p>
-            <div class="source" id="source">
-              <label for="repo">Public GitHub repository</label>
-              <input id="repo" type="url" autocomplete="off" spellcheck="false" placeholder="https://github.com/owner/croncoil" aria-describedby="source-hint">
-              <p id="source-hint">Use the URL of a published CronCoil repository.</p>
-            </div>
-            <a class="button deploy-button" id="cloudflare" aria-disabled="true" target="_blank" rel="noopener noreferrer">Deploy to Cloudflare <span aria-hidden="true">↗</span></a>
-            <noscript><p class="feedback">Enable JavaScript for the secrets generator and deployment link.</p></noscript>
+            <h3 id="setup-title">Deploy with the CLI</h3>
+            <p class="setup-intro">You’ll need Node.js 24 or later and a Cloudflare account with a <code>workers.dev</code> subdomain.</p>
+            <pre class="setup-command"><code id="deploy-command">npx croncoil@latest deploy</code></pre>
+            <button class="button primary" id="copy-command" type="button" hidden>Copy command</button>
+            <p class="feedback" id="command-status" role="status"></p>
           </div>
         </div>
       </section>

@@ -18,7 +18,12 @@ Set `CRONCOIL_CHROME` to an installed Chrome or Chromium executable to run the b
 
 ## Run the dashboard locally
 
-Copy `.dev.vars.example` to `.dev.vars`, enter development-only secrets from the [setup page](https://0xarchit.github.io/CronCoil/#deploy), and run `npm run dev`. Wrangler prints the local dashboard URL.
+Run this once to generate development-only secrets in `.dev.vars`. The first command preserves any existing file. Wrangler prints the local dashboard URL.
+
+```sh
+node -e "const {randomBytes}=require('node:crypto'); require('node:fs').writeFileSync('.dev.vars', 'CRONCOIL_OWNER_TOKEN='+randomBytes(32).toString('base64url')+'\nCRONCOIL_ENCRYPTION_KEY='+randomBytes(32).toString('base64')+'\n', {flag:'wx', mode:0o600})"
+npm run dev
+```
 
 For CLI development and release checks, see [CLI releases](CLI-RELEASE.md).
 
@@ -30,14 +35,14 @@ The static site lives in [`site/`](../site/), separately from the Worker dashboa
 node scripts/serve-site.mjs
 ```
 
-Open the localhost URL printed by the script. Check a desktop and mobile viewport, keyboard navigation, and reduced motion. Scroll through the run lifecycle in both directions and confirm the job marker and active station follow the page. Test the deployment helper with throwaway values. Keep asset URLs relative so the site also runs beneath a GitHub Pages project path.
+Open the localhost URL printed by the script. Check a desktop and mobile viewport, keyboard navigation, and reduced motion. Scroll through the run lifecycle in both directions and confirm the job marker and active station follow the page. Verify that **Copy command** copies the CLI deploy command. Keep asset URLs relative so the site also runs beneath a GitHub Pages project path.
 
 ## Prepare a first public release
 
 1. Confirm the project license and public repository URL. Review the staged source for ignored files and credentials before the first push. Include the example files and lockfiles. Exclude `.env`, `.dev.vars`, `.wrangler/`, generated bundles, and saved job data.
-2. Once the GitHub repository exists, enable **GitHub Actions** as its Pages source and run the [Pages workflow](workflows/pages.yml). It publishes the static site and supplies the repository URL used by the deploy helper. [Configuring the Pages publishing source](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site)
+2. Once the GitHub repository exists, enable **GitHub Actions** as its Pages source and run the [Pages workflow](workflows/pages.yml). [Configuring the Pages publishing source](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site)
 3. Confirm the [checks workflow](workflows/check.yml) passes and enable private vulnerability reporting.
-4. Before announcing the deploy button, use the published site with a fresh test Worker. Save two generated values, check that the link only includes the public repository URL, enter the values in Cloudflare, and wait for the build. Sign in, approve a controlled endpoint, schedule a one-time job, close the dashboard, and confirm the run in Logs. Verify the browser reload path after the first run.
+4. Test the published CLI deploy command with a fresh Worker and Cloudflare browser sign-in. Save the generated credentials, open the dashboard, approve a controlled endpoint, and schedule a one-time job. Close the dashboard, then reopen it and confirm the run result in Jobs.
 5. Keep the original encryption key when checking an upgrade. If the update includes SQL migrations, review the [CLI release and recovery checks](CLI-RELEASE.md#prepare-and-test-a-release) before testing rollback.
 
 ## Review a scheduler or storage change

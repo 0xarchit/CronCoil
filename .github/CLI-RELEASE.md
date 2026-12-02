@@ -28,7 +28,7 @@ Use a short future expiry and host the manifest at a separate HTTPS URL for cana
 
 Rehearse first install and a subsequent update on a disposable Worker before signing and promoting the stable manifest. Pass `--release-config FILE` to the packed CLI for each canary command. In particular, verify:
 
-- Wrangler login and Workers Builds trigger inspection. If Wrangler cannot read Builds, create a user-owned token in **My Profile → API Tokens** with **Workers CI Read** on the test account and pass it as `CRONCOIL_CLOUDFLARE_BUILDS_TOKEN`. The CLI uses it only to inspect Git links. Wrangler continues to handle Worker deployment.
+- Fresh deploy and update with Wrangler browser sign-in. Verify both operations using the same login and the default CLI commands.
 - Fresh-machine selection, re-created Worker identity rejection, version upload by explicit active version ID, real assets and secret inheritance, and the live dashboard.
 - Old job history, encrypted request credentials, proxy secrets, and pending scheduler work after upgrade and rollback. Cloudflare code rollback leaves SQLite state in place.
 - Direct updates from all supported source versions and a repeat update after a failed candidate. Use one operator per Worker. The CLI checks the active deployment before switching traffic, but Cloudflare can still receive writes from another client.
@@ -43,14 +43,14 @@ The workflow uses npm Trusted Publishing with GitHub OIDC. Configure the publish
 
 Open **Staged Packages** on npmjs.com and approve the staged version with 2FA. Verify the public npm version before activating the stable manifest. [npm staged publishing](https://docs.npmjs.com/staged-publishing/)
 
-Legacy Git-connected installs stay on their existing deployment flow. Keep the Worker name, SQLite Scheduler identity and encryption key when redeploying one. Use an isolated Cloudflare Preview with separate secrets for branch testing.
+Legacy Git-connected installs stay on their existing deployment flow. Keep the Worker name, SQLite Scheduler identity and encryption key when redeploying one. Use an isolated Cloudflare Preview with separate secrets for branch testing. Keep CLI-managed Workers separate from Git deployments so both systems cannot deploy to the same Worker.
 
 ## December 2, 2026 rehearsal
 
 - Packed CLI deployed release `0.2.0` to `croncoil-cli-test-3eb0f429`. Owner login, a scheduled job and its success log passed.
 - Live discovery encountered an unrelated Worker whose version had no bindings. The CLI now handles that response and checks Workers in small batches. Packed regression tests cover discovery and identity checks.
 - The live control plane accepted an inactive `0.2.1` upload using the packed CLI adapter. The candidate retained the Scheduler namespace, install identity and secret bindings.
-- Wrangler received HTTP 403 on the Workers Builds trigger lookup. With the scoped read token, fresh-state discovery and the packed CLI dry run passed.
+- In CLI `0.2.1`, Wrangler received HTTP 403 on the Workers Builds trigger lookup. That lookup has been removed from the CLI source.
 - Live `0.2.0 → 0.2.1 → 0.2.0 → 0.2.1` passed on the temporary Worker. Each transition preserved the Worker and installation identities, Scheduler namespace, owner login, job, and its original history. The saved job also ran successfully after each transition, confirmed through its run count with Save Write Mode enabled.
 
 ## HTTP proxy relay

@@ -66,22 +66,11 @@ h3 { font-size: 26px; letter-spacing: -.045em; margin-block: 7px 10px; font-weig
 .setup-steps li::before { content: '0' counter(steps); position: absolute; left: 0; color: var(--mint); font: 12px/22px var(--mono) }
 .setup-steps p { margin-top: 5px }
 .setup { padding: clamp(22px, 3vw, 42px); background: #101b1e; border: 1px solid #425a56; border-radius: 8px; min-width: 0 }
-.setup-heading { display: flex; justify-content: space-between; border-bottom: 1px solid var(--line); padding-bottom: 15px; margin-bottom: 23px; color: var(--mint) }
 .setup-intro { margin-bottom: 20px }
-.source, .secret-fields { margin-top: 22px }
-label { display: block; margin-bottom: 8px; font-size: 13px; font-weight: 600 }
-input { width: 100%; min-width: 0; background: #0c1517; color: var(--ink); padding: 12px; border-radius: 4px; border: 1px solid #516663; font: 13px/1.4 var(--mono) }
-input::placeholder { color: #93a6a3 }
-.secret-row { display: grid; grid-template-columns: 1fr auto; gap: 6px; margin-top: 14px }
-.secret-row label { grid-column: 1/-1; margin: 0; font: 12px/1.4 var(--mono) }
-.field-button { min-inline-size: 5.25rem; color: var(--ink); padding: 8px 12px; background: #263936 }
-.secret-tools { display: flex; gap: 18px; margin-top: 14px }
-.text-button { border: 0; background: transparent; padding: 3px 0; color: var(--mint); text-decoration: underline; text-underline-offset: 3px }
-.feedback, #source-hint { font-size: 13px; line-height: 1.5; color: var(--soft); margin-top: 8px }
+.setup-command { padding: 12px; overflow-x: auto; background: #0c1517; border: 1px solid #516663; border-radius: 4px; font: 14px/1.4 var(--mono) }
+.setup-command code { font: inherit }
+.feedback { font-size: 13px; line-height: 1.5; color: var(--soft); margin-top: 8px }
 .feedback:empty { display: none }
-.deploy-button { display: flex; margin-top: 23px; border-color: #668f80; color: var(--mint) }
-.deploy-button[href]:hover { background: #233733 }
-[aria-disabled=true], button:disabled { opacity: .62; cursor: default }
 .footer { min-height: 96px; flex-wrap: wrap; gap: 25px }
 .footer p, .footer > a:last-child { font-size: 13px; color: var(--soft) }
 .footer > a:last-child { margin-left: auto }
@@ -103,14 +92,11 @@ input::placeholder { color: #93a6a3 }
 }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto } }
 @media (prefers-reduced-motion: no-preference) {
-  .button, .nav-deploy, .text-button, input { transition: background-color .18s, color .18s, border-color .18s }
+  .button, .nav-deploy { transition: background-color .18s, color .18s, border-color .18s }
   .button span { transition: transform .18s }
-  .primary:hover span, .deploy-button[href]:hover span { transform: translate(2px,-2px) }
+  .primary:hover span { transform: translate(2px,-2px) }
   .quiet:hover span { transform: translateY(2px) }
 }
-.field-button:hover { background: #38534b }
-.text-button:hover { color: #d9fcef }
-input:focus { border-color: var(--mint) }
 @media (max-width: 380px) {
   .wrap { width: 91% }
   .masthead nav { gap: 10px }

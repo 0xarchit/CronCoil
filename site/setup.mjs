@@ -8,27 +8,3 @@ export function normalizeRepository(input) {
   if (!repository || repository === '.' || repository === '..') return null;
   return 'https://github.com/' + parts[1] + '/' + repository;
 }
-
-export function cloudflareDeployUrl(source) {
-  const repository = normalizeRepository(source);
-  if (!repository) return null;
-  const url = new URL('https://deploy.workers.cloudflare.com/');
-  url.searchParams.set('url', repository);
-  return url.href;
-}
-
-function secretBase64() {
-  const bytes = crypto.getRandomValues(new Uint8Array(32));
-  return btoa(String.fromCharCode(...bytes));
-}
-
-export function generateSecrets() {
-  return {
-    CRONCOIL_OWNER_TOKEN: secretBase64().replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, ''),
-    CRONCOIL_ENCRYPTION_KEY: secretBase64(),
-  };
-}
-
-export function dotenv(secrets) {
-  return Object.entries(secrets).map(([name, value]) => name + '=' + value).join('\n') + '\n';
-}

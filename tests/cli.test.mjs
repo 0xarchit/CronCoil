@@ -85,12 +85,10 @@ function fixture(opts = {}) {
         assert.equal(await part.text(), bundle.assets[0].content);
         return opts.assetFails ? error(500) : yes({ jwt: 'asset-completion' });
       }
-      assert.equal(init.headers.authorization, path.endsWith('/triggers') && opts.buildsToken
-        ? 'Bearer fixture-builds-token' : 'Bearer fixture-api-token');
+      assert.equal(init.headers.authorization, 'Bearer fixture-api-token');
       if (path === '/accounts') return yes([{ id: account, name: 'Personal' }, { id: other, name: 'Team' }]);
       const id = path.split('/')[2];
       if (/\/workers\/scripts$/.test(path)) return yes(workers.get(id));
-      if (path.endsWith('/triggers')) return opts.noPermission ? error(403) : yes(opts.linked ? [{}] : []);
       if (path.endsWith('/subdomain')) return yes({ enabled: true, subdomain: id === account ? 'personal' : 'team' });
       if (path.endsWith('/assets-upload-session')) {
         assetHashes.push(Object.values(JSON.parse(init.body).manifest)[0].hash);
@@ -164,9 +162,8 @@ test('packed deploy uses an empty account, journals credentials, and verifies a 
   await assert.rejects(run(deploy, mock.dependencies), /occupied/);
 });
 
-test('packed update stages assets and exact bindings, then reconciles a lost promotion reply', async () => {
-  const mock = fixture({ lostReply: true, buildsToken: true });
-  mock.dependencies.env.CRONCOIL_CLOUDFLARE_BUILDS_TOKEN = 'fixture-builds-token';
+test('packed update uses the sign-in credential, preserves bindings, and reconciles a lost promotion reply', async () => {
+  const mock = fixture({ lostReply: true });
   await run(update, mock.dependencies);
   assert.equal(mock.active(), candidate);
   assert.match(mock.lines.join('\n'), /candidate version while the current version stays live/);
@@ -174,6 +171,7 @@ test('packed update stages assets and exact bindings, then reconciles a lost pro
   assert.equal(mock.writes.length, 4);
   await run(update, mock.dependencies);
   assert.equal(mock.writes.length, 4);
+  assert.match(mock.lines.at(-2), /already on 0.3.0/);
 });
 
 test('offline CLI dry run skips workers with no bindings and refuses stale identity', async () => {
@@ -198,7 +196,6 @@ test('signatures, digests, pause and unsupported installations fail before write
     [{ envelope: signed({ ...manifest, paused: true }) }, /paused/],
     [{ envelope: signed({ ...manifest, minSource: '0.2.1' }) }, /does not support/],
     [{ badDigest: true }, /digest mismatch/],
-    [{ noPermission: true }, /HTTP 403.*CRONCOIL_CLOUDFLARE_BUILDS_TOKEN/], [{ linked: true }, /Workers Builds/],
     [{ split: true }, /split/], [{ unmanaged: true }, /managed/],
   ]) {
     const mock = fixture(options);

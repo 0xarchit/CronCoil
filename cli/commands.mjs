@@ -14,13 +14,13 @@ const repo = 'https://github.com/0xarchit/CronCoil';
 const links = 'Setup and troubleshooting: ' + repo + '#readme\nIf CronCoil helps you, star the repo: ' + repo;
 const help = [
   'CronCoil CLI',
-  '  npx croncoil deploy     Create a Worker in your Cloudflare account.',
-  '  npx croncoil update     Update one of your CronCoil Workers.',
-  '  npx croncoil update --dry-run  Review the target without changing it.',
+  '  npx croncoil@latest deploy     Create a Worker in your Cloudflare account.',
+  '  npx croncoil@latest update     Update a Worker installed by the CLI.',
+  '  npx croncoil@latest update --dry-run  Review the target without changing it.',
   '',
   'Use Node.js 24 and enable a workers.dev subdomain in Cloudflare.',
   'Wrangler opens Cloudflare sign-in when needed. Keep the credentials backup from deploy.',
-  'Update checks the Worker for Git-linked Builds. A user-owned Workers CI Read token can be set as CRONCOIL_CLOUDFLARE_BUILDS_TOKEN.',
+  'Manage the Worker through CronCoil CLI and keep it separate from Git deployments.',
   '',
   'Options:',
   '  --account ID                  Select a Cloudflare account ID.',
@@ -194,13 +194,12 @@ async function update(options, ctx) {
   if (!baseline?.managed || !installId.test(baseline.uuid)) throw new Error('This Worker is not a managed CronCoil CLI installation');
   checkBindings(baseline.bindings);
   requireKnownIdentity(await state.readRecord(account.id, worker.id), worker, baseline);
-  await api.assertUnlinked(account.id, worker);
-  const url = await api.dashboard(account.id, worker.id);
   if (compare(baseline.release, manifest.version) >= 0) {
     io.print(worker.id + ' is already on ' + baseline.release + '.');
     return;
   }
   if (compare(baseline.release, manifest.minSource) < 0) throw new Error('This release does not support updating from ' + baseline.release);
+  const url = await api.dashboard(account.id, worker.id);
   io.print(account.name + ' (' + account.id + ') / ' + worker.id + ' (' + worker.tag + ') / ' +
     baseline.release + ' → ' + manifest.version + ' / ' + url);
   if (options['dry-run']) {
@@ -236,7 +235,6 @@ async function update(options, ctx) {
       });
       if (previewStatus !== 'ready') throw new Error('Protected Version URL health check failed');
     }
-    await api.assertUnlinked(account.id, worker);
     await requireBaseline();
     await journal.saveRecord({ uuid: baseline.uuid, tag: worker.tag, url, previous: baseline.versionId, candidate });
     io.print('Candidate checks passed. Switching production traffic.');
@@ -286,7 +284,7 @@ export async function run(args, overrides = {}) {
   const manifest = await loadManifest(config, version, fetcher);
   io.print('Checking Cloudflare access and available accounts.');
   const token = await (overrides.authenticate ?? authenticate)(env, io.interactive && !options['dry-run']);
-  const api = cloudflare(token, fetcher, env.CRONCOIL_CLOUDFLARE_BUILDS_TOKEN || token);
+  const api = cloudflare(token, fetcher);
   const accounts = await api.accounts();
   const account = requested ? accounts.find(row => row.id === requested) :
     await choose(accounts, 'account', row => row.name + ' (' + row.id.slice(-8) + ')', io);

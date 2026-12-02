@@ -22,7 +22,7 @@ try {
   run('tar', ['-xf', join(root, packed.filename), '-C', root]);
   const packageDir = join(root, 'package');
   const help = run(process.execPath, [join(packageDir, 'bin.mjs'), '--help'], process.env, root);
-  if (!help.includes('npx croncoil deploy') || !help.includes('star the repo')) throw new Error('Packed CLI help is incomplete');
+  if (!help.includes('npx croncoil@latest deploy') || !help.includes('star the repo')) throw new Error('Packed CLI help is incomplete');
   console.log(run(process.execPath, ['--test', resolve('tests/cli.test.mjs')], {
     ...process.env, CRONCOIL_TEST_CLI_DIR: packageDir,
   }, root).trim());

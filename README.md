@@ -8,23 +8,15 @@ Use CronCoil to call a webhook on a schedule, check a health endpoint, or send a
 
 ## Get started
 
-### Deploy with the CLI
-
 You’ll need Node.js 24 or later and a Cloudflare account with a `workers.dev` subdomain. [Set up your Cloudflare subdomain](https://developers.cloudflare.com/workers/configuration/routing/workers-dev/#configure-workersdev)
 
 ```sh
-npx croncoil deploy
+npx croncoil@latest deploy
 ```
 
 1. Sign in to Cloudflare when prompted, select your account, and name your Worker.
 2. Open the credentials backup at the location printed by the CLI. Save the owner token and encryption key in your password manager.
 3. Open the dashboard URL printed by the CLI and sign in with the owner token.
-
-### Deploy from your browser
-
-1. Open the setup page and select **Generate secrets**. Save both values in your password manager. [Open the setup page](https://0xarchit.github.io/CronCoil/#deploy)
-2. Select **Deploy to Cloudflare**, connect your GitHub account, and paste the two values into the matching secret fields.
-3. Open the Worker URL and sign in with your owner token.
 
 ## Schedule your first job
 
@@ -42,21 +34,20 @@ npx croncoil deploy
 
 ## Update your installation
 
-For a Worker installed with `npx croncoil deploy`, run the update command and confirm the Cloudflare account, Worker name, and proposed version.
+For a Worker installed with the CLI, run the update command and confirm the Cloudflare account, Worker name, and proposed version.
 
 ```sh
 npx croncoil@latest update
 ```
 
-To inspect the target without deploying, run `npx croncoil@latest update --dry-run` from a Cloudflare session that is already signed in. Run `npx croncoil --help` to see available options.
+To inspect the target without deploying, run `npx croncoil@latest update --dry-run` from a Cloudflare session that is already signed in. If you know your Worker name, pass `--worker YOUR_WORKER_NAME` to select it directly. Run `npx croncoil@latest --help` to see available options.
 
-For a Worker installed through **Deploy to Cloudflare**, deploy changes through the GitHub repository connected to that Worker. Keep the same Worker and encryption key when redeploying.
+Use the CLI to manage this Worker. If you connect it to Git, future builds from that repository can overwrite the CLI deployment.
 
 ## Troubleshooting
 
 - **A job’s URL is blocked.** Check that its exact public HTTPS hostname is listed in **Settings → Approved destination hosts**.
 - **A successful run is missing from Logs.** Check its last result in **Jobs**. Save Write Mode keeps detailed failure logs by default.
-- **The CLI reports missing Workers Builds access.** Set `CRONCOIL_CLOUDFLARE_BUILDS_TOKEN` to a user-owned Cloudflare API token with **Workers CI Read** for the account you selected. This lets the CLI check whether the Worker is connected to GitHub. [Token setup](.github/CLI-RELEASE.md#prepare-and-test-a-release)
 
 ## Security and operations
 
