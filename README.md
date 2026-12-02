@@ -27,9 +27,7 @@ You can also schedule fixed or random intervals, use a cron expression, or selec
 
 ## Install and update with the CLI
 
-The CLI is in pre-release testing. **Deploy to Cloudflare** above is the available setup path today.
-
-Once the CLI is published, install Node.js 24 and enable your `workers.dev` address in Cloudflare. Then run:
+Install Node.js 24 and enable your `workers.dev` address in Cloudflare. Then run:
 
 ```sh
 npx croncoil deploy
