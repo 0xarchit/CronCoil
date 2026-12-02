@@ -45,8 +45,9 @@ Legacy Git-connected installs stay on their existing deployment flow. Keep the W
 
 - Packed CLI deployed release `0.2.0` to `croncoil-cli-test-3eb0f429`. Owner login, a scheduled job and its success log passed.
 - Live discovery encountered an unrelated Worker whose version had no bindings. The CLI now handles that response and checks Workers in small batches. Packed regression tests cover discovery and identity checks.
-- The live control plane accepted an inactive `0.2.1` upload using the packed CLI adapter. The candidate retained the Scheduler namespace, install identity and secret bindings. The temporary Worker still serves `0.2.0`.
-- Wrangler received HTTP 403 on the Workers Builds trigger lookup. Finish the packed CLI update, rollout verification, rollback and repeat update using the scoped read token above.
+- The live control plane accepted an inactive `0.2.1` upload using the packed CLI adapter. The candidate retained the Scheduler namespace, install identity and secret bindings.
+- Wrangler received HTTP 403 on the Workers Builds trigger lookup. With the scoped read token, fresh-state discovery and the packed CLI dry run passed.
+- Live `0.2.0 → 0.2.1 → 0.2.0 → 0.2.1` passed on the temporary Worker. Each transition preserved the Worker and installation identities, Scheduler namespace, owner login, job, and its original history. The saved job also ran successfully after each transition, confirmed through its run count with Save Write Mode enabled.
 
 ## HTTP proxy relay
 
