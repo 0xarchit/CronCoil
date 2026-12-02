@@ -2,14 +2,22 @@
   import { Activity, ArrowUpRight, CalendarClock, CheckCircle2, Clock3, Timer, TriangleAlert } from '@lucide/svelte';
   import { when } from './client';
   import type { Analytics } from './model';
-  let { data, timezone, saveWriteMode, compact = false }: {
-    data: Analytics; timezone: string; saveWriteMode: boolean; compact?: boolean;
+  let { data, timezone, saveWriteMode, now, retention, compact = false }: {
+    data: Analytics; timezone: string; saveWriteMode: boolean; now?: number; retention: number; compact?: boolean;
   } = $props();
 
   const count = new Intl.NumberFormat('en-IN').format;
   const shortCount = new Intl.NumberFormat('en-IN', { notation: 'compact', maximumFractionDigits: 1 }).format;
   const weekday = new Intl.DateTimeFormat('en-IN', { weekday: 'short', timeZone: 'UTC' });
   const dateLabel = new Intl.DateTimeFormat('en-IN', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+  const relative = new Intl.RelativeTimeFormat('en', { numeric: 'always' });
+  function startsIn(next: number, from: number) {
+    const minutes = Math.ceil((next - from) / 60000);
+    if (minutes <= 0) return 'Due';
+    if (minutes < 60) return relative.format(minutes, 'minute');
+    if (minutes < 1440) return relative.format(Math.floor(minutes / 60), 'hour');
+    return relative.format(Math.floor(minutes / 1440), 'day');
+  }
   let selectedDate = $state<string>();
   let selected = $derived(data.activity.find(day => day.day === selectedDate) ?? data.activity.at(-1));
   let total = $derived(data.success + data.failures);
@@ -19,15 +27,15 @@
 
 <div class="stats" class:compact>
   {#if !compact}
-    <section class="panel stat"><h2><span class="metric-icon"><CalendarClock size={17}/></span> Scheduled jobs</h2>
+    <section class="panel stat"><h2><span class="metric-icon"><CalendarClock size={17}/></span> <a href="/jobs">Scheduled jobs</a></h2>
       <strong>{count(data.total)}</strong><p>{count(data.active)} active <span aria-hidden="true">·</span> {count(data.paused)} paused</p>
     </section>
   {/if}
   <section class="panel stat"><h2><span class="metric-icon"><Activity size={17}/></span> Executions</h2>
-    <strong>{count(total)}</strong><p>{count(data.success)} succeeded <span aria-hidden="true">·</span> {count(data.failures)} failed</p>
+    <strong>{count(total)}</strong><p>{count(data.success)} succeeded <span aria-hidden="true">·</span> {count(data.failures)} unsuccessful</p>
   </section>
   <section class="panel stat"><h2><span class="metric-icon"><CheckCircle2 size={17}/></span> Run success rate</h2>
-    <strong>{total ? (100 * data.success / total).toFixed(1) + '%' : '—'}</strong><p>{total ? 'Observed runs · 7 UTC days' : 'No completed runs this week'}</p>
+    <strong>{total ? (100 * data.success / total).toFixed(1) + '%' : '—'}</strong><p>{total ? count(data.success) + ' of ' + count(total) + ' runs · 7 UTC days' : 'No runs yet in this period'}</p>
   </section>
   <section class="panel stat"><h2><span class="metric-icon"><Timer size={17}/></span> Recorded latency</h2>
     <strong>{data.latency == null ? '—' : count(Math.round(data.latency))}{#if data.latency != null}<span class="stat-unit">ms</span>{/if}</strong>
@@ -36,19 +44,35 @@
 </div>
 
 <div class:overview-grid={!compact}>
+  {#if !compact}
+    <section class="panel section attention-panel">
+      <div class="section-heading"><div><h2>Recent failures</h2><p class="help">Retained attempts</p></div><a class="subtle-link" href="/logs?outcome=failure">View logs <ArrowUpRight size={14}/></a></div>
+      {#if !data.recent.length}
+        <div class="empty attention-empty"><span class="empty-icon"><CheckCircle2 size={22}/></span><p>No failed attempts recorded.</p></div>
+      {:else}
+        <ul class="plain-list failure-list">{#each data.recent as attempt (attempt.id)}
+          <li><a class="failure-item" href={'/logs?' + new URLSearchParams({ job: attempt.job_id, outcome: attempt.outcome, attempt: attempt.id })}>
+            <span class="failure-icon"><TriangleAlert size={16}/></span>
+            <div><strong>{attempt.job_name}</strong><small>{attempt.error ?? attempt.outcome}</small>
+              <time class="run-time" datetime={new Date(attempt.started).toISOString()}>{when(attempt.started, timezone)}</time></div></a>
+          </li>
+        {/each}</ul>
+      {/if}
+    </section>
+  {/if}
   <section class="panel section activity-panel">
     <div class="section-heading activity-head">
-      <div><h2>Execution activity</h2><p class="help">Last 7 UTC days</p></div>
-      {#if total}<div class="legend"><span><i class="good-bar"></i>Success</span><span><i class="fail-bar"></i>Failure</span></div>{/if}
+      <div><h2>Execution activity</h2><p class="help">Last 7 UTC days{#if retention < 7} · {retention}-day retention{/if}</p></div>
+      {#if total}<div class="legend"><span><i class="good-bar"></i>Success</span><span><i class="fail-bar"></i>Unsuccessful</span></div>{/if}
     </div>
     {#if total}
-      <div class="chart" role="group" aria-label="Daily successful and failed runs">
+      <div class="chart" role="group" aria-label="Daily successful and unsuccessful runs">
         <div class="chart-axis" aria-hidden="true">{#each ticks as value}<span>{shortCount(value)}</span>{/each}</div>
         <div class="chart-plot">
           <div class="chart-grid" aria-hidden="true">{#each ticks as _}<i></i>{/each}</div>
           {#each data.activity as day (day.day)}
             <button type="button" class="chart-day" aria-pressed={day.day === selected?.day}
-              aria-label={dateLabel.format(new Date(day.day)) + ', ' + count(day.success) + ' successful, ' + count(day.failures) + ' failed'}
+              aria-label={dateLabel.format(new Date(day.day)) + ', ' + count(day.success) + ' successful, ' + count(day.failures) + ' unsuccessful'}
               onclick={() => selectedDate = day.day}>
               <span class="bar-track" aria-hidden="true">
                 {#if day.failures}<span class="bar fail-bar" style:height={day.failures / scale * 100 + '%'}></span>{/if}
@@ -62,28 +86,13 @@
       {#if selected}
         <div class="chart-summary" aria-live="polite">
           <strong>{dateLabel.format(new Date(selected.day))}</strong>
-          <span>{count(selected.success)} successful</span><span>{count(selected.failures)} failed</span>
+          <span>{count(selected.success)} successful</span><span>{count(selected.failures)} unsuccessful</span>
         </div>
       {/if}
     {:else}
       <div class="empty chart-empty"><span class="empty-icon"><Activity size={22}/></span><p>Execution activity appears after your first run.</p></div>
     {/if}
   </section>
-  {#if !compact}
-    <section class="panel section attention-panel">
-      <div class="section-heading"><div><h2>Recent failures</h2><p class="help">Retained attempts</p></div><a class="subtle-link" href="/logs?outcome=failure">View logs <ArrowUpRight size={14}/></a></div>
-      {#if !data.recent.length}
-        <div class="empty attention-empty"><span class="empty-icon"><CheckCircle2 size={22}/></span><p>No failed attempts recorded.</p></div>
-      {:else}
-        <ul class="plain-list failure-list">{#each data.recent as attempt (attempt.id)}
-          <li><div class="failure-item"><span class="failure-icon"><TriangleAlert size={16}/></span>
-            <div><strong>{attempt.job_name}</strong><small>{attempt.error ?? attempt.outcome}</small>
-              <time class="run-time" datetime={new Date(attempt.started).toISOString()}>{when(attempt.started, timezone)}</time></div></div>
-          </li>
-        {/each}</ul>
-      {/if}
-    </section>
-  {/if}
 </div>
 {#if !compact}
   <section class="panel section upcoming-panel">
@@ -91,7 +100,8 @@
     {#if !data.upcoming.length}<p class="help compact-empty">No upcoming runs.</p>{/if}
     <ul class="plain-list run-list">{#each data.upcoming as job (job.id)}
       <li><a class="run-title" href={'/jobs/' + job.id}><Clock3 size={15}/><span>{job.name}</span></a>
-        <time class="run-time" datetime={new Date(job.next).toISOString()}>{when(job.next, timezone)}</time></li>
+        <div class="run-time"><time datetime={new Date(job.next).toISOString()}>{when(job.next, timezone)}</time>
+          {#if now}<small>{startsIn(job.next, now)}</small>{/if}</div></li>
     {/each}</ul>
   </section>
 {/if}

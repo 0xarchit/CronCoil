@@ -6,8 +6,8 @@
   import PageSkeleton from './PageSkeleton.svelte';
 
   type Filters = { job?: string; q: string; outcome: string };
-  let { timezone, job, initialOutcome = '', revision, refresh }: {
-    timezone: string; job?: string; initialOutcome?: string; revision: number; refresh: number;
+  let { timezone, job, initialOutcome = '', initialAttempt, standalone = false, revision, refresh }: {
+    timezone: string; job?: string; initialOutcome?: string; initialAttempt?: string; standalone?: boolean; revision: number; refresh: number;
   } = $props();
   let data = $state<{ rows: Attempt[]; next: string | null }>({ rows: [], next: null });
   let q = $state('');
@@ -17,7 +17,7 @@
   let issue = $state('');
   let stale = $state(false);
   let hasSnapshot = $state(false);
-  let selected = $state<string>();
+  let selected = $state(untrack(() => initialAttempt));
   let request: AbortController | undefined;
   let previousFilters: Filters | undefined;
   let retryCursor: string | null = null;
@@ -89,6 +89,7 @@
       <option value="">All outcomes</option><option value="success">Success</option><option value="failure">Failure</option>
       <option value="interrupted">Interrupted</option><option value="running">Running</option>
     </select>
+    {#if job && standalone}<a class="button" href={outcome ? '/logs?outcome=' + outcome : '/logs'}>All jobs</a>{/if}
     {#if loading && hasSnapshot && !loadingMore}
       <span class="toolbar-count toolbar-progress" role="status"><LoaderCircle class="spin" size={14}/> Updating…</span>
     {/if}

@@ -16,6 +16,9 @@
   const path = () => location.pathname.replace(/\/+$/, '') || '/';
 
   const pageLabels: Record<string, string> = { '/': 'Overview', '/monitors': 'Monitors', '/jobs': 'Jobs', '/logs': 'Logs', '/settings': 'Settings' };
+  const scheduleStates: Record<Job['state'], string> = {
+    active: 'Active', paused: 'Paused', completed: 'Completed', expired: 'Expired', blocked: 'Blocked',
+  };
   const dataPage = (page: string) => page === '/monitors' ? '/jobs' : page;
   function savedSidebar() {
     try { return localStorage.getItem('croncoil-sidebar') === 'collapsed'; } catch { return false; }
@@ -43,6 +46,7 @@
   let targets = $state<Notification[]>([]);
   let search = $state('');
   let filter = $state('');
+  let resultFilter = $state('');
   let sort = $state('next');
   let logsVersion = $state(0);
   let logsRefresh = $state(0);
@@ -69,7 +73,8 @@
   let timezone = $derived(settings.timezone);
   let query = $derived(search.trim().toLowerCase());
   let listed = $derived(monitors ? jobs.filter(job => job.tags.some(tag => tag.toLowerCase() === 'monitor')) : jobs);
-  let shown = $derived(listed.filter(job => (!filter || filter === job.state) && (!query ||
+  let shown = $derived(listed.filter(job => (!filter || filter === job.state) &&
+    (!resultFilter || resultFilter === (job.last ?? 'unrecorded')) && (!query ||
     [job.name, job.description, ...job.tags, job.request.origin].some(part => part.toLowerCase().includes(query))))
     .sort((a, b) => sort === 'name' ? a.name.localeCompare(b.name) : (a.next ?? Infinity) - (b.next ?? Infinity)));
 
@@ -95,6 +100,9 @@
   function syncRoute(scrollToTop = false) {
     route = path();
     routeSearch = location.search;
+    if (dataPage(route) === '/jobs') {
+      search = filter = resultFilter = '';
+    }
     mobileOpen = false;
     issue = '';
     info = '';
@@ -366,21 +374,23 @@
           <div class="actions"><button class="icon refresh" aria-label="Refresh overview" title="Refresh overview" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={16}/></button>
             <a class="button" href="/jobs/new?type=monitor"><Activity size={16}/> New monitor</a>
             <a class="button primary" href="/jobs/new"><Plus size={17}/> New job</a></div></header>
-        {#if analytics}<Overview data={analytics} {timezone} saveWriteMode={settings.saveWriteMode}/>{/if}
+        {#if analytics}<Overview data={analytics} {timezone} now={loadedAt['/'] || Date.now()} retention={settings.retention} saveWriteMode={settings.saveWriteMode}/>{/if}
       {:else if dataPage(route) === '/jobs'}
         <header class="page-head dashboard-head"><div><h1>{pageLabel}</h1>{#if monitors}<p>Track endpoint availability and scheduled health checks.</p>{/if}</div>
           <div class="actions"><button class="icon refresh" aria-label={monitors ? 'Refresh monitors' : 'Refresh jobs'} title="Refresh" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={16}/></button>
             <a class="button primary" href={monitors ? '/jobs/new?type=monitor' : '/jobs/new'}><Plus size={17}/> {monitors ? 'New monitor' : 'New job'}</a></div></header>
         <section class="panel table-panel">
           <div class="toolbar"><label class="search"><Search size={16}/><input aria-label={monitors ? 'Search monitors' : 'Search jobs'} type="search" bind:value={search} placeholder={monitors ? 'Search monitors' : 'Search jobs'}/></label>
-            <select aria-label="Filter by status" bind:value={filter}><option value="">All statuses</option><option value="active">Active</option><option value="paused">Paused</option><option value="completed">Completed</option><option value="expired">Expired</option><option value="blocked">Blocked by minimum interval</option></select>
+            <select aria-label="Filter by schedule state" bind:value={filter}><option value="">All schedules</option>{#each Object.entries(scheduleStates) as [state, label]}<option value={state}>{label}</option>{/each}</select>
+            <select aria-label="Filter by last result" bind:value={resultFilter}><option value="">All results</option><option value="success">Success</option>
+              <option value="failure">Failure</option><option value="interrupted">Interrupted</option><option value="unrecorded">No result</option></select>
             <select aria-label="Sort jobs" bind:value={sort}><option value="next">Next run</option><option value="name">Name</option></select>
             <span class="toolbar-count" aria-live="polite">{shown.length === listed.length ? listed.length : shown.length + ' of ' + listed.length} {monitors ? listed.length === 1 ? 'monitor' : 'monitors' : listed.length === 1 ? 'job' : 'jobs'}</span>
           </div>
           {#if !shown.length}
             <div class="empty"><span class="empty-icon">{#if monitors}<Activity size={23}/>{:else}<CalendarClock size={23}/>{/if}</span>
               <h2>{listed.length ? monitors ? 'No matching monitors' : 'No matching jobs' : monitors ? 'No monitors yet' : 'No jobs yet'}</h2>
-              {#if listed.length}<button onclick={() => { search = ''; filter = ''; }}>Clear filters</button>
+              {#if listed.length}<button onclick={() => { search = filter = resultFilter = ''; }}>Clear filters</button>
               {:else if monitors}<a class="button" href="/jobs/new?type=monitor"><Plus size={16}/> Create your first monitor</a>
               {:else}<a class="button" href="/jobs/new"><Plus size={16}/> Create your first job</a>{/if}
             </div>
@@ -393,15 +403,16 @@
               <tbody role="rowgroup">{#each shown as job (job.id)}
                 <tr role="row">
                   <td class="job-identity" role="cell"><a class="row-link" href={'/jobs/' + job.id}>{job.name}</a>
-                    <small class="job-summary"><span class="method">{job.request.method}</span><span>{monitors ? job.request.origin : job.scheduleDescription}</span></small>
+                    <small class="job-summary"><span class="method">{job.request.method}</span><span title={monitors ? job.request.origin : job.scheduleDescription}>{monitors ? job.request.origin : job.scheduleDescription}</span></small>
                   </td>
-                  <td class="job-state" role="cell"><span class={'badge ' + job.state}>{job.state === 'blocked' ? 'Blocked by minimum interval' : job.state}</span></td>
+                  <td class="job-state" role="cell"><span class={'badge ' + job.state} title={job.state === 'blocked' ? 'Blocked by the minimum interval setting' : undefined}>{scheduleStates[job.state]}</span></td>
                   <td class="job-next" role="cell"><span class="mobile-label" aria-hidden="true">{monitors ? 'Next check' : 'Next run'}</span>{when(job.next, timezone)}</td>
                   <td class="job-result" role="cell"><span class="mobile-label" aria-hidden="true">Last result</span>
                     {#if job.last}<span class={'badge ' + job.last}>{job.last}</span>{:else}<small>Awaiting first run</small>{/if}
                     {#if monitors && job.failures}<small>{job.failures} consecutive {job.failures === 1 ? 'failure' : 'failures'}</small>{/if}
                   </td>
                   <td class="job-actions" role="cell"><div class="actions">
+                    <a class="button icon" href={'/jobs/' + job.id + '/edit'} aria-label={'Edit ' + job.name} title="Edit"><Pencil size={15}/></a>
                     <button disabled={!!jobActions[job.id]} class="icon" aria-label={'Run ' + job.name + ' now'} title="Run now" onclick={() => action(job, 'run')}>{#if jobActions[job.id] === 'run'}<LoaderCircle class="spin" size={15}/>{:else}<Zap size={15}/>{/if}</button>
                     {#if job.state === 'active' || job.state === 'paused' || job.state === 'blocked'}
                       <button disabled={!!jobActions[job.id]} class="icon" title={job.enabled ? 'Pause' : 'Resume'} aria-label={(job.enabled ? 'Pause ' : 'Resume ') + job.name} onclick={() => action(job, job.enabled ? 'pause' : 'resume')}>
@@ -417,10 +428,12 @@
             <a class="button primary" href={'/jobs/' + details.id + '/edit'}><Pencil size={16}/> Edit</a></div></header>
         <section class="panel section">
           <div class="section-heading"><h2>Configuration</h2><span class={'badge ' + details.state}>{details.state === 'blocked' ? 'Blocked by minimum interval' : details.state}</span></div>
-          <dl class="details"><div><dt>Request</dt><dd class="mono">{details.request.method} · {details.request.origin}</dd></div>
+          <dl class="details"><div><dt>Last result</dt><dd>{#if details.last}<span class={'badge ' + details.last}>{details.last}</span>{:else}Awaiting first run{/if}</dd></div>
+            <div><dt>Next run</dt><dd>{when(details.next, timezone)}</dd></div>
+            <div><dt>Request</dt><dd class="mono">{details.request.method} · {details.request.origin}</dd></div>
             {#if details.request.wakeCheck}<div><dt>Readiness</dt><dd>{details.request.wakeCheck === 'text' ? 'Response contains saved text' : 'Health endpoint returns 2xx'}</dd></div>{/if}
             <div><dt>Notifications</dt><dd>{details.notificationMode === 'custom' ? 'Custom policy' : details.notificationMode === 'off' ? 'Off' : 'Uses defaults'}</dd></div>
-            <div><dt>Schedule</dt><dd>{details.scheduleDescription}<small>{details.schedule.timezone}</small></dd></div><div><dt>Next run</dt><dd>{when(details.next, timezone)}</dd></div>
+            <div><dt>Schedule</dt><dd>{details.scheduleDescription}<small>{details.schedule.timezone}</small></dd></div>
             <div><dt>Consecutive failures</dt><dd>{details.failures}</dd></div>
             {#if details.tags.length}<div><dt>Tags</dt><dd>{details.tags.join(', ')}</dd></div>{/if}</dl>
           <div class="actions">
@@ -431,12 +444,16 @@
             <button disabled={!!jobActions[details.id]} class="danger" onclick={() => action(details!, 'delete')}>{#if jobActions[details.id] === 'delete'}<LoaderCircle class="spin" size={16}/>{:else}<Trash2 size={16}/>{/if} Delete</button>
           </div>
         </section>
-        {#if analytics}<Overview data={analytics} {timezone} saveWriteMode={settings.saveWriteMode} compact/>{/if}
+        {#if analytics}<Overview data={analytics} {timezone} retention={settings.retention} saveWriteMode={settings.saveWriteMode} compact/>{/if}
         <div class="section-heading"><h2>Execution history</h2><button class="icon refresh" aria-label="Refresh job history" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={17}/></button></div>
         <Logs job={details.id} {timezone} revision={logsVersion} refresh={logsRefresh}/>
       {:else if route === '/logs'}
         <header class="page-head"><h1>Logs</h1><button class="refresh" aria-label="Refresh logs" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={16}/><span>Refresh</span></button></header>
-        {#key routeSearch}<Logs {timezone} revision={logsVersion} refresh={logsRefresh}/>{/key}
+        {#key routeSearch}
+          {@const params = new URLSearchParams(routeSearch)}
+          <Logs {timezone} job={params.get('job') || undefined} initialOutcome={params.get('outcome') ?? ''}
+            initialAttempt={params.get('attempt') || undefined} standalone revision={logsVersion} refresh={logsRefresh}/>
+        {/key}
       {:else if route === '/settings'}
         <header class="page-head"><h1>Settings</h1><button class="refresh icon" aria-label="Refresh settings" title="Refresh settings" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={16}/></button></header>
         {#if '/settings' in loadedAt}

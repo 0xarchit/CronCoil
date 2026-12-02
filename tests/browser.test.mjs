@@ -47,6 +47,10 @@ test('the visible Jobs page refreshes after a scheduled run', { skip: !executabl
   await eventually(async () => (await api('jobs/' + job.id)).result.last === 'success');
   await page.clock.runFor(31_000);
   await row.getByText('success', { exact: true }).waitFor({ timeout: 3000 });
+  await page.getByRole('combobox', { name: 'Filter by last result' }).selectOption('failure');
+  await page.getByRole('heading', { name: 'No matching jobs' }).waitFor();
+  await page.getByRole('button', { name: 'Clear filters' }).click();
+  await row.getByRole('link', { name: 'Edit Refresh fixture' }).waitFor();
 });
 
 test('production dashboard schedules an India-time job that executes with the browser closed',

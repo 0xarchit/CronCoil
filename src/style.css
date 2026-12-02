@@ -88,7 +88,8 @@ button svg, .button svg, a svg, label svg { flex: none; }
 .primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
 .icon { padding-inline: .56rem; min-width: 2.5rem; }
 .danger { color: var(--negative); }
-.mono, pre, .run-time, .chart-axis, .method, .job-next, .log-start { font-family: ui-monospace, Consolas, monospace; }
+.mono, pre, .method { font-family: ui-monospace, Consolas, monospace; }
+.run-time, .chart-axis { font-variant-numeric: tabular-nums; }
 .mono, pre { overflow-wrap: anywhere; }
 input, textarea, select {
   color: var(--text);
@@ -235,7 +236,9 @@ form > button { justify-self: start; }
 .stat-unit { margin-inline-start: .2em; font-size: .55em; color: var(--muted); letter-spacing: 0; }
 .stat p { margin-top: .32rem; font-size: .77rem; color: var(--muted); }
 .stat p span { opacity: .7; }
-.overview-grid { display: grid; gap: 1.15rem; grid-template-columns: minmax(0, 1.95fr) minmax(14.5rem, 1fr); }
+.stat h2 a { color: inherit; }
+.stat a:hover { color: var(--accent); }
+.overview-grid { display: grid; gap: 1.15rem; grid-template-columns: minmax(14.5rem, 1fr) minmax(0, 1.95fr); }
 .overview-grid > section { align-content: start; }
 .activity-head { align-items: flex-start; }
 .activity-head p { margin-top: .16rem; }
@@ -258,6 +261,9 @@ form > button { justify-self: start; }
 .chart-summary strong { color: var(--text); }
 .attention-empty { min-height: 9rem; border: 1px dashed var(--border); border-radius: var(--control-radius); }
 .failure-item .run-time { display: block; margin-top: .25rem; text-align: left; }
+.failure-item { color: var(--text); }
+.failure-item:hover { color: var(--accent); text-decoration: none; }
+.failure-item:hover strong { text-decoration: underline; }
 .plain-list { list-style: none; padding: 0; }
 .plain-list li { display: flex; justify-content: space-between; align-items: center; gap: .75rem; padding: .65rem 0; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
 .plain-list li:first-child { padding-top: .15rem; }
@@ -477,6 +483,7 @@ summary { cursor: pointer; font-weight: 650; }
   .toolbar { padding: .7rem .82rem; }
   .toolbar select { max-width: 48%; }
   .toolbar-count { margin-left: 0; }
+  .job-actions .actions { display: grid; grid-template-columns: repeat(2, 2.75rem); justify-items: center; }
   .run-time { max-width: 8.5rem; }
   .form-actions { bottom: max(.42rem, env(safe-area-inset-bottom)); }
   .editor-nav { gap: .3rem; }
