@@ -1,4 +1,4 @@
-name: Publish CronCoil CLI
+name: Stage CronCoil CLI on npm
 
 on:
   workflow_dispatch:
@@ -26,6 +26,8 @@ jobs:
         with:
           node-version-file: .node-version
           registry-url: https://registry.npmjs.org
+      - name: Install npm with staged publishing support
+        run: npm install --global npm@12.0.1 --ignore-scripts
       - name: Read package version
         id: package
         run: |
@@ -45,8 +47,8 @@ jobs:
           name: croncoil-npm-tarball
           path: .wrangler/cli-release/*.tgz
           if-no-files-found: error
-      - name: Publish the verified tarball
+      - name: Stage the verified tarball for npm approval
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPMJS_ACCESS_TOKEN }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           RELEASE_VERSION: ${{ steps.package.outputs.version }}
-        run: npm publish ".wrangler/cli-release/croncoil-$RELEASE_VERSION.tgz" --access public --tag latest --ignore-scripts
+        run: npm stage publish ".wrangler/cli-release/croncoil-$RELEASE_VERSION.tgz" --access public --tag latest --ignore-scripts

@@ -37,7 +37,9 @@ Version URL testing is optional. Enable and protect Version URLs on the canary b
 
 The packaged public key trusts `releases/stable.json` on the repository’s main branch. The bootstrap manifest is signed and paused. For activation, sign a manifest that points to the tested bundle under `releases/bundles/` at an immutable Git commit URL. Verify its download and SHA-256 before replacing the paused manifest. Retain that commit in the release history.
 
-After the rehearsal passes and the maintainer approves the release, run [Publish CronCoil CLI](workflows/publish-npm.yml) on `main`. The workflow reads the version from `cli/package.json`, packs and tests the tarball, saves it as an artifact, and publishes those bytes. For token-based publishing, set `NPMJS_ACCESS_TOKEN` in the main-only `npm-release` GitHub environment before dispatch, then remove the temporary secret after verification. Activate the stable manifest after verifying the public package.
+After the rehearsal passes and the maintainer approves the release, run [Stage CronCoil CLI on npm](workflows/publish-npm.yml) on `main`. The workflow reads the version from `cli/package.json`, packs and tests the tarball, saves it as an artifact, and submits those bytes to npm staging. Set the GitHub `NPM_TOKEN` secret with package staging access. The workflow runs in the main-only `npm-release` environment.
+
+Open **Staged Packages** on npmjs.com and approve the staged version with 2FA. Verify the public npm version before activating the stable manifest. [npm staged publishing](https://docs.npmjs.com/staged-publishing/)
 
 Legacy Git-connected installs stay on their existing deployment flow. Keep the Worker name, SQLite Scheduler identity and encryption key when redeploying one. Use an isolated Cloudflare Preview with separate secrets for branch testing.
 
