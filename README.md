@@ -20,9 +20,21 @@ npx croncoil@latest deploy
 
 ## Schedule your first job
 
-1. Find a public HTTPS endpoint you control, such as `https://api.example.com/health`. In **Settings → Approved destination hosts**, add its exact hostname, such as `api.example.com`, and save.
+1. Find a public HTTPS endpoint you control, such as `https://api.example.com/health`. In **Settings → Destination security**, add its exact hostname under **Approved destination hosts** and save.
 2. Go to **Jobs → New job**. Enter the endpoint URL, choose **One-time run**, and schedule it a few minutes ahead.
 3. Save the job and check its last result in **Jobs** after it runs. Use **Run now** on a saved job to test it immediately.
+
+To check an endpoint regularly, use **Monitors → New monitor** and choose an interval. Open the saved monitor and select **Show history** to see recent check results. **Show timing charts** opens the durations and scheduled start delays that CronCoil retained.
+
+### Send data with a job
+
+For a scheduled webhook, choose **POST** in the job editor, select **JSON** under **Body format**, and enter a payload your endpoint accepts.
+
+```json
+{"event":"inventory.sync","source":"croncoil"}
+```
+
+You can also send plain text or URL-encoded form data. The editor shows how much of the 24,000 UTF-16 code unit limit you’ve used. Most characters use one unit. Press **Run now** after saving and confirm that the target received the request.
 
 ## Features
 
@@ -45,10 +57,10 @@ Type your Worker name to select it directly, or press Enter to find CronCoil Wor
 The CLI uses the Latest Worker release from GitHub by default. To choose a published version, add `--release VERSION` to `deploy` or `update`.
 
 ```sh
-npx croncoil@latest update --release 0.2.3
+npx croncoil@latest update --worker YOUR_WORKER_NAME --release VERSION
 ```
 
-The CLI displays the latest Worker version alongside your selection and checks whether your installed version can update directly to it. [Worker releases](https://github.com/0xarchit/CronCoil/releases)
+Replace `VERSION` with a published version number. The CLI displays the latest Worker version alongside your selection and checks whether your installed version can update directly to it. [Worker releases](https://github.com/0xarchit/CronCoil/releases)
 
 To inspect the target without deploying, run `npx croncoil@latest update --dry-run` from a Cloudflare session that is already signed in. Run `npx croncoil@latest --help` to see available options.
 
@@ -56,8 +68,8 @@ Use the CLI to manage this Worker. If you connect it to Git, future builds from 
 
 ## Troubleshooting
 
-- **A job’s URL is blocked.** Check that its exact public HTTPS hostname is listed in **Settings → Approved destination hosts**.
-- **A successful run is missing from Logs.** Check its last result in **Jobs**. Save Write Mode keeps detailed failure logs by default.
+- **A job’s URL is blocked.** Check that its exact public HTTPS hostname is approved in **Settings → Destination security**.
+- **A successful run is missing from Logs.** Open the job and select **Show history**. Save Write Mode keeps run outcomes and detailed failure logs.
 
 ## Security and operations
 

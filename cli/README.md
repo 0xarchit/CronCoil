@@ -23,7 +23,7 @@ npx croncoil@latest update --worker croncoil --dry-run
 npx croncoil@latest update --worker croncoil --release VERSION
 ```
 
-Replace `croncoil` with your Worker name and `VERSION` with a published Worker release such as `0.2.2`. Both commands use the latest release from GitHub by default.
+Replace `croncoil` with your Worker name and `VERSION` with a published Worker release such as `0.2.2`. Omit `--release` to select the latest Worker release from GitHub.
 
 ## Help
 
