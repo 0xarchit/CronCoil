@@ -7,6 +7,7 @@ const directory = process.env.CRONCOIL_TEST_CLI_DIR ?? new URL('../cli/', import
 const moduleUrl = name => typeof directory === 'string' ? pathToFileURL(resolve(directory, name)) : new URL(name, directory);
 const { run } = await import(moduleUrl('commands.mjs'));
 const { digest } = await import(moduleUrl('release.mjs'));
+const { stageOutput } = await import(moduleUrl('terminal.mjs'));
 const account = 'a'.repeat(32), other = 'b'.repeat(32);
 const uuid = '878dd444-b203-4f32-bef1-033ac3abbcab';
 const candidate = '7f9de777-e211-49d4-a649-ea59d2c060a1';
@@ -220,10 +221,14 @@ test('offline CLI dry run skips workers with no bindings and refuses stale ident
   const answers = ['1', '', '2'];
   mock.dependencies.io.interactive = true;
   mock.dependencies.io.ask = async () => answers.shift();
+  const progress = [];
+  mock.dependencies.io.stage = (label, operation) => operation(line => progress.push(line));
   await run(['update', '--dry-run'], mock.dependencies);
   assert.deepEqual(answers, []);
-  assert.match(mock.lines.join('\n'), /Looking for CronCoil installations among 3 Workers/);
-  assert.match(mock.lines.join('\n'), /croncoil-test \(tag-test\).*personal\.workers\.dev/);
+  assert.deepEqual(progress, ['Inspected 1/3 Workers.', 'Inspected 2/3 Workers.', 'Inspected 3/3 Workers.']);
+  assert.ok(mock.lines.includes('Found 2 CronCoil installations among 3 Workers.'));
+  assert.ok(mock.lines.includes('Worker: croncoil-test (tag-test)'));
+  assert.ok(mock.lines.includes('Dashboard: https://croncoil-test.personal.workers.dev'));
   assert.doesNotMatch(mock.lines.join('\n'), /unbound-worker/);
   assert.deepEqual(mock.writes, []);
   await assert.rejects(run(['update', '--account', other, '--worker', 'croncoil', '--expect-worker-tag', 'tag-a', '--yes'],
@@ -250,11 +255,35 @@ test('typing a Worker name checks only that Worker and still verifies the instal
   const dryRun = ['update', '--account', account, '--dry-run'];
   await run(dryRun, mock.dependencies);
   assert.deepEqual(inspected, ['croncoil-test']);
-  assert.match(mock.lines.join('\n'), /croncoil-test \(tag-test\).*personal\.workers\.dev/);
+  assert.ok(mock.lines.includes('Worker: croncoil-test (tag-test)'));
+  assert.ok(mock.lines.includes('Dashboard: https://croncoil-test.personal.workers.dev'));
   mock.dependencies.io.ask = async () => { throw new Error('Unexpected interactive prompt'); };
   await assert.rejects(run([...dryRun, '--worker', 'unbound-worker'], mock.dependencies), /not a managed CronCoil/);
   assert.deepEqual(inspected, ['croncoil-test', 'unbound-worker']);
   assert.deepEqual(mock.writes, []);
+});
+
+test('terminal stages clear before the next prompt and use plain output when redirected', async () => {
+  const printed = [], frames = [];
+  const io = { interactive: true, print: line => printed.push(line) };
+  const stream = { isTTY: true, columns: 50, write: line => frames.push(line) };
+  const signals = process.listenerCount('SIGINT');
+  const show = stageOutput(io, stream, { NO_COLOR: '1' });
+  await show('Starting', async update => {
+    update('Finished');
+    await new Promise(resolve => setTimeout(resolve, 150));
+  });
+  assert.equal(printed.at(-1), '[OK] Finished');
+  assert.ok(frames.some(frame => frame.includes('Finished')));
+  assert.match(frames.at(-1), /^\r +\r$/);
+  await assert.rejects(show('Health check', async () => { throw new Error('Unavailable'); }), /Unavailable/);
+  assert.equal(printed.at(-1), '[Failed] Health check');
+  assert.equal(process.listenerCount('SIGINT'), signals);
+  const count = frames.length;
+  await stageOutput(io, { ...stream, isTTY: false }, {})('Writing a report', async () => {});
+  assert.equal(printed.at(-1), 'Writing a report');
+  assert.equal(frames.length, count);
+  assert.ok([...frames, ...printed].every(line => !line.includes('\u001b')));
 });
 
 test('invalid GitHub releases, metadata, and installations fail before writes', async () => {
