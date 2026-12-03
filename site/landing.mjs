@@ -1,3 +1,12 @@
+import { normalizeRepository } from './setup.mjs';
+
+const sourceLink = document.querySelector('#source-link');
+const repository = normalizeRepository(document.body.dataset.repository ?? '');
+if (repository) {
+  sourceLink.href = repository;
+  sourceLink.hidden = false;
+}
+
 const command = document.querySelector('#deploy-command');
 const copy = document.querySelector('#copy-command');
 const status = document.querySelector('#command-status');
@@ -11,10 +20,8 @@ copy.addEventListener('click', async () => {
     const range = document.createRange();
     range.selectNodeContents(command);
     const selection = window.getSelection();
-    if (selection) {
-      selection.removeAllRanges();
-      selection.addRange(range);
-      status.textContent = 'Command selected. Use your browser’s Copy command.';
-    } else status.textContent = 'Select the command and copy it manually.';
+    selection.removeAllRanges();
+    selection.addRange(range);
+    status.textContent = 'Command selected. Use your browser’s Copy command.';
   }
 });

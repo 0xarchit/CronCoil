@@ -73,7 +73,7 @@ if ('IntersectionObserver' in window) {
       reveal.unobserve(entry.target)
     }
   }, { threshold: 0.16 })
-  for (const section of document.querySelectorAll('.story-head, .launch-copy, .terminal-preview')) reveal.observe(section)
+  for (const section of document.querySelectorAll('.story-head, .launch-copy, .setup')) reveal.observe(section)
   document.addEventListener('animationend', event => {
     if (event.animationName === 'rise-in') event.target.classList.remove('entered')
   })
