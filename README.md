@@ -26,6 +26,15 @@ npx croncoil@latest deploy
 
 To check an endpoint regularly, use **Monitors → New monitor** and choose an interval. Open the saved monitor and select **Show history** to see recent check results. **Show timing charts** opens the durations and scheduled start delays that CronCoil retained.
 
+## Incidents, external jobs, and status pages
+
+- An **incident** opens after two failed monitor runs, once each run has finished retrying. Open **Operations** to acknowledge it. The next successful run resolves it.
+- **Maintenance** lets you choose the monitors and the window in your workspace timezone. Checks keep running and alerts are muted while the window is active.
+- **Heartbeat monitors** watch jobs that run elsewhere. Create one in **Operations**, save its URL and token, and send an HTTP `POST` with the token as a Bearer credential after the external job succeeds. Configure default notification destinations in **Settings** to receive missed-deadline and recovery alerts.
+- **Public status** shares the monitors and display names you select. Use **Operations → Public status page** to enable it and copy the link. Disabling or rotating a link can take up to 30 seconds to reach visitors.
+
+Use **24h**, **7d**, or **30d** in Overview and the latency trend view. Charts show the history CronCoil retained. Save Write Mode prioritizes errors, so latency samples can be sparse. If you need a longer chart, choose a longer retention period in Settings. The Logs method filter marks older attempts without a recorded method as **Unknown method**.
+
 ### Send data with a job
 
 For a scheduled webhook, choose **POST** in the job editor, select **JSON** under **Body format**, and enter a payload your endpoint accepts.

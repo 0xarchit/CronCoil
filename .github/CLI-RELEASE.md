@@ -25,7 +25,7 @@ npm run build
 node --experimental-strip-types scripts/capture-site-demo.mjs --version VERSION
 ```
 
-The captures are written to `.wrangler/site-demo/`. Encode `overview.png`, `monitor.png`, and `run-history.png` as lossless WebP for `site/assets/overview-demo.webp`, `site/assets/monitor-demo.webp`, and `site/assets/history-demo.webp`. Match the image dimensions in `site/index.html` if they change. Use only demo accounts, paths, and endpoints in product material.
+The captures are written to `.wrangler/site-demo/`. Encode `overview.png`, `monitor.png`, `run-history.png`, and `status-page.png` as lossless WebP for the corresponding images under `site/assets/`. Use `operations.png` to review the private dashboard. Match the image dimensions in `site/index.html` if they change. Use only demo accounts, paths, and endpoints in product material.
 
 Run `node scripts/serve-site.mjs` to preview the site. Site changes on the default branch trigger the Pages workflow. Merge those changes once the Worker release and the commands shown in the examples are available.
 
@@ -40,12 +40,15 @@ Use these checks for the canary:
 
 - Deploy on a fresh Cloudflare Worker with browser sign-in. Confirm credentials backup, dashboard login, and first scheduled job.
 - Update a disposable Worker running the oldest supported source release. Confirm the Worker identity, Scheduler namespace, secrets, jobs, history, and pending work survive the update. Check failure recovery and rollback when supported.
+- Exercise incidents, maintenance suppression, heartbeat pings, and public status privacy. Repeat the same healthy HTTP workload in both logging modes and compare SQLite writes. Inspect heartbeat, incident, and alarm writes independently.
 - Confirm `update --release VERSION` installs the requested version while the default path resolves GitHub Latest. For an unpublished CLI build, run `node cli/bin.mjs` with the same arguments.
 - If Version URLs are enabled and protected, set `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` for the optional pre-promotion health check. With no Version URL configured, the CLI checks candidate bindings and probes the active `workers.dev` URL after promotion.
 
 For the first GitHub-backed release with a fresh-install baseline, verify a live deploy and an already-current update check. Rehearse the first live forward upgrade when publishing the next supported release.
 
 Each supported release carries schema `1` metadata with `version`, `minCli`, `minSource`, and `rollbackCompatible`. The CLI checks GitHub's SHA-256 digests for both assets. GitHub Releases is the approval source. Historical releases and the signed artifacts used by CLI 0.2.1 remain in the repository history.
+
+When rolling back to `0.2.2`, the previous code can continue HTTP scheduling against the additive schema. Operations views, maintenance alert suppression, heartbeat tracking, and public status are available again when the newer Worker returns. Heartbeat senders should expect their endpoint to be unavailable during the rollback.
 
 ## Publish the CLI to npm
 

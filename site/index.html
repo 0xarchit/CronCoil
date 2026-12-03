@@ -63,7 +63,7 @@
               <p>Review recent checks, inspect failures, and compare retained response timings. Send alerts to a webhook, Discord, or Telegram.</p>
             </div>
             <a class="screenshot-link" href="./assets/monitor-demo.webp" aria-label="Open the full-size monitor timing screenshot">
-              <img src="./assets/monitor-demo.webp" width="1136" height="388" loading="lazy"
+              <img src="./assets/monitor-demo.webp" width="1136" height="479" loading="lazy"
                 alt="Monitor timing plots for recorded attempt duration and scheduled start delay">
             </a>
           </article>
@@ -75,6 +75,15 @@
             <a class="screenshot-link" href="./assets/history-demo.webp" aria-label="Open the full-size scheduled run history screenshot">
               <img src="./assets/history-demo.webp" width="1135" height="389" loading="lazy"
                 alt="Scheduled run history with labeled successful and failed runs and a run-source filter">
+            </a>
+          </article>
+          <article class="product-card status-card">
+            <div class="product-copy">
+              <h3>Share what’s operational</h3>
+              <p>Track confirmed incidents, schedule maintenance, and watch external jobs with heartbeats. Share a status page for the monitors you choose.</p>
+            </div>
+            <a class="screenshot-link" href="./assets/status-demo.webp" aria-label="Open the full-size public status screenshot">
+              <img src="./assets/status-demo.webp" width="900" height="470" loading="lazy" alt="Public status page showing operational services and scheduled maintenance">
             </a>
           </article>
         </div>
@@ -114,6 +123,11 @@ Credentials backup: …/croncoil-demo.secrets.json</code></pre>
             <p>In <strong>Jobs</strong>, choose <strong>New job</strong>. Set the method to <strong>POST</strong>, enter your webhook URL, and select <strong>JSON</strong> under <strong>Body format</strong>. Enter the data your webhook expects.</p>
             <pre class="setup-command"><code>{"event":"inventory.sync","source":"croncoil"}</code></pre>
             <p>Pick a schedule and save. The body editor counts toward a 24,000 UTF-16 code unit limit. Most characters use one unit. Plain text and URL-encoded form bodies are also available.</p>
+          </details>
+          <details>
+            <summary>Watch an external job or share status</summary>
+            <p>Open <strong>Operations</strong> to create a heartbeat monitor. Send a ping from your external job after it succeeds. Set up default notifications to hear when a deadline is missed.</p>
+            <p>Under <strong>Public status page</strong>, select the monitors to share, give them public display names, and enable the page.</p>
           </details>
         </article>
         <article class="guide" id="updates">

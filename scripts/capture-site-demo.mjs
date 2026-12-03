@@ -87,11 +87,27 @@ try {
         }
       }
     }
+    db.prepare('INSERT INTO incidents (id, subject, name, opened, acknowledged) VALUES (?, ?, ?, ?, ?)')
+      .run('checkout-incident-demo', jobs[1].id, jobs[1].name, now - 45 * 60_000, now - 8 * 60_000);
     db.exec('COMMIT');
   } finally { db.close(); }
 
   mf = await runtime({ persist, bindings: { CRONCOIL_RELEASE: values.version } });
   const origin = (await mf.ready).origin;
+  const operations = sessionClient(mf);
+  assert.equal((await operations('login', 'POST', { token: owner })).status, 200);
+  const heartbeat = await operations('heartbeats', 'POST', { name: 'Warehouse import', interval: 10, grace: 3 });
+  assert.equal(heartbeat.status, 201);
+  assert.equal((await mf.dispatchFetch(origin + '/api/v1/heartbeat/' + heartbeat.result.monitor.id, {
+    method: 'POST', headers: { authorization: 'Bearer ' + heartbeat.result.token },
+  })).status, 204);
+  assert.equal((await operations('maintenance', 'POST', {
+    name: 'Checkout database maintenance', subjects: [jobs[1].id], starts: now - 10 * 60_000, ends: now + 30 * 60_000,
+  })).status, 201);
+  const statusPage = await operations('status-page', 'PUT', { enabled: true, title: 'Storefront status', entries: [
+    { id: jobs[0].id, label: 'Public API' }, { id: jobs[1].id, label: 'Checkout' }, { id: heartbeat.result.monitor.id, label: 'Warehouse imports' },
+  ] });
+  assert.equal(statusPage.status, 200);
   browser = await chromium.launch({ executablePath: process.env.CRONCOIL_CHROME, headless: true });
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, colorScheme: 'light', reducedMotion: 'reduce' });
   await page.goto(origin);
@@ -101,6 +117,17 @@ try {
   await page.locator('#dashboard-sidebar').getByText('Worker v' + values.version, { exact: true }).waitFor();
   await page.mouse.move(20, 12);
   await page.screenshot({ path: join(directory, 'overview.png'), animations: 'disabled' });
+
+  await page.goto(origin + '/operations');
+  await page.getByRole('heading', { name: 'Incidents', exact: true }).waitFor();
+  await page.getByRole('strong').filter({ hasText: /^Warehouse import$/ }).waitFor();
+  await page.screenshot({ path: join(directory, 'operations.png'), animations: 'disabled' });
+
+  const publicPage = await browser.newPage({ viewport: { width: 900, height: 470 }, colorScheme: 'light' });
+  await publicPage.goto(origin + '/status/' + statusPage.result.slug);
+  await publicPage.getByRole('heading', { name: 'Storefront status' }).waitFor();
+  await publicPage.screenshot({ path: join(directory, 'status-page.png'), animations: 'disabled' });
+  await publicPage.close();
 
   await page.goto(origin + '/jobs/' + jobs[1].id);
   await page.getByRole('button', { name: 'Show history' }).click();
