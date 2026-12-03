@@ -5,6 +5,49 @@ import { chromium } from 'playwright-core';
 import { bundleWorker, eventually, owner, receiver, runtime, sessionClient } from './runtime.mjs';
 
 const executablePath = process.env.CRONCOIL_CHROME;
+test('first monitor approves its host without losing the draft and shows the first result',
+  { skip: !executablePath, timeout: 30_000 }, async t => {
+    await bundleWorker();
+    const fetched = [];
+    const mf = await runtime({ onFetch: request => {
+      fetched.push(request.url);
+      return new Response(null, { status: 204 });
+    } });
+    t.after(() => mf.dispose());
+    const browser = await chromium.launch({ executablePath, headless: true });
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    const approvals = [];
+    page.on('request', request => {
+      if (new URL(request.url()).pathname.endsWith('/approved-hosts')) approvals.push(request.postDataJSON());
+    });
+    await page.goto((await mf.ready).origin);
+    await page.getByLabel('Owner token', { exact: true }).fill(owner);
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    await page.getByRole('link', { name: 'New monitor', exact: true }).click();
+    await page.getByLabel('Name', { exact: true }).fill('My first check');
+    const requestUrl = 'https://' + receiver + '/health?private=fixture';
+    await page.getByLabel('Request URL').fill(requestUrl);
+    await page.getByRole('button', { name: 'Approve ' + receiver }).click();
+    await page.getByRole('status').filter({ hasText: receiver + ' is approved.' }).waitFor();
+    assert.deepEqual(approvals, [{ host: receiver }]);
+    assert.equal(await page.getByLabel('Name', { exact: true }).inputValue(), 'My first check');
+    assert.equal(await page.getByLabel('Tags').inputValue(), 'monitor');
+    assert.equal(await page.getByLabel('Request URL').inputValue(), requestUrl);
+    await page.getByRole('button', { name: 'Save job' }).click();
+    await page.getByRole('heading', { name: 'My first check', exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Run now' }).click();
+    await page.getByText('Run queued.').waitFor();
+    const api = sessionClient(mf);
+    await api('login', 'POST', { token: owner });
+    const { result: [job] } = await api('jobs');
+    await eventually(async () => (await api('jobs/' + job.id)).result.last === 'success');
+    assert.deepEqual(fetched, [requestUrl]);
+    await page.getByRole('button', { name: 'Show history' }).click();
+    await page.getByLabel('Run source').selectOption('manual');
+    await page.getByRole('group', { name: /Recent check results/ }).getByRole('button', { name: /Success/ }).waitFor();
+  });
+
 test('the visible Jobs page refreshes after a scheduled run', { skip: !executablePath, timeout: 30_000 }, async t => {
   await bundleWorker();
   const mf = await runtime({ onFetch: () => new Response(null, { status: 204 }) });

@@ -8,7 +8,7 @@ import { notify } from './http';
 import { boundedBody, destination } from './outbound';
 import { Queue } from './queue';
 import { DAY, Store, type JobRow } from './storage';
-import { ApiError, integer, invalid, meetsMinimumInterval, object, readJob, readNotificationPolicy, readRequest, readSchedule, readSettings, string } from './validation';
+import { ApiError, integer, invalid, meetsMinimumInterval, object, readHostname, readJob, readNotificationPolicy, readRequest, readSchedule, readSettings, string } from './validation';
 
 function json(value: unknown, status = 200, headers?: Record<string, string>) {
   return Response.json(value, { status, headers: { 'cache-control': 'no-store', ...headers } });
@@ -281,6 +281,19 @@ export class Scheduler extends DurableObject<Env> {
         info.next = [job.next];
       }
       return json(info);
+    }
+    if (resource === 'settings' && id === 'approved-hosts' && !action && method === 'POST') {
+      const host = readHostname((await body(req, 1024)).host);
+      if (host === url.hostname) invalid('Choose a destination outside this CronCoil installation');
+      const settings = this.db.storage.transactionSync(() => {
+        const current = this.db.settings();
+        if (current.allowlist.includes(host)) return current;
+        if (current.allowlist.length >= 100) invalid('Remove an approved host in Settings before adding another');
+        const updated = { ...current, allowlist: [...current.allowlist, host] };
+        this.db.set('preferences', updated);
+        return updated;
+      });
+      return json(settings);
     }
     if (resource === 'settings' && !id) {
       if (method === 'GET') return json(this.db.settings());

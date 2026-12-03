@@ -390,6 +390,11 @@ pre { white-space: pre-wrap; padding: .8rem; max-height: 16rem; overflow: auto; 
 .request-line { display: grid; gap: .75rem; grid-template-columns: 6.5rem minmax(0, 1fr); }
 .method-field, .request-body { display: grid; gap: .42rem; }
 .request-body select { justify-self: start; min-width: 9rem; }
+.destination-approval { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem .75rem; padding: .65rem .75rem; border-radius: var(--control-radius); background: var(--subtle); }
+.destination-approval p { overflow-wrap: anywhere; }
+.destination-approval button { text-align: left; overflow-wrap: anywhere; }
+.destination-approved { display: flex; gap: .4rem; align-items: center; color: var(--positive); overflow-wrap: anywhere; }
+.destination-approved svg { flex: none; }
 .body-size { justify-self: end; font-variant-numeric: tabular-nums; }
 .field-error { color: var(--negative); }
 [aria-invalid="true"] { border-color: var(--negative); }

@@ -20,8 +20,8 @@ npx croncoil@latest deploy
 
 ## Schedule your first job
 
-1. Find a public HTTPS endpoint you control, such as `https://api.example.com/health`. In **Settings → Destination security**, add its exact hostname under **Approved destination hosts** and save.
-2. Go to **Jobs → New job**. Enter the endpoint URL, choose **One-time run**, and schedule it a few minutes ahead.
+1. Find a public HTTPS endpoint you control, such as `https://api.example.com/health`.
+2. Go to **Jobs → New job**. Enter the endpoint URL, approve its hostname in the editor, choose **One-time run**, and schedule it a few minutes ahead.
 3. Save the job and check its last result in **Jobs** after it runs. Use **Run now** on a saved job to test it immediately.
 
 To check an endpoint regularly, use **Monitors → New monitor** and choose an interval. Open the saved monitor and select **Show history** to see recent check results. **Show timing charts** opens the durations and scheduled start delays that CronCoil retained.

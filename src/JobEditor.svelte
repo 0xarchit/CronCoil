@@ -2,13 +2,14 @@
   import { onMount } from 'svelte';
   import { CalendarClock, ChevronLeft, LoaderCircle, Save } from '@lucide/svelte';
   import { api, localTime, message, parseLocal, when } from './client';
+  import DestinationApproval from './DestinationApproval.svelte';
   import NotificationFields from './NotificationFields.svelte';
   import RequestBodyEditor from './RequestBodyEditor.svelte';
   import { acceptsBody, defaultRequest, methods, requestBodyLimit, wakeDefaults, type Assertion, type Job, type JobInput, type Notification, type NotificationPolicy, type RequestConfig, type Schedule, type Settings } from './model';
 
-  let { job, settings, targets, defaults, saved, back, monitor = false }: {
+  let { job, settings, targets, defaults, saved, approveHost, back, monitor = false }: {
     job?: Job; settings: Settings; targets: Notification[]; saved: (job: Job) => void; back: string;
-    defaults: NotificationPolicy; monitor?: boolean;
+    defaults: NotificationPolicy; monitor?: boolean; approveHost: (host: string) => Promise<void>;
   } = $props();
 
   function initial() {
@@ -58,6 +59,7 @@
   let replaceAuth = $state(false);
   let replaceRules = $state(false);
   let editingRequest = $state(false);
+  let approvingHost = $state(false);
   let issue = $state('');
   let previewIssue = $state('');
   type SchedulePreview = { next: number[]; description: string };
@@ -148,7 +150,7 @@
   }
   async function save(event: SubmitEvent) {
     event.preventDefault();
-    if (waiting) return;
+    if (waiting || approvingHost) return;
     if ((!job || editingRequest) && bodyIssue) {
       bodySubmitted = true;
       document.getElementById('request-body')?.focus();
@@ -210,7 +212,7 @@
 
   <section id="job-request" class="panel section editor-section" tabindex="-1">
     <div class="section-heading"><h2>HTTP request</h2>
-      {#if job}<label class="check"><input type="checkbox" bind:checked={editingRequest}/> Edit request</label>{/if}
+      {#if job}<label class="check"><input type="checkbox" disabled={approvingHost} bind:checked={editingRequest}/> Edit request</label>{/if}
     </div>
     {#if job && !editingRequest}
       <p class="mono">{job.request.method} · {job.request.origin}{job.request.wakeCheck ? ' · Wake & Verify' : ''}</p>
@@ -245,7 +247,7 @@
       {:else if wakeCheck === 'status'}
         <p class="help">Use a health URL that returns a 2xx status only when the app is ready.</p>
       {/if}
-      <p class="help">Approve the destination hostname in <a href="/settings">Settings</a> before saving.</p>
+      <DestinationApproval {url} allowlist={settings.allowlist} bind:busy={approvingHost} {approveHost} editing={!!job}/>
       {#if bodyAllowed}
         {#if job}<label class="check"><input bind:checked={replaceBody} type="checkbox"/> Replace or clear saved body</label>{/if}
         {#if !job || replaceBody}<RequestBodyEditor bind:body={request.body} validation={bodyIssue} submitted={bodySubmitted}/>{/if}
@@ -353,5 +355,5 @@
       <a class="help" href="/settings">Manage notification destinations</a>
     {/if}
   </section>
-  <div class="form-actions"><a class="button" href={back}>Cancel</a><button class="primary" disabled={waiting}>{#if waiting}<LoaderCircle size={16} class="spin"/>{:else}<Save size={16}/>{/if} {waiting ? 'Saving…' : 'Save job'}</button></div>
+  <div class="form-actions"><a class="button" href={back}>Cancel</a><button class="primary" disabled={waiting || approvingHost}>{#if waiting}<LoaderCircle size={16} class="spin"/>{:else}<Save size={16}/>{/if} {waiting ? 'Saving…' : 'Save job'}</button></div>
 </form>

@@ -40,6 +40,21 @@ async function setup(t, options, preferences = {}) {
   return { api, settings, mf };
 }
 
+test('approving a hostname preserves preferences and merges overlapping requests', async t => {
+  const { api, settings, mf } = await setup(t, {}, { timezone: 'UTC', saveWriteMode: true, retention: 3, minInterval: 2 });
+  const route = 'settings/approved-hosts';
+  assert.equal((await sessionClient(mf)(route, 'POST', { host: receiver })).status, 401);
+  assert.equal((await api(route, 'POST', { host: receiver }, { origin: 'https://wrong.example.com' })).status, 403);
+  for (const host of ['127.0.0.1', 'private.internal', 'https://example.com/', 'croncoil.example.com']) {
+    assert.equal((await api(route, 'POST', { host })).status, 400);
+  }
+  const records = await Promise.all(['first.example.com', 'second.example.com', 'FIRST.EXAMPLE.COM'].map(host => api(route, 'POST', { host })));
+  assert.ok(records.every(response => response.status === 200));
+  const { result: updated } = await api('settings');
+  assert.deepEqual(updated, { ...settings, allowlist: updated.allowlist });
+  assert.deepEqual([...updated.allowlist].sort(), ['first.example.com', receiver, 'second.example.com']);
+});
+
 test('Save Write Mode defaults on, logs failed attempts and keeps run counts', async t => {
   const mf = await runtime({ onFetch: req => new Response(null, { status: req.url.endsWith('/fail') ? 503 : 204 }) });
   t.after(() => mf.dispose());

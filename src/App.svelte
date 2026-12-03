@@ -287,6 +287,11 @@
           (minimumChanged && (page === '/' || page === '/jobs' || routes.test(page)))) loadedAt[page] = 0;
     }
   }
+  async function approveHost(host: string) {
+    const generation = sessionGeneration;
+    const preferences = await api<Settings>('settings/approved-hosts', 'POST', { host });
+    if (generation === sessionGeneration) savePreferences(preferences);
+  }
   function saveDefaults(value: NotificationPolicy) { notificationDefaults = value; }
   function saveTarget(value: Notification) {
     targets = [...targets.filter(item => item.id !== value.id), value].sort((a, b) => a.name.localeCompare(b.name));
@@ -392,7 +397,7 @@
       {:else if editor}
         {#if route === '/jobs/new' || details}
           {#key route + routeSearch}
-            <JobEditor job={route === '/jobs/new' ? undefined : details} {settings} {targets} defaults={notificationDefaults}
+            <JobEditor job={route === '/jobs/new' ? undefined : details} {settings} {targets} {approveHost} defaults={notificationDefaults}
               monitor={monitorTemplate} saved={savedJob} back={details ? '/jobs/' + details.id : monitorTemplate ? '/monitors' : '/jobs'}/>
           {/key}
         {/if}

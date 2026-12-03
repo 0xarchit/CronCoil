@@ -161,6 +161,11 @@ export function readJob(input: Record<string, unknown>, settings: Settings, now:
       ['default', 'custom', 'off'], 'Notification mode'),
   };
 }
+export function readHostname(input: unknown) {
+  try { return hostname(string(input, 'Hostname', 253, 1)); }
+  catch { invalid('Enter an exact public hostname'); }
+}
+
 export function readSettings(input: unknown, saveWriteMode = defaultSettings.saveWriteMode): Settings {
   const v = object(input);
   const timezone = string(v.timezone, 'Default timezone', 64, 1);
@@ -169,9 +174,7 @@ export function readSettings(input: unknown, saveWriteMode = defaultSettings.sav
     if (typeof v.saveWriteMode !== 'boolean') invalid('Select a valid Save Write Mode setting');
     saveWriteMode = v.saveWriteMode;
   }
-  return { timezone, allowlist: [...new Set(list(v.allowlist, 100).map(item => {
-    try { return hostname(string(item, 'Hostname', 253, 1)); } catch { invalid('Enter an exact public hostname'); }
-  }))], retention: integer(v.retention, 'Retention days', 1, 30),
+  return { timezone, allowlist: [...new Set(list(v.allowlist, 100).map(readHostname))], retention: integer(v.retention, 'Retention days', 1, 30),
     maxJobs: integer(v.maxJobs, 'Maximum jobs', 1, 100), concurrency: integer(v.concurrency, 'Concurrency', 1, 5),
     dailyAttempts: integer(v.dailyAttempts, 'Daily attempt cap', 1, 5000),
     minInterval: integer(v.minInterval, 'Minimum interval', 1, 1440), saveWriteMode };
