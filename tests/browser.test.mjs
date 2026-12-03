@@ -81,10 +81,11 @@ test('dashboard operations, row actions and retained ranges work on desktop and 
     await visitor.getByRole('heading', { name: 'Service status' }).waitFor();
     await visitor.getByText('Operational', { exact: true }).waitFor();
     assert.equal(await visitor.getByText('Nightly import').count(), 0);
-    const rotate = page.getByRole('button', { name: 'Rotate link' });
+    const rotate = page.locator('#main-content').getByRole('button', { name: 'Rotate link', exact: true });
     await rotate.click();
     const rotation = page.getByRole('alertdialog', { name: 'Rotate the public status link?' });
     await rotation.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await rotation.waitFor({ state: 'hidden' });
     assert.equal(await page.getByRole('link', { name: 'Open public status' }).getAttribute('href'), link);
     await rotate.click();
     await rotation.getByRole('button', { name: 'Rotate link', exact: true }).click();
