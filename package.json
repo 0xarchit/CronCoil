@@ -12,7 +12,7 @@
     "deploy": "npm run build && wrangler deploy"
   },
   "dependencies": {
-    "@lucide/svelte": "^0.577.0",
+    "@lucide/svelte": "^1.84.0",
     "bits-ui": "^2.22.0",
     "croner": "11.0.1",
     "cronstrue": "3.51.0",
