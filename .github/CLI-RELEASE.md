@@ -14,6 +14,19 @@ npm run check:cli-package
 
 The Worker build writes `bundle.json` and `release.json` to `.wrangler/cli-release/`. The package check runs from an empty directory against the packaged CLI.
 
+## Preview the product site
+
+Set `CRONCOIL_CHROME` to your Chromium executable. Capture the dashboard from the checked-out Worker candidate with seeded demo jobs and retained attempts.
+
+```sh
+npm run build
+node --experimental-strip-types scripts/capture-site-demo.mjs --version VERSION
+```
+
+The captures are written to `.wrangler/site-demo/`. Encode `overview.png`, `monitor.png`, and `run-history.png` as lossless WebP for `site/assets/overview-demo.webp`, `site/assets/monitor-demo.webp`, and `site/assets/history-demo.webp`. Match the image dimensions in `site/index.html` if they change. Use only demo accounts, paths, and endpoints in product material.
+
+Run `node scripts/serve-site.mjs` to preview the site. Publish product screenshots and examples once the Worker release and the commands they describe are available.
+
 ## Prepare and test a Worker release
 
 1. Enable **Release immutability** in the repository settings before publishing the first Worker release. [GitHub release immutability](https://docs.github.com/en/repositories/releasing-projects-on-github/preventing-changes-to-your-releases)

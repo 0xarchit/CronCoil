@@ -30,7 +30,7 @@ test('Pages source link accepts only GitHub repository roots', () => {
   ]) assert.equal(normalizeRepository(invalid), null);
 });
 
-test('staged Pages landing copies the CLI deploy command and preserves the run animation',
+test('staged Pages landing shows the product, copies commands, and retains the run animation',
   { skip: !process.env.CRONCOIL_CHROME && 'Set CRONCOIL_CHROME to run the landing browser test', timeout: 20000 }, async t => {
     const staging = join(await mkdtemp(join(tmpdir(), 'croncoil-pages-test-')), 'site');
     await buildSite(staging, source);
@@ -48,6 +48,10 @@ test('staged Pages landing copies the CLI deploy command and preserves the run a
     page.on('request', request => requests.push(request.url()));
     page.on('pageerror', error => errors.push(error.message));
     await page.goto(url);
+    await page.getByRole('heading', { level: 1, name: /Schedule jobs.*Watch endpoints/ }).waitFor();
+    const screenshot = page.getByRole('img', { name: /CronCoil Overview/ });
+    await screenshot.waitFor();
+    assert.equal(await screenshot.evaluate(image => image.complete && image.naturalWidth), 1440);
     assert.equal(await page.locator('#deploy-command').textContent(), 'npx croncoil@latest deploy');
     assert.equal(await page.getByRole('link', { name: 'View source' }).getAttribute('href'), source);
     assert.equal(await page.locator('a[href*="deploy.workers.cloudflare.com"]').count(), 0);
@@ -58,14 +62,19 @@ test('staged Pages landing copies the CLI deploy command and preserves the run a
     assert.deepEqual(errors, []);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     assert.equal(await page.locator('#motion-toggle').count(), 0);
-    assert.equal(await page.locator('.second-hand').evaluate(el => getComputedStyle(el).animationName), 'none');
+    assert.equal(await page.locator('.packet').evaluate(el => getComputedStyle(el).animationName), 'none');
+
+    const staticPage = await browser.newPage({ viewport: { width: 320, height: 780 }, javaScriptEnabled: false });
+    await staticPage.goto(url);
+    assert.equal(await staticPage.getByRole('link', { name: 'View source' }).getAttribute('href'), source);
+    assert.equal(await staticPage.getByRole('link', { name: 'Security' }).getAttribute('href'), source + '/security/policy');
+    assert.equal(await staticPage.getByRole('button', { name: 'Copy command' }).count(), 0);
+    await staticPage.getByText('Preview an update or choose a release', { exact: true }).click();
+    await staticPage.getByText(/npx croncoil@latest update --worker croncoil --dry-run/).waitFor();
+    assert.equal(await staticPage.evaluate(() => document.documentElement.scrollWidth), 320);
 
     const motion = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: 'no-preference' });
     await motion.goto(url);
-    await motion.waitForFunction(() => {
-      const style = getComputedStyle(document.querySelector('.second-hand'));
-      return style.animationPlayState === 'running' && style.animationIterationCount === 'infinite';
-    });
     assert.equal(await motion.locator('#motion-toggle').count(), 0);
     const centerChapter = async index => {
       await motion.locator('.chapters li').nth(index).evaluate(chapter => {
@@ -78,8 +87,7 @@ test('staged Pages landing copies the CLI deploy command and preserves the run a
     const alarmTrail = Number(await motion.locator('#run-trail').getAttribute('stroke-dashoffset'));
     await motion.waitForFunction(() => {
       const packet = getComputedStyle(document.querySelector('.packet'));
-      const hand = getComputedStyle(document.querySelector('.second-hand'));
-      return packet.animationPlayState === 'running' && hand.animationPlayState === 'paused';
+      return packet.animationPlayState === 'running' && packet.animationIterationCount === 'infinite';
     });
     await centerChapter(3);
     const recordPosition = await motion.locator('#run-job').getAttribute('transform');
@@ -91,4 +99,13 @@ test('staged Pages landing copies the CLI deploy command and preserves the run a
     await centerChapter(2);
     assert.match(await motion.locator('#trace-caption').textContent(), /Verify/);
     assert.equal(await motion.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+
+    const blocked = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    await blocked.addInitScript(() => {
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText: () => Promise.reject(new Error('Denied')) } });
+    });
+    await blocked.goto(url);
+    await blocked.getByRole('button', { name: 'Copy command' }).click();
+    await blocked.getByRole('status').filter({ hasText: 'Command selected' }).waitFor();
+    assert.equal(await blocked.evaluate(() => window.getSelection().toString()), 'npx croncoil@latest deploy');
   });
