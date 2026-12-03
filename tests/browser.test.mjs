@@ -5,6 +5,75 @@ import { chromium } from 'playwright-core';
 import { bundleWorker, eventually, owner, receiver, runtime, sessionClient } from './runtime.mjs';
 
 const executablePath = process.env.CRONCOIL_CHROME;
+
+test('dashboard operations, row actions and retained ranges work on desktop and mobile',
+  { skip: !executablePath, timeout: 60_000 }, async t => {
+    await bundleWorker();
+    const mf = await runtime({ onFetch: () => new Response(null, { status: 204 }) });
+    t.after(() => mf.dispose());
+    const api = sessionClient(mf);
+    await api('login', 'POST', { token: owner });
+    await api('settings', 'PUT', { ...(await api('settings')).result, allowlist: [receiver], timezone: 'Asia/Kolkata' });
+    assert.equal((await api('jobs', 'POST', {
+      name: 'Private checkout', tags: ['monitor'], enabled: false,
+      schedule: { timezone: 'Asia/Kolkata', kind: { type: 'interval', minutes: 5 } }, request: { url: 'https://' + receiver + '/' },
+    })).status, 201);
+    const browser = await chromium.launch({ executablePath });
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' });
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    const origin = (await mf.ready).origin;
+    await page.goto(origin);
+    await page.getByLabel('Owner token', { exact: true }).fill(owner);
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    const ranges = page.getByRole('group', { name: 'Execution activity range' });
+    await ranges.getByRole('button', { name: '30d' }).click();
+    await page.getByText('Last 30 UTC days · 7-day retention', { exact: true }).waitFor();
+    await page.getByText(/History refreshed/).waitFor();
+    await page.getByRole('link', { name: 'Monitors', exact: true }).click();
+    const more = page.getByRole('button', { name: 'More actions for Private checkout' });
+    await more.focus();
+    await page.keyboard.press('Enter');
+    const actions = page.getByRole('dialog', { name: 'Actions for Private checkout' });
+    await actions.getByRole('button', { name: 'Duplicate' }).waitFor();
+    await page.keyboard.press('Escape');
+    await actions.waitFor({ state: 'hidden' });
+    assert.equal(await more.evaluate(button => button === document.activeElement), true);
+    await page.getByRole('link', { name: 'Settings', exact: true }).click();
+    await page.getByLabel('Table density').selectOption('compact');
+    await page.getByRole('link', { name: 'Monitors', exact: true }).click();
+    await page.getByRole('table', { name: 'Endpoint monitors' }).waitFor();
+    assert.ok(await page.locator('.shell').evaluate(el => el.classList.contains('compact-tables')));
+    await page.getByRole('link', { name: 'Operations', exact: true }).click();
+    await page.getByText('New heartbeat monitor', { exact: true }).click();
+    const heartbeatForm = page.getByRole('form', { name: 'New heartbeat monitor' });
+    await heartbeatForm.getByLabel('Monitor name').fill('Nightly import');
+    await heartbeatForm.getByRole('button', { name: 'Create heartbeat' }).click();
+    const credential = page.getByRole('region', { name: 'New heartbeat credentials' });
+    await credential.waitFor();
+    const url = await credential.getByLabel('Heartbeat URL').inputValue();
+    const token = await credential.getByLabel('Heartbeat token').inputValue();
+    assert.equal((await page.request.post(url, { headers: { authorization: 'Bearer ' + token } })).status(), 204);
+    await credential.getByRole('button', { name: 'Done' }).click();
+    await credential.waitFor({ state: 'hidden' });
+    const publicForm = page.getByRole('form', { name: 'Public status page settings' });
+    await publicForm.getByRole('checkbox', { name: 'Nightly import' }).check();
+    await publicForm.getByLabel('Public display name').fill('Imports');
+    await publicForm.getByRole('button', { name: 'Enable status page' }).click();
+    const link = await page.getByRole('link', { name: 'Open public status' }).getAttribute('href');
+    const visitor = await browser.newPage({ viewport: { width: 390, height: 844 }, colorScheme: 'dark' });
+    await visitor.goto(origin + link);
+    await visitor.getByRole('heading', { name: 'Service status' }).waitFor();
+    await visitor.getByText('Operational', { exact: true }).waitFor();
+    assert.equal(await visitor.getByText('Nightly import').count(), 0);
+    for (const width of [390, 768, 1024, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+    }
+    assert.deepEqual(errors, []);
+  });
+
 test('first monitor approves its host without losing the draft and shows the first result',
   { skip: !executablePath, timeout: 30_000 }, async t => {
     await bundleWorker();

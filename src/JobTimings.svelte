@@ -1,9 +1,10 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import { LoaderCircle } from '@lucide/svelte';
-  import { api, message } from './client';
-  import type { TimingSample } from './model';
+  import { api, message, when } from './client';
+  import type { HistoryRange, TimingSample, TimingTrend } from './model';
   import TimingChart from './TimingChart.svelte';
+  import RangePicker from './RangePicker.svelte';
 
   let { job, timezone, saveWriteMode }: { job: string; timezone: string; saveWriteMode: boolean } = $props();
   let open = $state(false);
@@ -12,7 +13,15 @@
   let loading = $state(false);
   let request: AbortController | undefined;
   let scheduled = $derived(data?.filter(sample => sample.source === 'scheduled' && sample.attempt === 1) ?? []);
-  onDestroy(() => request?.abort());
+  let trendRange = $state<HistoryRange>('7d');
+  let trends = $state<Partial<Record<HistoryRange, TimingTrend>>>({});
+  let trend = $derived(trends[trendRange]);
+  let trendLoading = $state(false);
+  let trendIssue = $state('');
+  let trendRequest: AbortController | undefined;
+  let sampleCount = $derived(trend?.buckets.reduce((sum, bucket) => sum + bucket.samples, 0) ?? 0);
+  let maximum = $derived(Math.max(1, ...(trend?.buckets.map(bucket => bucket.average ?? 0) ?? [])));
+  onDestroy(() => { request?.abort(); trendRequest?.abort(); });
 
   async function load() {
     if (loading) return;
@@ -32,6 +41,21 @@
   function toggle() {
     open = !open;
     if (open && !data) void load();
+  }
+  async function loadTrend(range: HistoryRange) {
+    trendRange = range;
+    trendRequest?.abort();
+    trendIssue = '';
+    trendLoading = false;
+    if (trends[range]) return;
+    trendRequest = new AbortController();
+    const signal = trendRequest.signal;
+    trendLoading = true;
+    try {
+      const result = await api<TimingTrend>('jobs/' + encodeURIComponent(job) + '/runs?trend=' + range, 'GET', undefined, signal);
+      if (!signal.aborted) trends[range] = result;
+    } catch (error) { if (!signal.aborted) trendIssue = message(error); }
+    finally { if (!signal.aborted) trendLoading = false; }
   }
 </script>
 
@@ -53,6 +77,29 @@
           <TimingChart title="Scheduled start delay" samples={scheduled} {timezone} field="drift" empty="No first scheduled attempts were retained."/>
         </div>
       {/if}
+      <div class="trend">
+        <div class="section-heading"><h3>Latency trend</h3><RangePicker value={trendRange} label="Latency trend range" select={loadTrend}/></div>
+        {#if trendLoading}<p class="help" role="status">Loading retained latency…</p>{/if}
+        {#if trendIssue}<p class="error" role="alert">{trendIssue}<button type="button" onclick={() => loadTrend(trendRange)}>Retry</button></p>{/if}
+        {#if trend}
+          <p class="help">{sampleCount} retained HTTP {sampleCount === 1 ? 'sample' : 'samples'} · window starts {when(trend.since, 'UTC')}</p>
+          {#if sampleCount}
+            <div class="trend-bars" role="list" aria-label="Average recorded HTTP duration by period">
+              {#each trend.buckets as bucket (bucket.at)}
+                {@const label = when(bucket.at, 'UTC') + (bucket.average === null ? ' · No samples' : ' · ' + Math.round(bucket.average) + ' ms · ' + bucket.samples + ' samples')}
+                <div role="listitem" aria-label={label} title={label} class="trend-slot">
+                  {#if bucket.average !== null}<div class="trend-bar" style:height={100 * bucket.average / maximum + '%'}></div>{/if}
+                </div>
+              {/each}
+            </div>
+            <details><summary>View latency values</summary><ul class="trend-values">
+              {#each trend.buckets as bucket (bucket.at)}
+                <li><span>{when(bucket.at, 'UTC')}</span><strong>{bucket.average === null ? 'No samples' : Math.round(bucket.average) + ' ms · ' + bucket.samples + ' samples'}</strong></li>
+              {/each}
+            </ul></details>
+          {:else}<p class="help">No retained HTTP latency samples in this range.</p>{/if}
+        {:else if !trendLoading && !trendIssue}<p class="help">Choose a range to load average latency from retained attempts.</p>{/if}
+      </div>
     {/if}
   </div>
 </section>

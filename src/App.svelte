@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
-  import { Activity, ArrowRight, ArrowUpRight, CalendarClock, CheckCircle2, ChevronLeft, ChevronRight, CircleHelp, Copy, Eye, EyeOff, LoaderCircle, PanelLeftClose, PanelLeftOpen, Pause, Pencil, Play, Plus, RefreshCw, Search, Shield, Trash2, X, Zap } from '@lucide/svelte';
+  import { Activity, ArrowRight, ArrowUpRight, CalendarClock, ChevronLeft, ChevronRight, CircleHelp, Copy, Eye, EyeOff, LoaderCircle, PanelLeftClose, PanelLeftOpen, Pause, Pencil, Play, Plus, RefreshCw, Search, Shield, Trash2, Zap } from '@lucide/svelte';
   import { api, ApiFailure, message, onSessionExpired, setCsrf, when } from './client';
   import { defaultSettings, emptyNotificationDefaults, type Analytics, type Delivery, type Job, type Notification, type NotificationPolicy, type Settings } from './model';
   import JobEditor from './JobEditor.svelte';
@@ -12,13 +12,17 @@
   import PageSkeleton from './PageSkeleton.svelte';
   import DashboardSidebar from './DashboardSidebar.svelte';
   import RunHistory from './RunHistory.svelte';
+  import Operations from './Operations.svelte';
+  import ActionNotice from './ActionNotice.svelte';
+  import JobActions from './JobActions.svelte';
+  import StatusBadge from './StatusBadge.svelte';
 
   let { initialCsrf, release }: { initialCsrf?: string; release?: string } = $props();
   type JobCommand = 'duplicate' | 'pause' | 'resume' | 'run' | 'delete';
   const FRESH_MS = 30_000;
   const path = () => location.pathname.replace(/\/+$/, '') || '/';
 
-  const pageLabels: Record<string, string> = { '/': 'Overview', '/monitors': 'Monitors', '/jobs': 'Jobs', '/logs': 'Logs', '/settings': 'Settings' };
+  const pageLabels: Record<string, string> = { '/': 'Overview', '/monitors': 'Monitors', '/operations': 'Operations', '/jobs': 'Jobs', '/logs': 'Logs', '/settings': 'Settings' };
   const scheduleStates: Record<Job['state'], string> = {
     active: 'Active', paused: 'Paused', completed: 'Completed', expired: 'Expired', blocked: 'Blocked',
   };
@@ -65,6 +69,7 @@
   let mobileOpen = $state(false);
   let sidebarCollapsed = $state(savedSidebar());
   let theme = $state(savedTheme());
+  let density = $state<'comfortable' | 'compact'>('comfortable');
   let systemDark = $state(systemTheme.matches);
   let dark = $derived(theme === 'dark' || (theme === 'system' && systemDark));
   let main = $state<HTMLElement>();
@@ -167,6 +172,7 @@
     } finally { booting = false; }
   }
   onMount(() => {
+    try { if (localStorage.getItem('croncoil-density') === 'compact') density = 'compact'; } catch { /* Browser storage is optional. */ }
     onSessionExpired(signOut);
     void start();
     const poll = setInterval(refreshMonitoring, FRESH_MS);
@@ -332,7 +338,8 @@
         jobs = jobs.filter(item => item.id !== job.id);
         delete jobDetails[job.id];
         invalidateJob(job);
-        if (page === route) changeRoute('/jobs');
+        if (page === route && currentJob) changeRoute(isMonitor(job) ? '/monitors' : '/jobs');
+        else if (page === route) info = 'Job deleted.';
       } else {
         invalidateJob(job);
         if (command === 'run') {
@@ -378,7 +385,7 @@
   </main>
 {:else}
   <a href="#main-content" class="skip-link">Skip to content</a>
-  <div class="shell" class:rail={sidebarCollapsed}>
+  <div class="shell" class:rail={sidebarCollapsed} class:compact-tables={density === 'compact'}>
     <DashboardSidebar {route} {timezone} {release} {dark} bind:mobileOpen toggleTheme={() => setTheme(dark ? 'light' : 'dark')} signOut={() => sessionAction()}/>
     <div class="workspace">
       <header class="workspace-bar">
@@ -392,7 +399,7 @@
     <main class="main" id="main-content" tabindex="-1" bind:this={main}>
       {#if issue}<p class="error" role="alert">{issue}<button onclick={refresh}>Retry</button></p>{/if}
       {#if staleIssue}<p class="notice stale-notice" role="status">Couldn’t refresh. Showing the last loaded data. {staleIssue}<button disabled={refreshing} onclick={refresh}>Retry</button></p>{/if}
-      {#if info}<p class="notice status-notice" role="status"><CheckCircle2 size={17}/>{info}<button class="icon" aria-label="Dismiss message" onclick={() => info = ''}><X size={16}/></button></p>{/if}
+      {#if info}<ActionNotice text={info} dismiss={() => info = ''}/>{/if}
       {#if pageLoading}
         <PageSkeleton title={pageLabel} layout={route === '/' ? 'overview' : dataPage(route) === '/jobs' ? 'table' : 'detail'}/>
       {:else if issue && !pageReady && route !== '/logs'}
@@ -410,6 +417,8 @@
             <a class="button" href="/jobs/new?type=monitor"><Activity size={16}/> New monitor</a>
             <a class="button primary" href="/jobs/new"><Plus size={17}/> New job</a></div></header>
         {#if analytics}<Overview data={analytics} {timezone} now={loadedAt['/'] || Date.now()} retention={settings.retention} saveWriteMode={settings.saveWriteMode}/>{/if}
+      {:else if route === '/operations'}
+        <Operations {timezone}/>
       {:else if dataPage(route) === '/jobs'}
         <header class="page-head dashboard-head"><div><h1>{pageLabel}</h1>{#if monitors}<p>Track endpoint availability and scheduled health checks.</p>{/if}</div>
           <div class="actions"><button class="icon refresh" aria-label={monitors ? 'Refresh monitors' : 'Refresh jobs'} title="Refresh" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={16}/></button>
@@ -440,7 +449,7 @@
                   <td class="job-identity" role="cell"><a class="row-link" href={'/jobs/' + job.id}>{job.name}</a>
                     <small class="job-summary"><span class="method">{job.request.method}</span><span title={monitors ? job.request.origin : job.scheduleDescription}>{monitors ? job.request.origin : job.scheduleDescription}</span></small>
                   </td>
-                  <td class="job-state" role="cell"><span class={'badge ' + job.state} title={job.state === 'blocked' ? 'Blocked by the minimum interval setting' : undefined}>{scheduleStates[job.state]}</span></td>
+                  <td class="job-state" role="cell"><StatusBadge tone={job.state} title={job.state === 'blocked' ? 'Blocked by the minimum interval setting' : undefined} label={scheduleStates[job.state]}/></td>
                   <td class="job-next" role="cell"><span class="mobile-label" aria-hidden="true">{monitors ? 'Next check' : 'Next run'}</span>{when(job.next, timezone)}</td>
                   <td class="job-result" role="cell"><span class="mobile-label" aria-hidden="true">Last result</span>
                     {#if job.last}<span class={'badge ' + job.last}>{job.last}</span>{:else}<small>Awaiting first run</small>{/if}
@@ -449,10 +458,7 @@
                   <td class="job-actions" role="cell"><div class="actions">
                     <a class="button icon" href={'/jobs/' + job.id + '/edit'} aria-label={'Edit ' + job.name} title="Edit"><Pencil size={15}/></a>
                     <button disabled={!!jobActions[job.id]} class="icon" aria-label={'Run ' + job.name + ' now'} title="Run now" onclick={() => action(job, 'run')}>{#if jobActions[job.id] === 'run'}<LoaderCircle class="spin" size={15}/>{:else}<Zap size={15}/>{/if}</button>
-                    {#if job.state === 'active' || job.state === 'paused' || job.state === 'blocked'}
-                      <button disabled={!!jobActions[job.id]} class="icon" title={job.enabled ? 'Pause' : 'Resume'} aria-label={(job.enabled ? 'Pause ' : 'Resume ') + job.name} onclick={() => action(job, job.enabled ? 'pause' : 'resume')}>
-                        {#if jobActions[job.id] === 'pause' || jobActions[job.id] === 'resume'}<LoaderCircle class="spin" size={15}/>{:else if job.enabled}<Pause size={15}/>{:else}<Play size={15}/>{/if}</button>
-                    {/if}</div></td></tr>
+                    <JobActions {job} pending={!!jobActions[job.id]} action={command => action(job, command)}/></div></td></tr>
               {/each}</tbody></table></div>
           {/if}
         </section>
@@ -481,7 +487,7 @@
             <button disabled={!!jobActions[details.id]} class="danger" onclick={() => action(details!, 'delete')}>{#if jobActions[details.id] === 'delete'}<LoaderCircle class="spin" size={16}/>{:else}<Trash2 size={16}/>{/if} Delete</button>
           </div>
         </section>
-        {#if analytics}<Overview data={analytics} {timezone} retention={settings.retention} saveWriteMode={settings.saveWriteMode} compact/>{/if}
+        {#if analytics}{#key details.id + ':' + settings.retention}<Overview data={analytics} job={details.id} {timezone} retention={settings.retention} saveWriteMode={settings.saveWriteMode} compact/>{/key}{/if}
         {#key details.id}
           <RunHistory job={details.id} {timezone} {monitor}/>
           <JobTimings job={details.id} {timezone} saveWriteMode={settings.saveWriteMode}/>
@@ -502,6 +508,10 @@
             {savePreferences} {saveDefaults} {saveTarget} {removeTarget} revoke={() => sessionAction(true)}/>
           <section class="panel section">
             <h2>Appearance</h2>
+            <label class="theme-setting">Table density<select value={density} onchange={event => {
+              density = event.currentTarget.value === 'compact' ? 'compact' : 'comfortable';
+              try { localStorage.setItem('croncoil-density', density); } catch { /* Browser storage is optional. */ }
+            }}><option value="comfortable">Comfortable</option><option value="compact">Compact</option></select></label>
             <label class="theme-setting">Color theme<select value={theme} onchange={(event) => setTheme(event.currentTarget.value as Theme)}>
               <option value="system">Match this device</option><option value="light">Light</option><option value="dark">Dark</option>
             </select><small>Applies to this browser.</small></label>

@@ -1,15 +1,18 @@
 <script lang="ts">
   import { Activity, ArrowUpRight, CalendarClock, CheckCircle2, Clock3, Timer, TriangleAlert } from '@lucide/svelte';
-  import { when } from './client';
-  import type { Analytics } from './model';
-  let { data, timezone, saveWriteMode, now, retention, compact = false }: {
-    data: Analytics; timezone: string; saveWriteMode: boolean; now?: number; retention: number; compact?: boolean;
+  import { onDestroy } from 'svelte';
+  import { api, message, when } from './client';
+  import type { Analytics, AnalyticsHistory, HistoryRange } from './model';
+  import RangePicker from './RangePicker.svelte';
+  let { data, timezone, saveWriteMode, now, retention, job, compact = false }: {
+    data: Analytics; timezone: string; saveWriteMode: boolean; now?: number; retention: number; job?: string; compact?: boolean;
   } = $props();
 
   const count = new Intl.NumberFormat('en-IN').format;
   const shortCount = new Intl.NumberFormat('en-IN', { notation: 'compact', maximumFractionDigits: 1 }).format;
   const weekday = new Intl.DateTimeFormat('en-IN', { weekday: 'short', timeZone: 'UTC' });
   const dateLabel = new Intl.DateTimeFormat('en-IN', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+  const hourLabel = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: 'UTC' });
   const relative = new Intl.RelativeTimeFormat('en', { numeric: 'always' });
   const runKinds = { monitor: 'Monitor', cron: 'Cron', interval: 'Interval', random: 'Random interval', once: 'One-time' };
   function startsIn(next: number, from: number) {
@@ -20,10 +23,40 @@
     return relative.format(Math.floor(minutes / 1440), 'day');
   }
   let selectedDate = $state<string>();
-  let selected = $derived(data.activity.find(day => day.day === selectedDate) ?? data.activity.at(-1));
-  let total = $derived(data.success + data.failures);
-  let scale = $derived(Math.max(4, Math.ceil(Math.max(0, ...data.activity.map(day => day.success + day.failures)) / 4) * 4));
+  let range = $state<HistoryRange>('7d');
+  let history = $state<Partial<Record<HistoryRange, AnalyticsHistory & { at: number }>>>({});
+  let pending = $state(false);
+  let rangeIssue = $state('');
+  let request: AbortController | undefined;
+  let snapshot = $derived(range === '7d' ? { ...data, at: data.historyAt } : history[range]);
+  let activity = $derived(snapshot?.activity ?? []);
+  let selected = $derived(activity.find(day => day.day === selectedDate) ?? activity.at(-1));
+  let total = $derived((snapshot?.success ?? 0) + (snapshot?.failures ?? 0));
+  let scale = $derived(Math.max(4, Math.ceil(Math.max(0, ...activity.map(day => day.success + day.failures)) / 4) * 4));
   let ticks = $derived([scale, scale * .75, scale / 2, scale * .25, 0]);
+  let rangeLabel = $derived(range === '24h' ? '24 UTC hours' : range === '30d' ? '30 UTC days' : '7 UTC days');
+  onDestroy(() => request?.abort());
+  async function selectRange(value: HistoryRange, force = false) {
+    range = value;
+    rangeIssue = '';
+    request?.abort();
+    pending = false;
+    if (value === '7d' || (history[value] && !force)) return;
+    request = new AbortController();
+    const signal = request.signal;
+    pending = true;
+    const query = new URLSearchParams({ range: value });
+    if (job) query.set('job', job);
+    try {
+      const result = await api<AnalyticsHistory & { at: number }>('analytics?' + query, 'GET', undefined, signal);
+      if (!signal.aborted) history[value] = result;
+    } catch (error) { if (!signal.aborted) rangeIssue = message(error); }
+    finally { if (!signal.aborted) pending = false; }
+  }
+  function bucketLabel(value: string) {
+    const date = new Date(value);
+    return range === '24h' ? dateLabel.format(date) + ', ' + hourLabel.format(date) + ' UTC' : dateLabel.format(date);
+  }
 </script>
 
 <div class="stats" class:compact>
@@ -33,14 +66,14 @@
     </section>
   {/if}
   <section class="panel stat"><h2><span class="metric-icon"><Activity size={17}/></span> Executions</h2>
-    <strong>{count(total)}</strong><p>{count(data.success)} succeeded <span aria-hidden="true">·</span> {count(data.failures)} unsuccessful</p>
+    <strong>{snapshot ? count(total) : '—'}</strong><p>{snapshot ? count(snapshot.success) + ' succeeded · ' + count(snapshot.failures) + ' unsuccessful' : 'Waiting for range data'}</p>
   </section>
   <section class="panel stat"><h2><span class="metric-icon"><CheckCircle2 size={17}/></span> Run success rate</h2>
-    <strong>{total ? (100 * data.success / total).toFixed(1) + '%' : '—'}</strong><p>{total ? count(data.success) + ' of ' + count(total) + ' runs · 7 UTC days' : 'No runs yet in this period'}</p>
+    <strong>{snapshot && total ? (100 * snapshot.success / total).toFixed(1) + '%' : '—'}</strong><p>{snapshot && total ? count(snapshot.success) + ' of ' + count(total) + ' runs · ' + rangeLabel : snapshot ? 'No runs yet in this period' : 'Waiting for range data'}</p>
   </section>
   <section class="panel stat"><h2><span class="metric-icon"><Timer size={17}/></span> Recorded latency</h2>
-    <strong>{data.latency == null ? '—' : count(Math.round(data.latency))}{#if data.latency != null}<span class="stat-unit">ms</span>{/if}</strong>
-    <p>{data.latency == null ? 'No timed HTTP attempts' : saveWriteMode ? 'Average · retained attempts only' : 'Average · completed HTTP attempts'}</p>
+    <strong>{snapshot?.latency == null ? '—' : count(Math.round(snapshot.latency))}{#if snapshot?.latency != null}<span class="stat-unit">ms</span>{/if}</strong>
+    <p>{!snapshot ? 'Waiting for range data' : snapshot.latency == null ? 'No timed HTTP attempts' : saveWriteMode ? 'Average · retained attempts only' : 'Average · completed HTTP attempts'}</p>
   </section>
 </div>
 
@@ -63,35 +96,38 @@
   {/if}
   <section class="panel section activity-panel">
     <div class="section-heading activity-head">
-      <div><h2>Execution activity</h2><p class="help">Last 7 UTC days{#if retention < 7} · {retention}-day retention{/if}</p>
-        {#if data.historyAt}<p class="help">History refreshed {when(data.historyAt, timezone)}</p>{/if}</div>
-      {#if total}<div class="legend"><span><i class="good-bar"></i>Success</span><span><i class="fail-bar"></i>Unsuccessful</span></div>{/if}
+      <div><h2>Execution activity</h2><p class="help">Last {rangeLabel}{retention < (range === '30d' ? 30 : 7) && range !== '24h' ? ' · ' + retention + '-day retention' : ''}</p>
+        {#if snapshot?.at}<p class="help">History refreshed {when(snapshot.at, timezone)}{#if range !== '7d'} <button type="button" class="text-button" disabled={pending} onclick={() => selectRange(range, true)}>Refresh range</button>{/if}</p>{/if}</div>
+      <RangePicker value={range} label="Execution activity range" select={selectRange}/>
     </div>
-    {#if total}
-      <div class="chart" role="group" aria-label="Daily successful and unsuccessful runs">
+    {#if pending}<p class="help" role="status">Loading activity…</p>{/if}
+    {#if rangeIssue}<p class="error" role="alert">{rangeIssue}<button type="button" onclick={() => selectRange(range, true)}>Retry</button></p>{/if}
+    {#if snapshot && total}
+      <div class="legend"><span><i class="good-bar"></i>Success</span><span><i class="fail-bar"></i>Unsuccessful</span></div>
+      <div class="chart" class:extended-chart={range !== '7d'} role="group" aria-label={range === '24h' ? 'Hourly successful and unsuccessful runs' : 'Daily successful and unsuccessful runs'}>
         <div class="chart-axis" aria-hidden="true">{#each ticks as value}<span>{shortCount(value)}</span>{/each}</div>
-        <div class="chart-plot">
+        <div class="chart-plot" style:--bucket-count={activity.length}>
           <div class="chart-grid" aria-hidden="true">{#each ticks as _}<i></i>{/each}</div>
-          {#each data.activity as day (day.day)}
+          {#each activity as day, index (day.day)}
             <button type="button" class="chart-day" aria-pressed={day.day === selected?.day}
-              aria-label={dateLabel.format(new Date(day.day)) + ', ' + count(day.success) + ' successful, ' + count(day.failures) + ' unsuccessful'}
+              aria-label={bucketLabel(day.day) + ', ' + count(day.success) + ' successful, ' + count(day.failures) + ' unsuccessful'}
               onclick={() => selectedDate = day.day}>
               <span class="bar-track" aria-hidden="true">
                 {#if day.failures}<span class="bar fail-bar" style:height={day.failures / scale * 100 + '%'}></span>{/if}
                 {#if day.success}<span class="bar good-bar" style:height={day.success / scale * 100 + '%'}></span>{/if}
               </span>
-              <span aria-hidden="true">{weekday.format(new Date(day.day))}</span>
+              <span aria-hidden="true">{range === '7d' ? weekday.format(new Date(day.day)) : index % 4 === 0 ? range === '24h' ? hourLabel.format(new Date(day.day)) : new Date(day.day).getUTCDate() : ''}</span>
             </button>
           {/each}
         </div>
       </div>
       {#if selected}
         <div class="chart-summary" aria-live="polite">
-          <strong>{dateLabel.format(new Date(selected.day))}</strong>
+          <strong>{bucketLabel(selected.day)}</strong>
           <span>{count(selected.success)} successful</span><span>{count(selected.failures)} unsuccessful</span>
         </div>
       {/if}
-    {:else}
+    {:else if snapshot && !pending}
       <div class="empty chart-empty"><span class="empty-icon"><Activity size={22}/></span><p>Execution activity appears after your first run.</p></div>
     {/if}
   </section>

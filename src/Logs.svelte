@@ -2,10 +2,10 @@
   import { untrack } from 'svelte';
   import { ArrowDown, ChevronDown, Copy, List, LoaderCircle, Search } from '@lucide/svelte';
   import { api, message, when } from './client';
-  import type { Attempt } from './model';
+  import { methods, type Attempt } from './model';
   import PageSkeleton from './PageSkeleton.svelte';
 
-  type Filters = { job?: string; q: string; outcome: string; range: string };
+  type Filters = { job?: string; q: string; outcome: string; range: string; method: string };
   let { timezone, job, initialOutcome = '', initialAttempt, standalone = false, revision, refresh }: {
     timezone: string; job?: string; initialOutcome?: string; initialAttempt?: string; standalone?: boolean; revision: number; refresh: number;
   } = $props();
@@ -13,7 +13,8 @@
   let q = $state('');
   let outcome = $state(untrack(() => ['success', 'failure', 'interrupted', 'running', 'unsuccessful'].includes(initialOutcome) ? initialOutcome : ''));
   let range = $state('');
-  let autoRefresh = $derived(!q.trim() && !outcome);
+  let method = $state('');
+  let autoRefresh = $derived(!q.trim() && !outcome && !method);
   let loading = $state(true);
   let loadingMore = $state(false);
   let issue = $state('');
@@ -27,11 +28,11 @@
   let seenRefresh: number | undefined;
   let hasOlderPages = false;
   $effect(() => {
-    const filters = { job, q: q.trim(), outcome, range };
+    const filters = { job, q: q.trim(), outcome, range, method };
     void revision;
     const delay = previousFilters && previousFilters.q !== filters.q ? 300 : 0;
     if (!previousFilters || previousFilters.job !== filters.job || previousFilters.q !== filters.q ||
-        previousFilters.outcome !== filters.outcome || previousFilters.range !== filters.range) {
+        previousFilters.outcome !== filters.outcome || previousFilters.range !== filters.range || previousFilters.method !== filters.method) {
       hasSnapshot = false;
       issue = '';
       stale = false;
@@ -60,7 +61,7 @@
     if (!quiet) issue = '';
     retryCursor = cursor;
     try {
-      const filters = new URLSearchParams({ q: query.q, outcome: query.outcome, range: query.range });
+      const filters = new URLSearchParams({ q: query.q, outcome: query.outcome, range: query.range, method: query.method });
       if (cursor) filters.set('cursor', cursor);
       if (query.job) filters.set('job', query.job);
       const incoming = await api<typeof data>('logs?' + filters.toString(), 'GET', undefined, controller.signal);
@@ -110,6 +111,10 @@
     <select aria-label="Filter by time" bind:value={range}>
       <option value="">All retained time</option><option value="24h">Last 24 hours</option><option value="7d">Last 7 days</option>
     </select>
+    <select aria-label="Filter by HTTP method" bind:value={method}>
+      <option value="">All methods</option>{#each methods as value}<option value={value}>{value}</option>{/each}
+      <option value="unknown">Unknown method</option>
+    </select>
     {#if job && standalone}<a class="button" href={outcome ? '/logs?outcome=' + outcome : '/logs'}>All jobs</a>{/if}
     {#if loading && hasSnapshot && !loadingMore}
       <span class="toolbar-count toolbar-progress" role="status"><LoaderCircle class="spin" size={14}/> Updating…</span>
@@ -119,13 +124,13 @@
   </div>
   {#if issue}
     <p class={stale ? 'notice stale-notice inset' : 'error inset'} role={stale ? 'status' : 'alert'}>
-      {#if stale}Couldn’t refresh. Showing the last loaded history. {/if}{issue}<button disabled={loading} onclick={() => load({ job, q: q.trim(), outcome, range }, retryCursor)}>Retry</button>
+      {#if stale}Couldn’t refresh. Showing the last loaded history. {/if}{issue}<button disabled={loading} onclick={() => load({ job, q: q.trim(), outcome, range, method }, retryCursor)}>Retry</button>
     </p>
   {/if}
   {#if loading && !hasSnapshot}<PageSkeleton title="Execution history" layout="rows"/>
   {:else if hasSnapshot && !data.rows.length}
     <div class="empty"><span class="empty-icon"><List size={22}/></span><p>No executions match this view.</p>
-      {#if q || outcome || range}<button onclick={() => { q = outcome = range = ''; }}>Clear filters</button>{/if}
+      {#if q || outcome || range || method}<button onclick={() => { q = outcome = range = method = ''; }}>Clear filters</button>{/if}
     </div>
   {:else if hasSnapshot}
     <!-- svelte-ignore a11y_no_redundant_roles (Preserve table semantics when mobile rows use CSS grid.) -->
@@ -138,7 +143,7 @@
         {#each data.rows as row (row.id)}
           <tr role="row">
             <td class="log-identity" role="cell"><button class="row-link log-toggle" aria-expanded={selected === row.id} onclick={() => openAttempt(row.id)}><ChevronDown size={15}/><span>{row.job_name}</span></button>
-              <small>{row.source} · attempt {row.attempt}</small></td>
+              <small>{row.method ?? 'Unknown method'} · {row.source} · attempt {row.attempt}</small></td>
             <td class="log-start" role="cell"><span class="mobile-label" aria-hidden="true">Started</span>{when(row.started, timezone)}</td>
             <td class="log-outcome" role="cell">
               <span class={'badge ' + (row.readiness === 'retrying' ? 'running' : row.outcome)}>
@@ -166,6 +171,6 @@
         {/each}
       </tbody>
     </table></div>
-    {#if data.next !== null}<div class="inset"><button disabled={loading || !!issue} onclick={() => load({ job, q: q.trim(), outcome, range }, data.next)}>{#if loadingMore}<LoaderCircle class="spin" size={15}/> Loading more…{:else}<ArrowDown size={15}/> Load more{/if}</button></div>{/if}
+    {#if data.next !== null}<div class="inset"><button disabled={loading || !!issue} onclick={() => load({ job, q: q.trim(), outcome, range, method }, data.next)}>{#if loadingMore}<LoaderCircle class="spin" size={15}/> Loading more…{:else}<ArrowDown size={15}/> Load more{/if}</button></div>{/if}
   {/if}
 </section>
