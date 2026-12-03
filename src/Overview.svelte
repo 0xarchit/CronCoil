@@ -50,7 +50,7 @@
       {#if !data.recent.length}
         <div class="empty attention-empty"><span class="empty-icon"><CheckCircle2 size={22}/></span><p>No failed attempts recorded.</p></div>
       {:else}
-        <ul class="plain-list failure-list">{#each data.recent as attempt (attempt.id)}
+        <ul class="plain-list failure-list">{#each data.recent.slice(0, 3) as attempt (attempt.id)}
           <li><a class="failure-item" href={'/logs?' + new URLSearchParams({ job: attempt.job_id, outcome: attempt.outcome, attempt: attempt.id })}>
             <span class="failure-icon"><TriangleAlert size={16}/></span>
             <div><strong>{attempt.job_name}</strong><small>{attempt.error ?? attempt.outcome}</small>

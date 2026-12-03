@@ -35,7 +35,7 @@
         {/each}
       </div>
     </div>
-    <p class="help timing-coverage">{when(start, timezone)}{#if end > start} to {when(end, timezone)}{/if}</p>
+    <p class="help timing-coverage">{when(start, timezone)}{#if end > start}{' to ' + when(end, timezone)}{/if}</p>
     <div class="timing-selection">
       <strong>{unit(selected.value)}</strong><span>{selected.outcome} · {when(selected.started, timezone)}</span>
     </div>
