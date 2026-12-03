@@ -21,8 +21,9 @@ export async function buildSite(output, repositoryUrl) {
   });
   const index = resolve(directory, 'index.html');
   const html = await readFile(index, 'utf8');
-  if (!html.includes('data-repository=""')) throw new Error('Missing repository placeholder in site/index.html.');
-  await writeFile(index, html.replace('data-repository=""', 'data-repository="' + repository + '"'));
+  const repoLinks = /href="https:\/\/github\.com\/0xarchit\/CronCoil(?=["#/])/g;
+  if (!repoLinks.test(html)) throw new Error('Missing repository links in site/index.html.');
+  await writeFile(index, html.replace(repoLinks, 'href="' + repository));
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
