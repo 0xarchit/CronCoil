@@ -13,6 +13,7 @@
   let q = $state('');
   let outcome = $state(untrack(() => ['success', 'failure', 'interrupted', 'running', 'unsuccessful'].includes(initialOutcome) ? initialOutcome : ''));
   let range = $state('');
+  let autoRefresh = $derived(!q.trim() && !outcome);
   let loading = $state(true);
   let loadingMore = $state(false);
   let issue = $state('');
@@ -46,7 +47,7 @@
   $effect(() => {
     const revision = refresh;
     if (seenRefresh !== undefined) untrack(() => {
-      if (!loading && !hasOlderPages && previousFilters) void load(previousFilters, null, true);
+      if (autoRefresh && !loading && !hasOlderPages && previousFilters) void load(previousFilters, null, true);
     });
     seenRefresh = revision;
   });
@@ -112,6 +113,8 @@
     {#if job && standalone}<a class="button" href={outcome ? '/logs?outcome=' + outcome : '/logs'}>All jobs</a>{/if}
     {#if loading && hasSnapshot && !loadingMore}
       <span class="toolbar-count toolbar-progress" role="status"><LoaderCircle class="spin" size={14}/> Updating…</span>
+    {:else if !autoRefresh}
+      <span class="toolbar-count">Use Refresh to check filtered logs again.</span>
     {/if}
   </div>
   {#if issue}

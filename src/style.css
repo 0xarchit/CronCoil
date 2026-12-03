@@ -277,6 +277,8 @@ form > button { justify-self: start; }
 .run-title, .failure-item { display: flex; align-items: center; gap: .56rem; min-width: 0; }
 .run-title { color: var(--text); font-weight: 630; }
 .run-title:hover, .run-title svg { color: var(--accent); }
+.run-summary { min-width: 0; overflow-wrap: anywhere; }
+.run-kind { padding-inline-start: 1.5rem; }
 .run-history { gap: 0; }
 .run-history > div:not([hidden]) + div:not([hidden]) { display: grid; gap: .8rem; margin-top: .85rem; }
 .history-toolbar { display: flex; gap: .75rem; align-items: end; flex-wrap: wrap; }

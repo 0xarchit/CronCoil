@@ -116,7 +116,7 @@ export class Store {
   settings(): Settings { return { ...defaultSettings, ...this.get('preferences', defaultSettings) }; }
   notificationDefaults() { return this.get('notificationDefaults', emptyNotificationDefaults); }
   job(id: string) { return this.one<JobRow>('SELECT * FROM jobs WHERE id = ? AND deleted = 0', id); }
-  config(job: JobRow): Omit<JobInput, 'request'> {
+  config(job: Pick<JobRow, 'config'>): Omit<JobInput, 'request'> {
     const config: Omit<JobInput, 'request'> = JSON.parse(job.config);
     return { ...config, notificationMode: config.notificationMode ?? (config.notificationIds.length ? 'custom' : 'default') };
   }
@@ -133,16 +133,21 @@ export class Store {
       ON CONFLICT(day) DO UPDATE SET attempts = attempts + excluded.attempts`, utcDay(now), attempts);
   }
   cleanupDue(retention: number) {
-    const oldest = this.one<{ at: number | null }>(`SELECT MIN(at) AS at FROM (
-      SELECT MIN(a.finished) AS at FROM attempts a JOIN runs r ON r.id = a.run_id WHERE r.finished IS NOT NULL
-      UNION ALL SELECT MIN(finished) FROM deliveries
-      UNION ALL SELECT MIN(finished) FROM runs r
-        WHERE NOT EXISTS (SELECT 1 FROM attempts a WHERE a.run_id = r.id)
+    const attempt = this.one<{ finished: number }>(`SELECT a.finished FROM attempts a
+      WHERE a.finished IS NOT NULL AND EXISTS (SELECT 1 FROM runs r WHERE r.id = a.run_id AND r.finished IS NOT NULL)
+      ORDER BY a.finished LIMIT 1`)?.finished;
+    const delivery = this.one<{ at: number | null }>('SELECT MIN(finished) AS at FROM deliveries')?.at;
+    const child = Math.min(attempt ?? Infinity, delivery ?? Infinity);
+    // A childless run can only move the deadline earlier than the first expiring attempt or delivery.
+    const childless = this.one<{ finished: number }>(`SELECT r.finished FROM runs r
+      WHERE r.finished IS NOT NULL AND r.finished < ?
+        AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.run_id = r.id)
         AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.run_id = r.id)
-    )`)?.at;
+      ORDER BY r.finished LIMIT 1`, Number.isFinite(child) ? child : Number.MAX_SAFE_INTEGER)?.finished;
+    const oldest = Math.min(child, childless ?? Infinity);
     const deleted = this.one(`SELECT 1 FROM jobs j WHERE deleted = 1
       AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.job_id = j.id) LIMIT 1`);
-    const deadline = deleted ? 0 : oldest == null ? Infinity : oldest + retention * DAY;
+    const deadline = deleted ? 0 : oldest + retention * DAY;
     return Math.max(deadline, this.get('cleanupAt', 0));
   }
   cleanup(now: number, retention: number) {
@@ -238,21 +243,26 @@ export class Store {
     return { reads, history: { latency, activity, success: activity.reduce((sum, row) => sum + row.success, 0),
       failures: activity.reduce((sum, row) => sum + row.failures, 0) } };
   }
-  analyticsCurrent(job?: string, boundedRecent = false): Omit<Analytics, keyof AnalyticsHistory> {
+  analyticsCurrent(job?: string, dashboard = false): Omit<Analytics, keyof AnalyticsHistory> {
     const args = job ? [job] : [];
     const scope = job ? ' AND job_id = ?' : '';
     const counts = this.one<{ total: number; active: number; paused: number }>(`
       SELECT COUNT(*) AS total, COALESCE(SUM(enabled = 1 AND completed = 0 AND
         (next IS NOT NULL OR EXISTS (SELECT 1 FROM runs WHERE job_id = jobs.id AND finished IS NULL))), 0) AS active,
         COALESCE(SUM(enabled = 0 AND completed = 0), 0) AS paused FROM jobs WHERE deleted = 0${job ? ' AND id = ?' : ''}`, ...args)!;
-    const recent = boundedRecent
+    const recent = dashboard
       ? this.rows<Attempt>(`SELECT * FROM (
           SELECT * FROM attempts ${job ? 'WHERE job_id = ?' : ''} ORDER BY started DESC, id DESC LIMIT 50
         ) WHERE outcome IN ('failure','interrupted') ORDER BY started DESC, id DESC LIMIT 6`, ...args)
       : this.rows<Attempt>("SELECT * FROM attempts WHERE outcome IN ('failure','interrupted')" + scope + ' ORDER BY started DESC LIMIT 6', ...args);
-    return { ...counts, recent,
-      upcoming: this.rows('SELECT id, name, next FROM jobs WHERE enabled = 1 AND deleted = 0 AND next IS NOT NULL' +
-        (job ? ' AND id = ?' : '') + ' ORDER BY next LIMIT 6', ...args) };
+    const upcoming = this.rows<Analytics['upcoming'][number] & { config?: string }>(
+      `SELECT id, name, next${dashboard ? ', config' : ''} FROM jobs WHERE enabled = 1 AND deleted = 0 AND next IS NOT NULL` +
+        (job ? ' AND id = ?' : '') + ' ORDER BY next LIMIT 6', ...args);
+    return { ...counts, recent, upcoming: upcoming.map(({ config, ...row }) => {
+      if (config === undefined) return row;
+      const { schedule, tags } = this.config({ config });
+      return { ...row, kind: tags.some(tag => tag.toLowerCase() === 'monitor') ? 'monitor' : schedule.kind.type };
+    }) };
   }
   analytics(now: number, job?: string): Analytics {
     return { ...this.analyticsCurrent(job), ...this.analyticsHistory(now, job).history };

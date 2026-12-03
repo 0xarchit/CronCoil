@@ -14,7 +14,7 @@ npm run check:cli-package
 
 The Worker build writes `bundle.json` and `release.json` to `.wrangler/cli-release/`. The package check runs from an empty directory against the packaged CLI.
 
-To measure dashboard reads with empty, typical, and full seven-day history, run `node --experimental-strip-types scripts/benchmark-dashboard.mjs` after the build. The benchmark uses local fixtures and writes `.wrangler/dashboard-benchmark.json`. Its `overview` sample measures an uncached request, and its `background` sample measures reuse of that history snapshot.
+To check dashboard reads with empty, typical, and full seven-day history, run `node --experimental-strip-types scripts/benchmark-dashboard.mjs` after the build. The benchmark writes `.wrangler/dashboard-benchmark.json` and checks that cached Overview and unfiltered Logs requests each read at most 100 SQLite rows per fixture. It also checks that sampled dashboard requests with cleanup pending in the future write zero rows and set zero alarms. The report includes uncached Overview, filtered Logs, and on-demand history costs separately.
 
 ## Preview the product site
 

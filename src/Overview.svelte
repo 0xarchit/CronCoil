@@ -11,6 +11,7 @@
   const weekday = new Intl.DateTimeFormat('en-IN', { weekday: 'short', timeZone: 'UTC' });
   const dateLabel = new Intl.DateTimeFormat('en-IN', { month: 'short', day: 'numeric', timeZone: 'UTC' });
   const relative = new Intl.RelativeTimeFormat('en', { numeric: 'always' });
+  const runKinds = { monitor: 'Monitor', cron: 'Cron', interval: 'Interval', random: 'Random interval', once: 'One-time' };
   function startsIn(next: number, from: number) {
     const minutes = Math.ceil((next - from) / 60000);
     if (minutes <= 0) return 'Due';
@@ -99,7 +100,8 @@
     <div class="section-heading"><div><h2>Upcoming runs</h2><p class="help">{timezone}</p></div><a href="/jobs" class="subtle-link">View jobs <ArrowUpRight size={14}/></a></div>
     {#if !data.upcoming.length}<p class="help compact-empty">No upcoming runs.</p>{/if}
     <ul class="plain-list run-list">{#each data.upcoming as job (job.id)}
-      <li><a class="run-title" href={'/jobs/' + job.id}><Clock3 size={15}/><span>{job.name}</span></a>
+      <li><div class="run-summary"><a class="run-title" href={'/jobs/' + job.id}><Clock3 size={15}/><span>{job.name}</span></a>
+        {#if job.kind}<small class="run-kind">{runKinds[job.kind]}</small>{/if}</div>
         <div class="run-time"><time datetime={new Date(job.next).toISOString()}>{when(job.next, timezone)}</time>
           {#if now}<small>{startsIn(job.next, now)}</small>{/if}</div></li>
     {/each}</ul>

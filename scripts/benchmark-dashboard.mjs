@@ -63,8 +63,8 @@ async function workload(count, logging) {
     const jobs = [];
     for (let i = 0; i < 10; i++) {
       const response = await api('jobs', 'POST', {
-        name: 'Retained job ' + i, enabled: false,
-        schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 5 } },
+        name: 'Retained job ' + i, enabled: true,
+        schedule: { timezone: 'UTC', start: Date.now() + 6 * 60 * 60_000, kind: { type: 'interval', minutes: 5 } },
         request: { url: 'https://' + receiver + '/' },
       });
       assert.equal(response.status, 201);
@@ -118,7 +118,9 @@ async function workload(count, logging) {
     const history = await get('jobs/' + job + '/runs');
     const timings = await get('jobs/' + job + '/runs?timings=1');
     const older = history.data.next ? await get('jobs/' + job + '/runs?cursor=' + history.data.next) : null;
-    const snapshot = { runs: count, logging, overview, background, detail, history, older, timings };
+    const logs = await get('logs');
+    const filteredLogs = await get('logs?outcome=unsuccessful');
+    const snapshot = { runs: count, logging, overview, background, detail, history, older, timings, logs, filteredLogs };
     const versions = {};
     for (const [label, value] of Object.entries(snapshot)) {
       if (!value || typeof value !== 'object') { versions[label] = value; continue; }
@@ -141,3 +143,15 @@ for (const [count, logging] of [[0, 'save-writes'], [20_160, 'save-writes'], [28
 const output = resolve(values.out);
 await mkdir(dirname(output), { recursive: true });
 await writeFile(output, JSON.stringify(result, null, 2) + '\n');
+
+if (!values.legacy) {
+  for (const { runs, logging, background, logs, ...samples } of result) {
+    const fixture = `${runs} retained runs, ${logging}`;
+    assert.ok(background.readRows <= 100, `${fixture}: warm Overview read ${background.readRows} rows`);
+    assert.ok(logs.readRows <= 100, `${fixture}: unfiltered Logs read ${logs.readRows} rows`);
+    for (const sample of [background, logs, ...Object.values(samples)].filter(Boolean)) {
+      assert.equal(sample.writtenRows, 0, `${fixture}: dashboard wrote SQLite rows`);
+      assert.equal(sample.setAlarms, 0, `${fixture}: dashboard scheduled an alarm`);
+    }
+  }
+}

@@ -132,7 +132,7 @@ export interface Analytics {
   failures: number;
   latency: number | null;
   activity: { day: string; success: number; failures: number }[];
-  upcoming: { id: string; name: string; next: number }[];
+  upcoming: { id: string; name: string; next: number; kind?: ScheduleKind['type'] | 'monitor' }[];
   recent: Attempt[];
   historyAt?: number;
 }

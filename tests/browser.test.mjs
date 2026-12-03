@@ -220,6 +220,7 @@ test('production dashboard schedules an India-time job that executes with the br
       const mobileRequests = [];
       mobile.on('request', request => mobileRequests.push(new URL(request.url()).pathname));
       mobile.on('pageerror', error => errors.push(error.message));
+      await mobile.clock.install();
       const navigation = await mobile.goto(start + '/logs');
       assert.equal(navigation.headers()['cache-control'], 'no-store');
       await mobile.getByRole('button', { name: 'Scheduled from India' }).click();
@@ -231,6 +232,17 @@ test('production dashboard schedules an India-time job that executes with the br
       assert.equal((await mobile.request.get(start + '/assets/croncoil.svg')).status(), 200);
       assert.equal(await mobile.getByText('Ready', { exact: true }).count(), 1);
       assert.equal(await mobile.getByText('Time to readiness', { exact: true }).count(), 1);
+      const logReads = () => mobileRequests.filter(path => path === '/api/v1/logs').length;
+      const outcomes = mobile.getByRole('combobox', { name: 'Filter by outcome' });
+      const nextLogs = () => mobile.waitForResponse(response => new URL(response.url()).pathname === '/api/v1/logs');
+      await Promise.all([nextLogs(), outcomes.selectOption('success')]);
+      await mobile.getByText('Use Refresh to check filtered logs again.').waitFor();
+      const filteredReads = logReads();
+      await mobile.clock.runFor(31_000);
+      assert.equal(logReads(), filteredReads, 'A filtered log view does not repeat a potentially full scan');
+      await Promise.all([nextLogs(), mobile.getByRole('button', { name: 'Refresh logs' }).click()]);
+      await Promise.all([nextLogs(), outcomes.selectOption('')]);
+      await Promise.all([nextLogs(), mobile.clock.runFor(31_000)]);
       await mobile.getByRole('button', { name: 'Open navigation' }).click();
       await mobile.getByRole('button', { name: 'Dark mode' }).click();
       assert.equal(await mobile.locator('html').getAttribute('data-theme'), 'dark');

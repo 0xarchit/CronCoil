@@ -100,10 +100,13 @@ test('dashboard history can reuse a snapshot while current failures update and m
   assert.equal(automatic.failures, 0);
   assert.equal(automatic.recent[0].job_id, job.id);
   assert.equal(automatic.active, 1);
+  assert.deepEqual(automatic.upcoming, [{ id: job.id, name: job.name, next: job.next, kind: 'once' }]);
   const manual = (await api(path + '&refresh=fresh')).result;
   assert.equal(manual.failures, 1);
   assert.ok(manual.historyAt > first.historyAt);
-  assert.equal((await api('analytics')).result.historyAt, undefined);
+  const { result: legacy } = await api('analytics');
+  assert.equal(legacy.historyAt, undefined);
+  assert.deepEqual(legacy.upcoming, [{ id: job.id, name: job.name, next: job.next }]);
 
   assert.equal((await api('settings', 'PUT', { ...settings, retention: 1 })).status, 200);
   assert.ok((await api(path)).result.historyAt > manual.historyAt);
@@ -447,7 +450,7 @@ test('login rate-limit state affects only the client it belongs to', async t => 
   finally { checked.close(); }
 });
 
-test('history expires even when the installation has no enabled jobs', async t => {
+test('retention expires attempts and unlogged runs even with no enabled jobs', async t => {
   const persist = await mkdtemp(resolve('.wrangler', 'idle-retention-'));
   let mf = await runtime({ persist, onFetch: () => new Response(null, { status: 204 }) });
   t.after(() => mf?.dispose());
@@ -460,20 +463,26 @@ test('history expires even when the installation has no enabled jobs', async t =
   await mf.dispose();
   const db = await openDatabase(persist);
   const finished = Date.now() - 86_400_000 + 1900;
+  const childlessFinished = finished + 220;
   try {
     db.prepare('UPDATE runs SET finished = ?').run(finished);
     db.prepare('UPDATE attempts SET finished = ?').run(finished);
+    db.prepare("INSERT INTO runs VALUES (?, ?, ?, ?, 'scheduled', ?, 'success', ?)")
+      .run('childless', job.id, job.name, job.revision, childlessFinished - 200, childlessFinished);
     db.exec("UPDATE settings SET value = '0' WHERE key = 'cleanupAt'");
   } finally { db.close(); }
   mf = await runtime({ persist });
   const after = sessionClient(mf);
   await after('login', 'POST', { token: owner });
   await after('session');
-  await new Promise(resolve => setTimeout(resolve, Math.max(0, finished + 86_400_000 + 650 - Date.now())));
+  await new Promise(resolve => setTimeout(resolve, Math.max(0, childlessFinished + 86_400_000 + 650 - Date.now())));
   await mf.dispose();
   mf = undefined;
   const checked = await openDatabase(persist);
-  try { assert.equal(checked.prepare('SELECT COUNT(*) AS count FROM attempts').get().count, 0); }
+  try {
+    assert.equal(checked.prepare('SELECT COUNT(*) AS count FROM attempts').get().count, 0);
+    assert.equal(checked.prepare('SELECT COUNT(*) AS count FROM runs').get().count, 0);
+  }
   finally { checked.close(); }
 });
 
