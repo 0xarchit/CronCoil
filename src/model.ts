@@ -134,4 +134,6 @@ export interface Analytics {
   activity: { day: string; success: number; failures: number }[];
   upcoming: { id: string; name: string; next: number }[];
   recent: Attempt[];
+  historyAt?: number;
 }
+export type AnalyticsHistory = Pick<Analytics, 'success' | 'failures' | 'latency' | 'activity'>;

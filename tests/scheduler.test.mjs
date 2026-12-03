@@ -83,6 +83,32 @@ test('Save Write Mode defaults on, logs failed attempts and keeps run counts', a
   await eventually(async () => (await api('logs')).result.rows.some(row => row.outcome === 'success'));
 });
 
+test('dashboard history can reuse a snapshot while current failures update and manual refresh recomputes counts', async t => {
+  const { api, settings } = await setup(t, { onFetch: () => new Response(null, { status: 503 }) }, { saveWriteMode: true });
+  const path = 'analytics?dashboard=1';
+  const first = (await api(path)).result;
+  assert.ok(first.historyAt);
+  assert.equal(first.failures, 0);
+
+  const config = configuration('Live failure', Date.now() + 60_000);
+  const { result: job } = await api('jobs', 'POST', config);
+  await api('jobs/' + job.id + '/run', 'POST');
+  await eventually(async () => (await api('jobs/' + job.id)).result.last === 'failure');
+
+  const automatic = (await api(path)).result;
+  assert.equal(automatic.historyAt, first.historyAt);
+  assert.equal(automatic.failures, 0);
+  assert.equal(automatic.recent[0].job_id, job.id);
+  assert.equal(automatic.active, 1);
+  const manual = (await api(path + '&refresh=fresh')).result;
+  assert.equal(manual.failures, 1);
+  assert.ok(manual.historyAt > first.historyAt);
+  assert.equal((await api('analytics')).result.historyAt, undefined);
+
+  assert.equal((await api('settings', 'PUT', { ...settings, retention: 1 })).status, 200);
+  assert.ok((await api(path)).result.historyAt > manual.historyAt);
+});
+
 test('configured request bodies reach the endpoint and stay out of execution logs', async t => {
   const received = [];
   const { api } = await setup(t, { onFetch: async req => {

@@ -1,4 +1,4 @@
-import { defaultSettings, emptyNotificationDefaults, type Analytics, type Attempt, type JobInput, type RunEvidence, type RunHistoryPage, type RunOutcome, type Settings, type TimingSample } from '../src/model';
+import { defaultSettings, emptyNotificationDefaults, type Analytics, type AnalyticsHistory, type Attempt, type JobInput, type RunEvidence, type RunHistoryPage, type RunOutcome, type Settings, type TimingSample } from '../src/model';
 
 const migrations = [
   `
@@ -212,30 +212,49 @@ export class Store {
     return this.rows<TimingSample>(`SELECT id, started, source, attempt, outcome, duration, drift
       FROM attempts WHERE job_id = ? AND started >= ? ORDER BY started DESC, id DESC LIMIT 30`, job, since);
   }
-  analytics(now: number, job?: string): Analytics {
+  analyticsHistory(now: number, job?: string): { history: AnalyticsHistory; reads: number } {
     const day = utcDay(now);
     const since = day - 6 * DAY;
     const scope = job ? ' AND job_id = ?' : '';
     const args = job ? [job] : [];
-    const history = this.rows<{ day: number; success: number; failures: number }>(`
+    let reads = 0;
+    const read = <T,>(query: string) => {
+      const cursor = this.storage.sql.exec(query, since, ...args);
+      const rows = cursor.toArray() as T[];
+      reads += cursor.rowsRead;
+      return rows;
+    };
+    const history = read<{ day: number; success: number; failures: number }>(`
       SELECT (finished / ${DAY}) * ${DAY} AS day, SUM(state = 'success') AS success,
         SUM(state IN ('failure','interrupted')) AS failures
-      FROM runs WHERE finished >= ?${scope} GROUP BY day`, since, ...args);
+      FROM runs WHERE finished >= ?${scope} GROUP BY day`);
     const activity = Array.from({ length: 7 }, (_, i) => {
       const date = since + i * DAY;
       const data = history.find(item => item.day === date);
       return { day: new Date(date).toISOString().slice(0, 10), success: data?.success ?? 0, failures: data?.failures ?? 0 };
     });
+    const [{ latency }] = read<{ latency: number | null }>(
+      'SELECT AVG(duration) AS latency FROM attempts WHERE started >= ? AND status IS NOT NULL' + scope);
+    return { reads, history: { latency, activity, success: activity.reduce((sum, row) => sum + row.success, 0),
+      failures: activity.reduce((sum, row) => sum + row.failures, 0) } };
+  }
+  analyticsCurrent(job?: string, boundedRecent = false): Omit<Analytics, keyof AnalyticsHistory> {
+    const args = job ? [job] : [];
+    const scope = job ? ' AND job_id = ?' : '';
     const counts = this.one<{ total: number; active: number; paused: number }>(`
       SELECT COUNT(*) AS total, COALESCE(SUM(enabled = 1 AND completed = 0 AND
         (next IS NOT NULL OR EXISTS (SELECT 1 FROM runs WHERE job_id = jobs.id AND finished IS NULL))), 0) AS active,
         COALESCE(SUM(enabled = 0 AND completed = 0), 0) AS paused FROM jobs WHERE deleted = 0${job ? ' AND id = ?' : ''}`, ...args)!;
-    const latency = this.one<{ latency: number | null }>(
-      'SELECT AVG(duration) AS latency FROM attempts WHERE started >= ? AND status IS NOT NULL' + scope, since, ...args)!.latency;
-    return { ...counts, latency, activity, success: activity.reduce((sum, row) => sum + row.success, 0),
-      failures: activity.reduce((sum, row) => sum + row.failures, 0),
+    const recent = boundedRecent
+      ? this.rows<Attempt>(`SELECT * FROM (
+          SELECT * FROM attempts ${job ? 'WHERE job_id = ?' : ''} ORDER BY started DESC, id DESC LIMIT 50
+        ) WHERE outcome IN ('failure','interrupted') ORDER BY started DESC, id DESC LIMIT 6`, ...args)
+      : this.rows<Attempt>("SELECT * FROM attempts WHERE outcome IN ('failure','interrupted')" + scope + ' ORDER BY started DESC LIMIT 6', ...args);
+    return { ...counts, recent,
       upcoming: this.rows('SELECT id, name, next FROM jobs WHERE enabled = 1 AND deleted = 0 AND next IS NOT NULL' +
-        (job ? ' AND id = ?' : '') + ' ORDER BY next LIMIT 6', ...args),
-      recent: this.rows<Attempt>("SELECT * FROM attempts WHERE outcome IN ('failure','interrupted')" + scope + ' ORDER BY started DESC LIMIT 6', ...args) };
+        (job ? ' AND id = ?' : '') + ' ORDER BY next LIMIT 6', ...args) };
+  }
+  analytics(now: number, job?: string): Analytics {
+    return { ...this.analyticsCurrent(job), ...this.analyticsHistory(now, job).history };
   }
 }

@@ -46,9 +46,9 @@
 <div class:overview-grid={!compact}>
   {#if !compact}
     <section class="panel section attention-panel">
-      <div class="section-heading"><div><h2>Recent failures</h2><p class="help">Retained attempts</p></div><a class="subtle-link" href="/logs?outcome=unsuccessful">View logs <ArrowUpRight size={14}/></a></div>
+      <div class="section-heading"><div><h2>Recent failures</h2><p class="help">From the latest retained attempts</p></div><a class="subtle-link" href="/logs?outcome=unsuccessful">View logs <ArrowUpRight size={14}/></a></div>
       {#if !data.recent.length}
-        <div class="empty attention-empty"><span class="empty-icon"><CheckCircle2 size={22}/></span><p>No failed attempts recorded.</p></div>
+        <div class="empty attention-empty"><span class="empty-icon"><CheckCircle2 size={22}/></span><p>No failures in recent attempts.</p></div>
       {:else}
         <ul class="plain-list failure-list">{#each data.recent.slice(0, 3) as attempt (attempt.id)}
           <li><a class="failure-item" href={'/logs?' + new URLSearchParams({ job: attempt.job_id, outcome: attempt.outcome, attempt: attempt.id })}>
@@ -62,7 +62,8 @@
   {/if}
   <section class="panel section activity-panel">
     <div class="section-heading activity-head">
-      <div><h2>Execution activity</h2><p class="help">Last 7 UTC days{#if retention < 7} · {retention}-day retention{/if}</p></div>
+      <div><h2>Execution activity</h2><p class="help">Last 7 UTC days{#if retention < 7} · {retention}-day retention{/if}</p>
+        {#if data.historyAt}<p class="help">History refreshed {when(data.historyAt, timezone)}</p>{/if}</div>
       {#if total}<div class="legend"><span><i class="good-bar"></i>Success</span><span><i class="fail-bar"></i>Unsuccessful</span></div>{/if}
     </div>
     {#if total}

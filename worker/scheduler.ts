@@ -1,5 +1,5 @@
 import { DurableObject } from 'cloudflare:workers';
-import { type Job, type Notification, type RequestConfig } from '../src/model';
+import { type Analytics, type AnalyticsHistory, type Job, type Notification, type RequestConfig } from '../src/model';
 import { Auth, cookie, sameOrigin } from './auth';
 import { decrypt, encrypt } from './crypto';
 import { nextSchedule, scheduleInfo } from './engine';
@@ -7,8 +7,10 @@ import type { Env } from './env';
 import { notify } from './http';
 import { boundedBody, destination } from './outbound';
 import { Queue } from './queue';
-import { DAY, Store, type JobRow } from './storage';
+import { DAY, Store, utcDay, type JobRow } from './storage';
 import { ApiError, integer, invalid, meetsMinimumInterval, object, readHostname, readJob, readNotificationPolicy, readRequest, readSchedule, readSettings, string } from './validation';
+
+const BACKGROUND_HISTORY_READS_PER_DAY = 1_250_000;
 
 function json(value: unknown, status = 200, headers?: Record<string, string>) {
   return Response.json(value, { status, headers: { 'cache-control': 'no-store', ...headers } });
@@ -25,6 +27,8 @@ export class Scheduler extends DurableObject<Env> {
   private db: Store;
   private queue: Queue;
   private auth: Auth;
+  private analyticsCache = new Map<string, { history: AnalyticsHistory; at: number }>();
+  private historyRefreshAt = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -36,6 +40,21 @@ export class Scheduler extends DurableObject<Env> {
     });
   }
   alarm() { return this.queue.alarm(); }
+  private dashboardAnalytics(now: number, job: string | undefined, refresh: boolean): Analytics {
+    const key = job ?? '';
+    let entry = this.analyticsCache.get(key);
+    if (refresh || !entry || utcDay(now) !== utcDay(entry.at) || now >= Math.max(entry.at + 30_000, this.historyRefreshAt)) {
+      const { history, reads } = this.db.analyticsHistory(now, job);
+      entry = { history, at: now };
+      if (!this.analyticsCache.has(key) && this.analyticsCache.size >= 32) {
+        this.analyticsCache.delete(this.analyticsCache.keys().next().value!);
+      }
+      this.analyticsCache.set(key, entry);
+      // Share the automatic chart refresh budget across open dashboard views without writing counters.
+      this.historyRefreshAt = Math.max(this.historyRefreshAt, now + Math.ceil(reads * DAY / BACKGROUND_HISTORY_READS_PER_DAY));
+    }
+    return { ...this.db.analyticsCurrent(job, true), ...entry.history, historyAt: entry.at };
+  }
   private view(job: JobRow, now: number): Job {
     const config = this.db.config(job);
     return { ...config, id: job.id, enabled: !!job.enabled, revision: job.revision, next: job.next, last: job.last,
@@ -299,15 +318,20 @@ export class Scheduler extends DurableObject<Env> {
       if (method === 'GET') return json(this.db.settings());
       if (method === 'PUT') {
         const input = await body(req);
-        const settings = await this.queue.change(() => {
+        const { settings, retentionChanged } = await this.queue.change(() => {
           const previous = this.db.settings();
           const settings = readSettings(input, previous.saveWriteMode);
-          if (previous.retention !== settings.retention) this.db.set('cleanupAt', 0);
+          const retentionChanged = previous.retention !== settings.retention;
+          if (retentionChanged) this.db.set('cleanupAt', 0);
           this.db.set('preferences', settings);
           if (previous.minInterval !== settings.minInterval) this.queue.reconcileIntervals(Date.now());
           this.db.cleanup(now, settings.retention);
-          return settings;
+          return { settings, retentionChanged };
         });
+        if (retentionChanged) {
+          this.analyticsCache.clear();
+          this.historyRefreshAt = 0;
+        }
         return json(settings);
       }
     }
@@ -315,7 +339,12 @@ export class Scheduler extends DurableObject<Env> {
       this.db.storage.transactionSync(() => this.db.cleanup(now, this.db.settings().retention));
       return json(this.db.logs(url.searchParams, now));
     }
-    if (resource === 'analytics' && !id && method === 'GET') return json(this.db.analytics(now, url.searchParams.get('job') ?? undefined));
+    if (resource === 'analytics' && !id && method === 'GET') {
+      const job = url.searchParams.get('job') || undefined;
+      return json(url.searchParams.get('dashboard') === '1'
+        ? this.dashboardAnalytics(now, job, url.searchParams.get('refresh') === 'fresh')
+        : this.db.analytics(now, job));
+    }
     if (resource === 'notifications') {
       if (!action) return this.notifications(req, id, now, url.hostname);
       if (id && action === 'test' && method === 'POST') {

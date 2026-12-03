@@ -14,6 +14,8 @@ npm run check:cli-package
 
 The Worker build writes `bundle.json` and `release.json` to `.wrangler/cli-release/`. The package check runs from an empty directory against the packaged CLI.
 
+To measure dashboard reads with empty, typical, and full seven-day history, run `node --experimental-strip-types scripts/benchmark-dashboard.mjs` after the build. The benchmark uses local fixtures and writes `.wrangler/dashboard-benchmark.json`. Its `overview` sample measures an uncached request, and its `background` sample measures reuse of that history snapshot.
+
 ## Preview the product site
 
 Set `CRONCOIL_CHROME` to your Chromium executable. Capture the dashboard from the checked-out Worker candidate with seeded demo jobs and retained attempts.

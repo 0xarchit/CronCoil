@@ -209,11 +209,14 @@
     const match = routes.exec(page);
     const id = match && page !== '/jobs/new' ? match[1] : undefined;
     const isEditor = page === '/jobs/new' || !!match?.[2];
+    const analyticsQuery = new URLSearchParams({ dashboard: '1' });
+    if (id) analyticsQuery.set('job', id);
+    if (force && !quiet) analyticsQuery.set('refresh', 'fresh');
     try {
       const [preferences, list, stats, job, channels] = await Promise.all([
         page === '/settings' || !settingsLoaded ? get<Settings>('settings') : undefined,
         cacheKey === '/jobs' ? get<Job[]>('jobs') : undefined,
-        (page === '/' || (id && !isEditor)) ? get<Analytics>('analytics' + (id ? '?job=' + id : '')) : undefined,
+        (page === '/' || (id && !isEditor)) ? get<Analytics>('analytics?' + analyticsQuery) : undefined,
         id ? get<Job>('jobs/' + id) : undefined,
         page === '/settings' || isEditor ? get<{ targets: Notification[]; deliveries: Delivery[]; defaults: NotificationPolicy }>('notifications') : undefined,
       ]);
