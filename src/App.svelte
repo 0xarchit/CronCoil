@@ -14,6 +14,7 @@
   import RunHistory from './RunHistory.svelte';
   import Operations from './Operations.svelte';
   import ActionNotice from './ActionNotice.svelte';
+  import ConfirmAction from './ConfirmAction.svelte';
   import JobActions from './JobActions.svelte';
   import StatusBadge from './StatusBadge.svelte';
 
@@ -73,6 +74,7 @@
   let systemDark = $state(systemTheme.matches);
   let dark = $derived(theme === 'dark' || (theme === 'system' && systemDark));
   let main = $state<HTMLElement>();
+  let confirmation = $state<ConfirmAction>();
   let activeLoad: AbortController | undefined;
   let sessionGeneration = 0;
   let settingsLoaded = false;
@@ -119,6 +121,7 @@
     syncRoute(true);
   }
   function syncRoute(scrollToTop = false) {
+    confirmation?.close();
     route = path();
     routeSearch = location.search;
     if (dataPage(route) === '/jobs') {
@@ -320,9 +323,17 @@
     changeRoute('/jobs/' + job.id);
     info = 'Job saved.';
   }
+  function confirmDelete(job: Job, trigger?: HTMLElement) {
+    confirmation?.show({
+      title: 'Delete ' + job.name + '?',
+      description: 'The job will stop running. Existing run history is kept until your retention period ends.',
+      label: 'Delete job',
+      trigger,
+      run: () => void action(job, 'delete'),
+    });
+  }
   async function action(job: Job, command: JobCommand) {
     if (jobActions[job.id]) return;
-    if (command === 'delete' && !confirm('Delete ' + job.name + '? Its execution history will be retained.')) return;
     const page = route;
     const generation = sessionGeneration;
     jobActions[job.id] = command;
@@ -384,6 +395,7 @@
     </section>
   </main>
 {:else}
+  <ConfirmAction bind:this={confirmation}/>
   <a href="#main-content" class="skip-link">Skip to content</a>
   <div class="shell" class:rail={sidebarCollapsed} class:compact-tables={density === 'compact'}>
     <DashboardSidebar {route} {timezone} {release} {dark} bind:mobileOpen toggleTheme={() => setTheme(dark ? 'light' : 'dark')} signOut={() => sessionAction()}/>
@@ -425,7 +437,7 @@
             <a class="button primary" href={monitors ? '/jobs/new?type=monitor' : '/jobs/new'}><Plus size={17}/> {monitors ? 'New monitor' : 'New job'}</a></div></header>
         <section class="panel table-panel">
           <div class="toolbar"><label class="search"><Search size={16}/><input aria-label={monitors ? 'Search monitors' : 'Search jobs'} type="search" bind:value={search} placeholder={monitors ? 'Search monitors' : 'Search jobs'}/></label>
-            <select aria-label="Filter by schedule state" bind:value={filter}><option value="">All schedules</option>{#each Object.entries(scheduleStates) as [state, label]}<option value={state}>{label}</option>{/each}</select>
+            <select aria-label="Filter by schedule state" bind:value={filter}><option value="">All schedules</option>{#each Object.entries(scheduleStates) as [state, label] (state)}<option value={state}>{label}</option>{/each}</select>
             <select aria-label="Filter by last result" bind:value={resultFilter}><option value="">All results</option><option value="success">Success</option>
               <option value="failure">Failure</option><option value="interrupted">Interrupted</option><option value="unrecorded">No result</option></select>
             <select aria-label="Sort jobs" bind:value={sort}><option value="next">Next run</option><option value="name">Name</option></select>
@@ -458,7 +470,7 @@
                   <td class="job-actions" role="cell"><div class="actions">
                     <a class="button icon" href={'/jobs/' + job.id + '/edit'} aria-label={'Edit ' + job.name} title="Edit"><Pencil size={15}/></a>
                     <button disabled={!!jobActions[job.id]} class="icon" aria-label={'Run ' + job.name + ' now'} title="Run now" onclick={() => action(job, 'run')}>{#if jobActions[job.id] === 'run'}<LoaderCircle class="spin" size={15}/>{:else}<Zap size={15}/>{/if}</button>
-                    <JobActions {job} pending={!!jobActions[job.id]} action={command => action(job, command)}/></div></td></tr>
+                    <JobActions {job} pending={!!jobActions[job.id]} action={command => action(job, command)} remove={trigger => confirmDelete(job, trigger)}/></div></td></tr>
               {/each}</tbody></table></div>
           {/if}
         </section>
@@ -484,7 +496,7 @@
               <button disabled={!!jobActions[details.id]} onclick={() => action(details!, details!.enabled ? 'pause' : 'resume')}>{#if jobActions[details.id] === 'pause' || jobActions[details.id] === 'resume'}<LoaderCircle class="spin" size={16}/>{:else if details.enabled}<Pause size={16}/>{:else}<Play size={16}/>{/if} {details.enabled ? 'Pause' : 'Resume'}</button>
             {/if}
             <button disabled={!!jobActions[details.id]} onclick={() => action(details!, 'duplicate')}>{#if jobActions[details.id] === 'duplicate'}<LoaderCircle class="spin" size={16}/>{:else}<Copy size={16}/>{/if} Duplicate</button>
-            <button disabled={!!jobActions[details.id]} class="danger" onclick={() => action(details!, 'delete')}>{#if jobActions[details.id] === 'delete'}<LoaderCircle class="spin" size={16}/>{:else}<Trash2 size={16}/>{/if} Delete</button>
+            <button disabled={!!jobActions[details.id]} class="danger" onclick={event => confirmDelete(details!, event.currentTarget)}>{#if jobActions[details.id] === 'delete'}<LoaderCircle class="spin" size={16}/>{:else}<Trash2 size={16}/>{/if} Delete</button>
           </div>
         </section>
         {#if analytics}{#key details.id + ':' + settings.retention}<Overview data={analytics} job={details.id} {timezone} retention={settings.retention} saveWriteMode={settings.saveWriteMode} compact/>{/key}{/if}

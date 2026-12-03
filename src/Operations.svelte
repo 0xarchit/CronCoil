@@ -4,6 +4,7 @@
   import { api, message, parseLocal, when } from './client';
   import type { HeartbeatMonitor, Job, MaintenanceWindow, MonitoringState, StatusPage } from './model';
   import ActionNotice from './ActionNotice.svelte';
+  import ConfirmAction from './ConfirmAction.svelte';
   import EmptyState from './EmptyState.svelte';
   import FormField from './FormField.svelte';
   import IconButton from './IconButton.svelte';
@@ -17,6 +18,7 @@
   let workspace = $state<MonitoringState>();
   let jobs = $state<Job[]>([]);
   let pending = $state('');
+  let confirmation = $state<ConfirmAction>();
   let feedback = $state('');
   let failure = $state<{ section: string; text: string }>();
   let loadIssue = $state('');
@@ -97,14 +99,25 @@
       heartbeatName = '';
     });
   }
-  function heartbeatAction(id: string, action: 'rotate' | 'revoke' | 'delete') {
-    if (!confirm(action === 'rotate' ? 'Generate a new token? The previous token will stop working.' :
-      action === 'revoke' ? 'Revoke this heartbeat token and stop deadline tracking?' : 'Delete this heartbeat monitor?')) return;
-    const labels = { rotate: 'Heartbeat token generated.', revoke: 'Heartbeat token revoked.', delete: 'Heartbeat monitor deleted.' };
-    void change('heartbeat', labels[action], async () => {
-      const result = await api<{ token?: string }>('heartbeats/' + id + (action === 'delete' ? '' : '/' + action), action === 'delete' ? 'DELETE' : 'POST');
-      if (result.token) { credential = { id, token: result.token }; clipboard = ''; }
-      else if (credential?.id === id) credential = undefined;
+  function heartbeatAction(heartbeat: HeartbeatMonitor, action: 'rotate' | 'revoke' | 'delete', trigger: HTMLElement) {
+    const { id, name, state } = heartbeat;
+    const details = {
+      rotate: { title: 'Generate a token for ' + name + '?', label: 'Generate token', done: 'Heartbeat token generated.',
+        description: state === 'disabled' ? 'Deadline tracking resumes. Update the sender with the new token.' :
+          'The old token stops working immediately. Update the sender with the new token.' },
+      revoke: { title: 'Revoke the token for ' + name + '?', label: 'Revoke token', done: 'Heartbeat token revoked.',
+        description: 'The token stops working and deadline tracking pauses.' },
+      delete: { title: 'Delete ' + name + '?', label: 'Delete heartbeat', done: 'Heartbeat monitor deleted.',
+        description: 'Deadline tracking ends and the heartbeat URL stops accepting pings.' },
+    }[action];
+    confirmation?.show({
+      ...details, trigger,
+      run: () => void change('heartbeat', details.done, async () => {
+        const result = await api<{ token?: string }>('heartbeats/' + id + (action === 'delete' ? '' : '/' + action),
+          action === 'delete' ? 'DELETE' : 'POST');
+        if (result.token) { credential = { id, token: result.token }; clipboard = ''; }
+        else if (credential?.id === id) credential = undefined;
+      }),
     });
   }
   async function copy(value: string) {
@@ -112,11 +125,19 @@
     catch { clipboard = 'Clipboard unavailable. Select and copy the text.'; }
   }
   function saveStatus(rotate = false, enabled = true) {
-    if ((!enabled || rotate) && !confirm(rotate ? 'Rotate the public link?' : 'Disable the public status page?')) return;
     void change('status', enabled ? 'Status page saved.' : 'Status page disabled.', async () => {
       const entries = choices.filter(choice => choice.id in publicNames).map(({ id }) => ({ id, label: publicNames[id] }));
       const page = await api<StatusPage | null>('status-page', 'PUT', { enabled, rotate, title: pageTitle, entries });
       updateStatusForm(page);
+    });
+  }
+  function confirmStatusChange(rotate: boolean, trigger: HTMLElement) {
+    confirmation?.show({
+      title: rotate ? 'Rotate the public status link?' : 'Disable the public status page?',
+      description: rotate ? 'CronCoil will create a new link. The previous link can remain cached for up to 30 seconds.' :
+        'Visitors will lose access to the page. The current link can remain cached for up to 30 seconds.',
+      label: rotate ? 'Rotate link' : 'Disable page',
+      trigger, run: () => saveStatus(rotate, rotate),
     });
   }
 </script>
@@ -125,6 +146,7 @@
   {#if failure?.section === section}<p class="error" role="alert">{failure.text}</p>{/if}
 {/snippet}
 
+<ConfirmAction bind:this={confirmation}/>
 <PageHeading title="Operations" description="Track outages, planned downtime, external jobs, and the status you share.">
   {#snippet actions()}<IconButton label="Refresh operations" disabled={fetching || !!pending} onclick={() => refresh(true)}><RefreshCw size={16} class={fetching ? 'spin' : ''}/></IconButton>{/snippet}
 </PageHeading>
@@ -153,7 +175,12 @@
       {#if workspace.maintenance.length}<ul class="plain-list operations-list">{#each workspace.maintenance as window (window.id)}
         <li><div><strong>{window.name}</strong><small>{when(window.starts, timezone)} to {when(window.ends, timezone)} · {window.subjects.length} selected</small></div>
           <div class="actions"><StatusBadge label={window.starts <= clock && window.ends > clock ? 'Active' : 'Scheduled'} tone="paused"/>
-            <button type="button" disabled={!!pending} onclick={() => { if (confirm('Cancel this maintenance window?')) void change('maintenance', 'Maintenance cancelled.', () => api('maintenance/' + window.id, 'DELETE')); }}>Cancel window</button></div></li>
+            <button type="button" disabled={!!pending} onclick={event => confirmation?.show({
+              title: 'Cancel ' + window.name + '?', label: 'Cancel window',
+              description: 'This window will stop suppressing alerts for its selected monitors.',
+              trigger: event.currentTarget,
+              run: () => void change('maintenance', 'Maintenance cancelled.', () => api('maintenance/' + window.id, 'DELETE')),
+            })}>Cancel window</button></div></li>
       {/each}</ul>{:else}<EmptyState text="No maintenance scheduled."/>{/if}
       <details class="operation-form"><summary>Schedule maintenance</summary>
         <form onsubmit={saveMaintenance} class="stack" aria-label="Schedule maintenance">
@@ -186,9 +213,9 @@
             <small>Last ping {when(heartbeat.lastPing, timezone)} · Deadline {when(heartbeat.deadline, timezone)}</small>
             {#if heartbeat.lastMissed}<small>Last missed {when(heartbeat.lastMissed, timezone)}{#if heartbeat.lastRecovered} · Recovered {when(heartbeat.lastRecovered, timezone)}{/if}</small>{/if}</div>
             <div class="operations-actions"><StatusBadge label={heartbeatLabels[heartbeat.state]} tone={heartbeat.state === 'healthy' ? 'success' : heartbeat.state === 'overdue' ? 'failure' : 'paused'}/>
-              <div class="actions"><button type="button" disabled={!!pending} onclick={() => heartbeatAction(heartbeat.id, 'rotate')}>{heartbeat.state === 'disabled' ? 'Generate token' : 'Rotate token'}</button>
-                {#if heartbeat.state !== 'disabled'}<button type="button" disabled={!!pending} onclick={() => heartbeatAction(heartbeat.id, 'revoke')}>Revoke</button>{/if}
-                <button class="danger" type="button" disabled={!!pending} onclick={() => heartbeatAction(heartbeat.id, 'delete')}>Delete</button></div></div>
+              <div class="actions"><button type="button" disabled={!!pending} onclick={event => heartbeatAction(heartbeat, 'rotate', event.currentTarget)}>{heartbeat.state === 'disabled' ? 'Generate token' : 'Rotate token'}</button>
+                {#if heartbeat.state !== 'disabled'}<button type="button" disabled={!!pending} onclick={event => heartbeatAction(heartbeat, 'revoke', event.currentTarget)}>Revoke</button>{/if}
+                <button class="danger" type="button" disabled={!!pending} onclick={event => heartbeatAction(heartbeat, 'delete', event.currentTarget)}>Delete</button></div></div>
           </li>
         {/each}</ul>
       {/if}
@@ -206,8 +233,8 @@
       {@render issue('status')}
       {#if workspace.statusPage}
         <div class="actions"><a class="button" href={'/status/' + workspace.statusPage.slug} target="_blank" rel="noopener noreferrer">Open public status</a>
-          <button type="button" disabled={!!pending} onclick={() => saveStatus(true)}>Rotate link</button>
-          <button class="danger" type="button" disabled={!!pending} onclick={() => saveStatus(false, false)}>Disable page</button></div>
+          <button type="button" disabled={!!pending} onclick={event => confirmStatusChange(true, event.currentTarget)}>Rotate link</button>
+          <button class="danger" type="button" disabled={!!pending} onclick={event => confirmStatusChange(false, event.currentTarget)}>Disable page</button></div>
         <p class="help">Link rotation or disabling can take up to 30 seconds to reach visitors.</p>
       {:else}<EmptyState text="Your status page is off."/>{/if}
       <form class="stack" onsubmit={event => { event.preventDefault(); saveStatus(); }} aria-label="Public status page settings">

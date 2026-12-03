@@ -35,11 +35,25 @@ test('dashboard operations, row actions and retained ranges work on desktop and 
     const more = page.getByRole('button', { name: 'More actions for Private checkout' });
     await more.focus();
     await page.keyboard.press('Enter');
-    const actions = page.getByRole('dialog', { name: 'Actions for Private checkout' });
-    await actions.getByRole('button', { name: 'Duplicate' }).waitFor();
+    const actions = page.getByRole('menu', { name: 'Actions for Private checkout' });
+    await actions.getByRole('menuitem', { name: 'Duplicate' }).waitFor();
     await page.keyboard.press('Escape');
     await actions.waitFor({ state: 'hidden' });
-    assert.equal(await more.evaluate(button => button === document.activeElement), true);
+    await eventually(() => more.evaluate(button => button === document.activeElement));
+    await page.keyboard.press('ArrowDown');
+    const resume = actions.getByRole('menuitem', { name: 'Resume' });
+    await eventually(() => resume.evaluate(item => item === document.activeElement));
+    await page.keyboard.press('End');
+    const remove = actions.getByRole('menuitem', { name: 'Delete', exact: true });
+    await eventually(() => remove.evaluate(item => item === document.activeElement));
+    await page.keyboard.press('Enter');
+    const deletion = page.getByRole('alertdialog', { name: 'Delete Private checkout?' });
+    await deletion.waitFor();
+    const cancel = deletion.getByRole('button', { name: 'Cancel', exact: true });
+    await eventually(() => cancel.evaluate(button => button === document.activeElement));
+    await page.keyboard.press('Escape');
+    await deletion.waitFor({ state: 'hidden' });
+    await eventually(() => more.evaluate(button => button === document.activeElement));
     await page.getByRole('link', { name: 'Settings', exact: true }).click();
     await page.getByLabel('Table density').selectOption('compact');
     await page.getByRole('link', { name: 'Monitors', exact: true }).click();
@@ -67,10 +81,24 @@ test('dashboard operations, row actions and retained ranges work on desktop and 
     await visitor.getByRole('heading', { name: 'Service status' }).waitFor();
     await visitor.getByText('Operational', { exact: true }).waitFor();
     assert.equal(await visitor.getByText('Nightly import').count(), 0);
+    const rotate = page.getByRole('button', { name: 'Rotate link' });
+    await rotate.click();
+    const rotation = page.getByRole('alertdialog', { name: 'Rotate the public status link?' });
+    await rotation.getByRole('button', { name: 'Cancel', exact: true }).click();
+    assert.equal(await page.getByRole('link', { name: 'Open public status' }).getAttribute('href'), link);
+    await rotate.click();
+    await rotation.getByRole('button', { name: 'Rotate link', exact: true }).click();
+    await eventually(async () => (await page.getByRole('link', { name: 'Open public status' }).getAttribute('href')) !== link);
     for (const width of [390, 768, 1024, 1440]) {
       await page.setViewportSize({ width, height: 900 });
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
     }
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(origin + '/monitors');
+    await more.click();
+    await actions.getByRole('menuitem', { name: 'Delete', exact: true }).click();
+    await deletion.getByRole('button', { name: 'Delete job' }).click();
+    await more.waitFor({ state: 'hidden' });
     assert.deepEqual(errors, []);
   });
 
