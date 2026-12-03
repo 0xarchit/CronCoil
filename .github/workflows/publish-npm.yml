@@ -1,15 +1,7 @@
-name: Publish CronCoil CLI on npm
+name: Stage CronCoil CLI on npm
 
 on:
   workflow_dispatch:
-    inputs:
-      mode:
-        description: Publish with Trusted Publishing or stage for npm dashboard approval
-        type: choice
-        default: trusted
-        options:
-          - trusted
-          - stage
 
 permissions:
   contents: read
@@ -23,14 +15,11 @@ jobs:
     if: github.repository == '0xarchit/CronCoil' && github.ref == 'refs/heads/main'
     uses: ./.github/workflows/check.yml
 
-  publish:
+  stage:
     needs: check
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: npm-release
-    permissions:
-      contents: read
-      id-token: write
     steps:
       - name: Check out release
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -41,7 +30,7 @@ jobs:
         with:
           node-version-file: .node-version
           package-manager-cache: false
-      - name: Install npm for Trusted Publishing
+      - name: Install npm for staging
         run: npm install --global npm@12.0.1 --ignore-scripts
       - name: Read package version
         id: package
@@ -75,19 +64,13 @@ jobs:
           name: croncoil-npm-tarball
           path: .wrangler/cli-release/*.tgz
           if-no-files-found: error
-      - name: Publish the verified tarball with npm Trusted Publishing
-        if: inputs.mode == 'trusted'
-        env:
-          RELEASE_VERSION: ${{ steps.package.outputs.version }}
-        run: npm publish ".wrangler/cli-release/croncoil-$RELEASE_VERSION.tgz" --registry=https://registry.npmjs.org --access public --tag latest --ignore-scripts --loglevel=verbose
       - name: Stage the verified tarball for npm approval
-        if: inputs.mode == 'stage'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           RELEASE_VERSION: ${{ steps.package.outputs.version }}
         run: |
           if [[ -z "$NODE_AUTH_TOKEN" ]]; then
-            echo 'The staging mode requires the NPM_TOKEN repository secret.' >&2
+            echo 'npm staging requires the NPM_TOKEN repository secret.' >&2
             exit 1
           fi
           npmrc="$RUNNER_TEMP/croncoil-stage.npmrc"

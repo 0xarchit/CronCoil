@@ -52,12 +52,10 @@ When rolling back to `0.2.2`, the previous code can continue HTTP scheduling aga
 
 ## Publish the CLI to npm
 
-1. In the `croncoil` package's Trusted Publisher settings, authorize **npm publish** for GitHub repository `0xarchit/CronCoil`, workflow `publish-npm.yml`, and environment `npm-release`. [npm Trusted Publishing](https://docs.npmjs.com/trusted-publishers/)
-2. Update the version in `cli/package.json` and `cli/package-lock.json` for a new CLI release.
-3. Run [Publish CronCoil CLI on npm](workflows/publish-npm.yml) on `main`. The job verifies the candidate CLI can read the current Latest Worker release and publishes the tested tarball to npm with OIDC.
+1. Update the version in `cli/package.json` and `cli/package-lock.json` for a new CLI release.
+2. Run [Stage CronCoil CLI on npm](workflows/publish-npm.yml) on `main`. The workflow checks the tarball against the current Latest Worker release and stages it using the repository's `NPM_TOKEN` secret.
+3. Review the staged `croncoil` version on npmjs.com under **Staged Packages**. The package owner completes the 2FA approval to publish. [npm staged publishing](https://docs.npmjs.com/staged-publishing/)
 4. Verify the published version and run [Mirror CronCoil to GitHub Packages](workflows/mirror-github-package.yml) if you want to refresh the scoped mirror.
-
-If npm rejects GitHub's OIDC identity, the workflow has a **stage** mode that uses the repository's `NPM_TOKEN` secret. Then approve the staged version with 2FA on npmjs.com. [npm staged publishing](https://docs.npmjs.com/staged-publishing/)
 
 Legacy Git-connected installs stay on their existing deployment flow. Keep their Worker name, SQLite Scheduler identity, and encryption key when redeploying. Keep CLI-managed Workers separate from Git deployments.
 
