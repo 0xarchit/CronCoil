@@ -77,6 +77,26 @@ To inspect the target without deploying, run `npx croncoil@latest update --dry-r
 
 Use the CLI to manage this Worker. If you connect it to Git, future builds from that repository can overwrite the CLI deployment.
 
+## Technical overview
+
+<a href=".github/assets/croncoil-architecture.svg">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset=".github/assets/croncoil-architecture.svg#still">
+    <img src=".github/assets/croncoil-architecture.svg" width="1040" alt="CronCoil architecture showing package distribution, the local CLI, the Cloudflare Worker and SQLite scheduler, and external services">
+  </picture>
+</a>
+
+| Technology | Why CronCoil uses it |
+| --- | --- |
+| [Svelte 5, Vite, Tailwind CSS, and Bits UI](src/) | Build a responsive dashboard with keyboard-accessible controls and bundle it into static assets the Worker can serve. |
+| [TypeScript](tsconfig.json) | Share job, schedule, and monitoring types between the dashboard and Worker. |
+| [Cloudflare Workers](worker/index.ts) | Serve the dashboard and handle owner requests, external heartbeats, and public status pages in the owner’s account. |
+| [SQLite-backed Durable Objects and alarms](worker/scheduler.ts) | Keep schedules, retries, credentials, and run history together. Alarms wake the scheduler when work is due, even with the dashboard closed. |
+| [Node.js and Wrangler](cli/) | Run the CLI locally and use Cloudflare sign-in for deployment. Updates stage and verify a Worker version through the Cloudflare API. |
+| [GitHub Actions, Releases, and Pages](.github/CLI-RELEASE.md) | Verify builds, distribute immutable Worker bundles, and host the project site separately from each installation. |
+| [npm and GitHub Packages](https://github.com/0xarchit/CronCoil/pkgs/npm/croncoil) | Distribute the CLI separately from the Worker bundle so each can ship on its own schedule. |
+| [Miniflare and Playwright](tests/) | Exercise Worker storage, alarms, and dashboard flows locally and in CI. |
+
 ## Troubleshooting
 
 - **A job’s URL is blocked.** Check that its exact public HTTPS hostname is approved in **Settings → Destination security**.
