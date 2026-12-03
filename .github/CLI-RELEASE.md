@@ -14,7 +14,7 @@ npm run check:cli-package
 
 The Worker build writes `bundle.json` and `release.json` to `.wrangler/cli-release/`. The package check runs from an empty directory against the packaged CLI.
 
-To check dashboard reads with empty, typical, and full seven-day history, run `node --experimental-strip-types scripts/benchmark-dashboard.mjs` after the build. The benchmark writes `.wrangler/dashboard-benchmark.json` and checks that cached Overview and unfiltered Logs requests each read at most 100 SQLite rows per fixture. It also checks that sampled dashboard requests with cleanup pending in the future write zero rows and set zero alarms. The report includes uncached Overview, filtered Logs, and on-demand history costs separately.
+The Check CronCoil workflow runs the dashboard read benchmark against the packaged Worker. To check locally, run `node --experimental-strip-types scripts/benchmark-dashboard.mjs` after the build. The benchmark writes `.wrangler/dashboard-benchmark.json` and checks that cached Overview and unfiltered Logs requests each read at most 100 SQLite rows per fixture. It also checks that sampled dashboard requests with cleanup pending in the future write zero rows and set zero alarms. The report includes uncached Overview, filtered Logs, and on-demand history costs separately.
 
 ## Preview the product site
 
@@ -27,7 +27,7 @@ node --experimental-strip-types scripts/capture-site-demo.mjs --version VERSION
 
 The captures are written to `.wrangler/site-demo/`. Encode `overview.png`, `monitor.png`, and `run-history.png` as lossless WebP for `site/assets/overview-demo.webp`, `site/assets/monitor-demo.webp`, and `site/assets/history-demo.webp`. Match the image dimensions in `site/index.html` if they change. Use only demo accounts, paths, and endpoints in product material.
 
-Run `node scripts/serve-site.mjs` to preview the site. Publish product screenshots and examples once the Worker release and the commands they describe are available.
+Run `node scripts/serve-site.mjs` to preview the site. Site changes on the default branch trigger the Pages workflow. Merge those changes once the Worker release and the commands shown in the examples are available.
 
 ## Prepare and test a Worker release
 

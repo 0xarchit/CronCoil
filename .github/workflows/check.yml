@@ -37,6 +37,8 @@ jobs:
           export CRONCOIL_CHROME="$(node -p "require('playwright-core').chromium.executablePath()")"
           npm test
       - run: node scripts/cli-release.mjs bundle --version 0.0.0
+      - name: Check the dashboard read budget at full retention
+        run: node --experimental-strip-types scripts/benchmark-dashboard.mjs --bundle .wrangler/cli-release/worker
       - run: npm run check:cli-package
       - name: Save offline CLI artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
