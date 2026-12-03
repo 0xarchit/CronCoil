@@ -1,10 +1,11 @@
 import { DurableObject } from 'cloudflare:workers';
-import { type Analytics, type AnalyticsHistory, type Job, type Notification, type RequestConfig } from '../src/model';
+import { historyRanges, type Analytics, type AnalyticsHistory, type HistoryRange, type Job, type Notification, type RequestConfig } from '../src/model';
 import { Auth, cookie, sameOrigin } from './auth';
-import { decrypt, encrypt } from './crypto';
+import { decrypt, encrypt, hash, randomToken } from './crypto';
 import { nextSchedule, scheduleInfo } from './engine';
 import type { Env } from './env';
 import { notify } from './http';
+import { Monitoring, monitorTags, objectId, statusSlug } from './monitoring';
 import { boundedBody, destination } from './outbound';
 import { Queue } from './queue';
 import { DAY, Store, utcDay, type JobRow } from './storage';
@@ -27,13 +28,15 @@ export class Scheduler extends DurableObject<Env> {
   private db: Store;
   private queue: Queue;
   private auth: Auth;
+  private monitoring: Monitoring;
   private analyticsCache = new Map<string, { history: AnalyticsHistory; at: number }>();
   private historyRefreshAt = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.db = new Store(ctx.storage);
-    this.queue = new Queue(this.db, env);
+    this.monitoring = new Monitoring(this.db);
+    this.queue = new Queue(this.db, env, this.monitoring);
     this.auth = new Auth(this.db, env);
     ctx.blockConcurrencyWhile(async () => {
       if (this.db.migrate()) await this.queue.change(() => this.queue.reconcileIntervals(Date.now()));
@@ -54,6 +57,10 @@ export class Scheduler extends DurableObject<Env> {
       this.historyRefreshAt = Math.max(this.historyRefreshAt, now + Math.ceil(reads * DAY / BACKGROUND_HISTORY_READS_PER_DAY));
     }
     return { ...this.db.analyticsCurrent(job, true), ...entry.history, historyAt: entry.at };
+  }
+  private historyRange(value: string | null): HistoryRange {
+    if (!historyRanges.includes(value as HistoryRange)) invalid('Choose a 24h, 7d, or 30d range');
+    return value as HistoryRange;
   }
   private view(job: JobRow, now: number): Job {
     const config = this.db.config(job);
@@ -128,6 +135,7 @@ export class Scheduler extends DurableObject<Env> {
           : nextSchedule(config.schedule, now);
       if (config.enabled && scheduleChanged && next === null) invalid('This schedule has no future occurrence within its date bounds');
       if (old) {
+        if (previous && monitorTags(previous.tags) && !monitorTags(config.tags)) this.monitoring.closeIncident(id, now);
         if (executionChanged) this.queue.cancelUnstarted(id, now);
         this.db.write(`UPDATE jobs SET name = ?, config = ?, method = ?, origin = ?, has_auth = ?,
           revision = revision + 1, execution_revision = execution_revision + ?, enabled = ?, next = ?, completed = ? WHERE id = ?`,
@@ -157,6 +165,7 @@ export class Scheduler extends DurableObject<Env> {
         this.db.write('INSERT INTO requests VALUES (?, ?)', id, this.db.encrypted(old.id)!);
       } else if (action === 'delete') {
         this.queue.cancelUnstarted(id, now);
+        if (monitorTags(this.db.config(old).tags)) this.monitoring.closeIncident(id, now);
         this.db.write('UPDATE jobs SET deleted = 1, enabled = 0, next = NULL, revision = revision + 1, execution_revision = execution_revision + 1 WHERE id = ?', id);
         this.db.write('DELETE FROM requests WHERE job_id = ?', id);
       } else {
@@ -263,10 +272,23 @@ export class Scheduler extends DurableObject<Env> {
   }
   private async route(req: Request) {
     const url = new URL(req.url);
-    const route = url.pathname.split('/').slice(3);
-    const [resource, id, action] = route;
     const now = Date.now();
     const method = req.method;
+    const statusRoute = /^\/status\/([^/]+)$/.exec(url.pathname);
+    if (statusRoute && statusSlug.test(statusRoute[1]) && (method === 'GET' || method === 'HEAD')) {
+      const page = this.monitoring.publicStatus(statusRoute[1], now) ?? notFound();
+      return json(page);
+    }
+    const pingRoute = /^\/api\/v1\/heartbeat\/([^/]+)$/.exec(url.pathname);
+    if (pingRoute && objectId.test(pingRoute[1]) && method === 'POST') {
+      const digest = await this.monitoring.pingDigest(req);
+      if (this.monitoring.canPing(pingRoute[1], digest, now)) {
+        await this.queue.change(() => this.monitoring.ping(pingRoute[1], digest, Date.now()));
+      }
+      return new Response(null, { status: 204, headers: { 'cache-control': 'no-store' } });
+    }
+    const route = url.pathname.split('/').slice(3);
+    const [resource, id, action] = route;
     const mutation = !['GET', 'HEAD'].includes(method);
     if (mutation) sameOrigin(req);
     if (resource === 'login' && !id && method === 'POST') {
@@ -275,6 +297,44 @@ export class Scheduler extends DurableObject<Env> {
     }
     const session = await this.auth.session(req, mutation);
     if (route.length > 3) notFound();
+    if (resource === 'monitoring' && !id && method === 'GET') return json(this.monitoring.state(now));
+    if (resource === 'incidents' && id && action === 'acknowledge' && method === 'POST') {
+      return json(this.db.storage.transactionSync(() => this.monitoring.acknowledge(id, now)));
+    }
+    if (resource === 'maintenance') {
+      if (!id && method === 'POST') {
+        const input = await body(req);
+        return json(await this.queue.change(() => this.monitoring.scheduleMaintenance(input, now)), 201);
+      }
+      if (id && !action && method === 'DELETE') {
+        await this.queue.change(() => this.monitoring.cancelMaintenance(id));
+        return json({ ok: true });
+      }
+      notFound();
+    }
+    if (resource === 'heartbeats') {
+      if (!id && method === 'POST') {
+        const input = await body(req);
+        const token = randomToken();
+        const digest = await hash(token);
+        const monitor = await this.queue.change(() => this.monitoring.createHeartbeat(input, digest, Date.now(), url.hostname));
+        return json({ monitor, token }, 201);
+      }
+      if (id && action === 'rotate' && method === 'POST') {
+        const token = randomToken();
+        const digest = await hash(token);
+        await this.queue.change(() => this.monitoring.changeHeartbeat(id, 'rotate', digest, Date.now()));
+        return json({ token });
+      }
+      if (id && ((!action && method === 'DELETE') || (action === 'revoke' && method === 'POST'))) {
+        return json(await this.queue.change(() => this.monitoring.changeHeartbeat(id, method === 'DELETE' ? 'delete' : 'revoke', null, now)));
+      }
+      notFound();
+    }
+    if (resource === 'status-page' && !id && method === 'PUT') {
+      const input = await body(req);
+      return json(this.db.storage.transactionSync(() => this.monitoring.saveStatus(input, input.rotate === true)));
+    }
     if (resource === 'session' && !id && method === 'GET') {
       await this.queue.change(() => this.db.cleanup(now, this.db.settings().retention));
       return json({ csrf: session.csrf, expires: session.expires });
@@ -336,11 +396,13 @@ export class Scheduler extends DurableObject<Env> {
       }
     }
     if (resource === 'logs' && !id && method === 'GET') {
-      this.db.storage.transactionSync(() => this.db.cleanup(now, this.db.settings().retention));
+      this.db.storage.transactionSync(() => this.db.cleanup(now, this.db.settings().retention, 'logs'));
       return json(this.db.logs(url.searchParams, now));
     }
     if (resource === 'analytics' && !id && method === 'GET') {
       const job = url.searchParams.get('job') || undefined;
+      const range = url.searchParams.get('range');
+      if (range !== null) return json({ ...this.db.analyticsHistory(now, job, this.historyRange(range), this.db.settings().retention).history, at: now });
       return json(url.searchParams.get('dashboard') === '1'
         ? this.dashboardAnalytics(now, job, url.searchParams.get('refresh') === 'fresh')
         : this.db.analytics(now, job));
@@ -365,6 +427,8 @@ export class Scheduler extends DurableObject<Env> {
       const since = now - this.db.settings().retention * DAY;
       const run = url.searchParams.get('run');
       if (run) return json(this.db.runEvidence(id, run, since) ?? notFound());
+      const trend = url.searchParams.get('trend');
+      if (trend !== null) return json(this.db.timingTrend(id, now, this.historyRange(trend), this.db.settings().retention));
       if (url.searchParams.get('timings') === '1') return json(this.db.timings(id, since));
       return json(this.db.runHistory(id, since, url.searchParams));
     }

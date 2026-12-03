@@ -3,6 +3,7 @@ import { decrypt } from './crypto';
 import { backoff, nextSchedule, scheduleInfo } from './engine';
 import type { Env } from './env';
 import { executeHttp, failed, notify, type Result } from './http';
+import { Monitoring, monitorTags } from './monitoring';
 import { DAY, Store, utcDay, type DeliveryRow, type JobRow, type RunRow } from './storage';
 import { meetsMinimumInterval } from './validation';
 
@@ -24,7 +25,7 @@ type Work = { type: 'run'; run: RunRow; lease: string; payload: string; started:
 export class Queue {
   private wake?: () => void;
 
-  constructor(private db: Store, private env: Env) {}
+  constructor(private db: Store, private env: Env, private monitoring: Monitoring) {}
 
   private remaining(settings: Settings, now: number) {
     const attempts = this.db.attemptsToday(now);
@@ -48,7 +49,7 @@ export class Queue {
       'SELECT MIN(due) AS at FROM deliveries WHERE finished IS NULL AND lease IS NULL')?.at ?? null;
     const expiration = this.db.one<{ at: number | null }>(`SELECT MIN(${scheduleEnd}) AS at ${expiringRuns}`)?.at;
     const executable = next === null ? Infinity : this.remaining(settings, now) > 0 ? next : Math.max(next, utcDay(now) + DAY);
-    return Math.min(executable, notification ?? Infinity, expiration ?? Infinity, this.db.cleanupDue(settings.retention));
+    return Math.min(executable, notification ?? Infinity, expiration ?? Infinity, this.db.cleanupDue(settings.retention), this.monitoring.heartbeatDue());
   }
   async rearm() {
     const now = Date.now();
@@ -136,7 +137,12 @@ export class Queue {
       if (cost > budget) continue;
       const lease = crypto.randomUUID();
       if (item.kind === 'notification') {
-        const delivery = this.db.one<DeliveryRow>('SELECT * FROM deliveries WHERE id = ?', item.id)!;
+        const delivery = this.db.one<DeliveryRow & { subject: string | null }>(
+          'SELECT d.*, r.job_id AS subject FROM deliveries d LEFT JOIN runs r ON r.id = d.run_id WHERE d.id = ?', item.id)!;
+        if (delivery.subject && this.monitoring.inMaintenance(delivery.subject, now)) {
+          this.db.write("UPDATE deliveries SET finished = ?, error = 'Suppressed by maintenance' WHERE id = ?", now, item.id);
+          continue;
+        }
         const target = this.db.one<{ encrypted: string }>('SELECT encrypted FROM notifications WHERE id = ?', delivery.target);
         if (!target) {
           this.db.write('UPDATE deliveries SET finished = ?, error = ? WHERE id = ?', now, 'Notification removed', item.id);
@@ -161,9 +167,9 @@ export class Queue {
       }
       this.db.write('UPDATE pending SET lease = ?, lease_until = ? WHERE run_id = ?', lease, now + LEASE_MS, run.id);
       if (!saveWriteMode) {
-        this.db.write(`INSERT INTO attempts (id, run_id, job_id, job_name, source, scheduled, started, drift, attempt, outcome)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running')`, crypto.randomUUID(), run.id, run.job_id, run.job_name, run.source,
-          run.scheduled, now, now - run.scheduled, run.attempt);
+        this.db.write(`INSERT INTO attempts (id, run_id, job_id, job_name, source, scheduled, started, drift, attempt, method, outcome)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running')`, crypto.randomUUID(), run.id, run.job_id, run.job_name, run.source,
+          run.scheduled, now, now - run.scheduled, run.attempt, job.method);
       }
       work.push({ type: item.kind, run, lease, payload, started: now, own });
       budget -= cost;
@@ -202,6 +208,7 @@ export class Queue {
     }
     this.db.write('UPDATE jobs SET failures = ?, last = ?, completed = MAX(completed, ?) WHERE id = ?',
       failures, result.outcome, complete, job.id);
+    if (monitorTags(jobConfig.tags)) this.monitoring.incident(job.id, job.name, failures, job.failures, now);
     if (jobConfig.notificationMode === 'off') return false;
     const policy = jobConfig.notificationMode === 'default' ? this.db.notificationDefaults() : jobConfig;
     if (!policy.notificationIds.length) return false;
@@ -209,14 +216,12 @@ export class Queue {
     if (failures) events.push('failure');
     if (failures === policy.threshold) events.push('repeated');
     if (!failures && job.failures) events.push('recovery');
+    if (events.length && this.monitoring.inMaintenance(job.id, now)) return false;
     for (const event of events) {
       if (!policy.events.includes(event)) continue;
       const message = event === 'recovery' ? job.name + ' recovered' : event === 'repeated' ?
         job.name + ' has failed ' + failures + ' times in a row' : job.name + ' failed' + (result.status ? ' (HTTP ' + result.status + ')' : '');
-      for (const target of policy.notificationIds) {
-        this.db.write('INSERT OR IGNORE INTO deliveries (id, run_id, target, event, message, due) VALUES (?, ?, ?, ?, ?, ?)',
-          run.id + ':' + target + ':' + event, run.id, target, event, message, now);
-      }
+      this.monitoring.deliver(run.id, policy, event, message, now);
     }
     return false;
   }
@@ -240,9 +245,9 @@ export class Queue {
         now, now - started, result.status, result.outcome, result.preview, result.error, readiness, elapsed, run.id, run.attempt);
     } else {
       this.db.write(`INSERT INTO attempts (id, run_id, job_id, job_name, source, scheduled, started, drift, attempt, finished,
-        duration, status, outcome, preview, error, readiness, ready_elapsed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        duration, status, outcome, preview, error, readiness, ready_elapsed, method) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         crypto.randomUUID(), run.id, run.job_id, run.job_name, run.source, run.scheduled, started, started - run.scheduled,
-        run.attempt, now, now - started, result.status, result.outcome, result.preview, result.error, readiness, elapsed);
+        run.attempt, now, now - started, result.status, result.outcome, result.preview, result.error, readiness, elapsed, config?.method ?? null);
     }
   }
   private finishDelivery(delivery: DeliveryRow, lease: string, error: string | null, now: number) {
@@ -292,6 +297,7 @@ export class Queue {
         const { work, settings } = await this.change(() => {
           const now = Date.now();
           const settings = this.db.settings();
+          this.monitoring.expireHeartbeats(now);
           for (const run of this.db.rows<RunRow>(`SELECT ${runColumns} ${expiringRuns} AND ${scheduleEnd} <= ?`, now)) {
             this.finishExpired(run, now);
           }

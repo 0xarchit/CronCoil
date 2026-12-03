@@ -1,4 +1,4 @@
-import { defaultSettings, emptyNotificationDefaults, type Analytics, type AnalyticsHistory, type Attempt, type JobInput, type RunEvidence, type RunHistoryPage, type RunOutcome, type Settings, type TimingSample } from '../src/model';
+import { defaultSettings, emptyNotificationDefaults, methods, type Analytics, type AnalyticsHistory, type Attempt, type HistoryRange, type JobInput, type RequestConfig, type RunEvidence, type RunHistoryPage, type RunOutcome, type Settings, type TimingSample, type TimingTrend } from '../src/model';
 
 const migrations = [
   `
@@ -65,6 +65,16 @@ const migrations = [
   `CREATE TABLE login_failures (client TEXT PRIMARY KEY, minute INTEGER NOT NULL, count INTEGER NOT NULL);
    CREATE INDEX login_failures_minute ON login_failures(minute);
    DELETE FROM settings WHERE key = 'loginLimit';`,
+  'ALTER TABLE attempts ADD COLUMN method TEXT',
+  `CREATE TABLE incidents (id TEXT PRIMARY KEY, subject TEXT NOT NULL, name TEXT NOT NULL,
+    opened INTEGER NOT NULL, acknowledged INTEGER, resolved INTEGER);
+   CREATE UNIQUE INDEX incidents_open ON incidents(subject) WHERE resolved IS NULL;
+   CREATE INDEX incidents_resolved ON incidents(resolved);
+   CREATE TABLE maintenance (id TEXT PRIMARY KEY, name TEXT NOT NULL, subjects TEXT NOT NULL, starts INTEGER NOT NULL, ends INTEGER NOT NULL);
+   CREATE INDEX maintenance_ends ON maintenance(ends);
+   CREATE TABLE heartbeats (id TEXT PRIMARY KEY, name TEXT NOT NULL, interval INTEGER NOT NULL, grace INTEGER NOT NULL,
+    token_digest TEXT, last_ping INTEGER, deadline INTEGER, state TEXT NOT NULL, last_missed INTEGER, last_recovered INTEGER);
+   CREATE INDEX heartbeats_due ON heartbeats(deadline) WHERE state IN ('waiting', 'healthy');`,
 ];
 export type JobRow = {
   id: string; name: string; config: string; method: string; origin: string; has_auth: number;
@@ -78,6 +88,11 @@ export type RunRow = {
 export type DeliveryRow = { id: string; target: string; message: string; tries: number; lease: string | null };
 export const DAY = 86400000;
 export const utcDay = (now: number) => Math.floor(now / DAY) * DAY;
+function historyWindow(now: number, range: HistoryRange) {
+  const width = range === '24h' ? DAY / 24 : DAY;
+  const buckets = range === '24h' ? 24 : range === '30d' ? 30 : 7;
+  return { width, buckets, start: (Math.floor(now / width) - buckets + 1) * width };
+}
 
 export class Store {
   constructor(readonly storage: DurableObjectStorage) {}
@@ -132,11 +147,14 @@ export class Store {
     this.write(`INSERT INTO daily_attempts (day, attempts) VALUES (?, ?)
       ON CONFLICT(day) DO UPDATE SET attempts = attempts + excluded.attempts`, utcDay(now), attempts);
   }
-  cleanupDue(retention: number) {
+  cleanupDue(retention: number, scope: 'all' | 'logs' = 'all') {
     const attempt = this.one<{ finished: number }>(`SELECT a.finished FROM attempts a
       WHERE a.finished IS NOT NULL AND EXISTS (SELECT 1 FROM runs r WHERE r.id = a.run_id AND r.finished IS NOT NULL)
       ORDER BY a.finished LIMIT 1`)?.finished;
     const delivery = this.one<{ at: number | null }>('SELECT MIN(finished) AS at FROM deliveries')?.at;
+    const monitorHistory = scope === 'all' ? this.one<{ at: number | null }>(`SELECT MIN(at) AS at FROM (
+      SELECT MIN(resolved) AS at FROM incidents UNION ALL SELECT MIN(ends) FROM maintenance
+    )`)?.at : null;
     const child = Math.min(attempt ?? Infinity, delivery ?? Infinity);
     // A childless run can only move the deadline earlier than the first expiring attempt or delivery.
     const childless = this.one<{ finished: number }>(`SELECT r.finished FROM runs r
@@ -144,16 +162,20 @@ export class Store {
         AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.run_id = r.id)
         AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.run_id = r.id)
       ORDER BY r.finished LIMIT 1`, Number.isFinite(child) ? child : Number.MAX_SAFE_INTEGER)?.finished;
-    const oldest = Math.min(child, childless ?? Infinity);
+    const oldest = Math.min(child, childless ?? Infinity, monitorHistory ?? Infinity);
     const deleted = this.one(`SELECT 1 FROM jobs j WHERE deleted = 1
       AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.job_id = j.id) LIMIT 1`);
     const deadline = deleted ? 0 : oldest + retention * DAY;
     return Math.max(deadline, this.get('cleanupAt', 0));
   }
-  cleanup(now: number, retention: number) {
-    if (this.cleanupDue(retention) > now) return;
+  cleanup(now: number, retention: number, scope: 'all' | 'logs' = 'all') {
+    if (this.cleanupDue(retention, scope) > now) return;
     const cutoff = now - retention * DAY;
     let removed = 0;
+    if (scope === 'all') {
+      removed += this.write('DELETE FROM incidents WHERE id IN (SELECT id FROM incidents WHERE resolved <= ? LIMIT 100)', cutoff);
+      removed += this.write('DELETE FROM maintenance WHERE id IN (SELECT id FROM maintenance WHERE ends <= ? LIMIT 100)', cutoff);
+    }
     removed += this.write(`DELETE FROM attempts WHERE id IN (SELECT a.id FROM attempts a
       JOIN runs r ON r.id = a.run_id WHERE a.finished <= ? AND r.finished IS NOT NULL ORDER BY a.finished LIMIT 100)`, cutoff);
     removed += this.write('DELETE FROM deliveries WHERE id IN (SELECT id FROM deliveries WHERE finished <= ? ORDER BY finished LIMIT 100)', cutoff);
@@ -172,6 +194,7 @@ export class Store {
     const cursorStarted = startedText ? Number(startedText) : NaN;
     const job = filters.get('job');
     const outcome = filters.get('outcome');
+    const method = filters.get('method');
     const range = filters.get('range');
     const search = (filters.get('q') ?? '').slice(0, 100).toLowerCase();
     const where: string[] = [];
@@ -179,6 +202,8 @@ export class Store {
     if (job) { where.push('job_id = ?'); values.push(job); }
     if (outcome === 'unsuccessful') where.push("outcome IN ('failure', 'interrupted')");
     else if (outcome) { where.push('outcome = ?'); values.push(outcome); }
+    if (method === 'unknown') where.push('method IS NULL');
+    else if (methods.includes(method as RequestConfig['method'])) { where.push('method = ?'); values.push(method); }
     if (range === '24h' || range === '7d') { where.push('started >= ?'); values.push(now - (range === '24h' ? DAY : 7 * DAY)); }
     if (search) { where.push("instr(lower(job_name || ' ' || coalesce(error, '')), ?) > 0"); values.push(search); }
     if (Number.isSafeInteger(cursorStarted) && cursorId && cursorId.length <= 64) {
@@ -217,9 +242,21 @@ export class Store {
     return this.rows<TimingSample>(`SELECT id, started, source, attempt, outcome, duration, drift
       FROM attempts WHERE job_id = ? AND started >= ? ORDER BY started DESC, id DESC LIMIT 30`, job, since);
   }
-  analyticsHistory(now: number, job?: string): { history: AnalyticsHistory; reads: number } {
-    const day = utcDay(now);
-    const since = day - 6 * DAY;
+  timingTrend(job: string, now: number, range: HistoryRange, retention: number): TimingTrend {
+    const { start, width, buckets } = historyWindow(now, range);
+    const since = Math.max(start, now - retention * DAY);
+    const rows = this.rows<{ at: number; samples: number; average: number }>(`
+      SELECT (started / ${width}) * ${width} AS at, COUNT(*) AS samples, AVG(duration) AS average
+      FROM attempts WHERE job_id = ? AND started >= ? AND duration IS NOT NULL AND status IS NOT NULL GROUP BY at`, job, since);
+    const byTime = new Map(rows.map(row => [row.at, row]));
+    return { since, buckets: Array.from({ length: buckets }, (_, i) => {
+      const at = start + i * width;
+      return byTime.get(at) ?? { at, samples: 0, average: null };
+    }) };
+  }
+  analyticsHistory(now: number, job?: string, range: HistoryRange = '7d', retention?: number): { history: AnalyticsHistory; reads: number } {
+    const { start, width, buckets } = historyWindow(now, range);
+    const since = retention === undefined ? start : Math.max(start, now - retention * DAY);
     const scope = job ? ' AND job_id = ?' : '';
     const args = job ? [job] : [];
     let reads = 0;
@@ -230,13 +267,14 @@ export class Store {
       return rows;
     };
     const history = read<{ day: number; success: number; failures: number }>(`
-      SELECT (finished / ${DAY}) * ${DAY} AS day, SUM(state = 'success') AS success,
+      SELECT (finished / ${width}) * ${width} AS day, SUM(state = 'success') AS success,
         SUM(state IN ('failure','interrupted')) AS failures
       FROM runs WHERE finished >= ?${scope} GROUP BY day`);
-    const activity = Array.from({ length: 7 }, (_, i) => {
-      const date = since + i * DAY;
+    const activity = Array.from({ length: buckets }, (_, i) => {
+      const date = start + i * width;
       const data = history.find(item => item.day === date);
-      return { day: new Date(date).toISOString().slice(0, 10), success: data?.success ?? 0, failures: data?.failures ?? 0 };
+      const iso = new Date(date).toISOString();
+      return { day: range === '24h' ? iso : iso.slice(0, 10), success: data?.success ?? 0, failures: data?.failures ?? 0 };
     });
     const [{ latency }] = read<{ latency: number | null }>(
       'SELECT AVG(duration) AS latency FROM attempts WHERE started >= ? AND status IS NOT NULL' + scope);

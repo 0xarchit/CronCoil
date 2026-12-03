@@ -91,7 +91,7 @@ export function sessionClient(mf) {
     const result = await response.json();
     const setCookie = response.headers.get('set-cookie');
     if (setCookie) cookie = setCookie.split(';')[0];
-    if (result.csrf) csrf = result.csrf;
+    if (result?.csrf) csrf = result.csrf;
     return { status: response.status, result, cookie, setCookie };
   };
 }

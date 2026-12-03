@@ -1,5 +1,7 @@
 import type { Env } from './env';
 import { validEncryptionKey, validToken } from './crypto';
+import { statusSlug } from './monitoring';
+import { renderStatus } from './status-page';
 export { Scheduler } from './scheduler';
 
 function secured(response: Response) {
@@ -25,6 +27,20 @@ export default {
         { status: ready ? 200 : 503, headers: { 'cache-control': 'no-store' } }));
     }
     const scheduler = env.SCHEDULER.getByName('croncoil-installation');
+    const status = /^\/status\/([^/]+)$/.exec(url.pathname);
+    if (status) {
+      const headers = { 'cache-control': 'no-store' };
+      if (!statusSlug.test(status[1])) return secured(new Response('Not found', { status: 404, headers }));
+      if (req.method !== 'GET' && req.method !== 'HEAD') return secured(new Response(null, { status: 405, headers: { ...headers, allow: 'GET, HEAD' } }));
+      try {
+        const response = await scheduler.fetch(new Request(url.origin + url.pathname));
+        if (!response.ok) return secured(new Response(null, { status: response.status, headers }));
+        const page = await response.json<Parameters<typeof renderStatus>[0]>();
+        return secured(new Response(req.method === 'HEAD' ? null : renderStatus(page), {
+          headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=30, s-maxage=30, must-revalidate' },
+        }));
+      } catch { return secured(new Response('Status temporarily unavailable', { status: 503, headers })); }
+    }
     if (url.pathname.startsWith('/api/')) {
       if (!url.pathname.startsWith('/api/v1/')) return secured(new Response('Not found', { status: 404 }));
       const internal = new Request(req);

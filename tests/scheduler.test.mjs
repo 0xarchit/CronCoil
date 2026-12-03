@@ -710,6 +710,7 @@ test('migrates an expired claim with encrypted credentials, resumes its retry an
     db.exec('DROP INDEX deliveries_run');
     db.exec('ALTER TABLE jobs DROP COLUMN execution_revision');
     db.exec('DROP TABLE login_failures');
+    db.exec('ALTER TABLE attempts DROP COLUMN method; DROP TABLE incidents; DROP TABLE maintenance; DROP TABLE heartbeats');
     db.prepare('DELETE FROM migrations WHERE version >= 9').run();
     const recent = Date.now() - 60000;
     const old = Date.now() - 9 * 86400000;
@@ -736,6 +737,7 @@ test('migrates an expired claim with encrypted credentials, resumes its retry an
   });
   assert.deepEqual(rows.map(row => row.outcome), ['success', 'interrupted']);
   assert.equal(rows[1].error, 'Execution interrupted. Delivery is unknown.');
+  assert.deepEqual((await after('logs?method=unknown')).result.rows.map(row => row.outcome), ['interrupted']);
   assert.deepEqual(credentials, ['Bearer ' + secret]);
   await mf.dispose();
   mf = undefined;

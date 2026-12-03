@@ -12,6 +12,8 @@ export interface Schedule {
 export type Assertion = { type: 'contains'; text: string } | { type: 'exists'; pointer: string }
   | { type: 'equals'; pointer: string; value: unknown };
 export const methods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'] as const;
+export const historyRanges = ['24h', '7d', '30d'] as const;
+export type HistoryRange = typeof historyRanges[number];
 export const requestBodyLimit = 24_000;
 export function acceptsBody(method: typeof methods[number]) { return method !== 'GET' && method !== 'HEAD'; }
 export interface RequestConfig {
@@ -93,6 +95,7 @@ export interface Job extends Omit<JobInput, 'request' | 'revision'> {
   last: string | null;
 }
 export interface Attempt {
+  method?: RequestConfig['method'] | null;
   id: string;
   run_id: string;
   job_id: string;
@@ -124,6 +127,37 @@ export interface RunEvidence {
   deliveries: Delivery[];
 }
 export type TimingSample = Pick<Attempt, 'id' | 'started' | 'source' | 'attempt' | 'outcome' | 'duration' | 'drift'>;
+export interface TimingTrend {
+  since: number;
+  buckets: { at: number; samples: number; average: number | null }[];
+}
+export interface Incident {
+  id: string;
+  subject: string;
+  name: string;
+  opened: number;
+  acknowledged: number | null;
+  resolved: number | null;
+}
+export interface MaintenanceWindow { id: string; name: string; subjects: string[]; starts: number; ends: number }
+export interface HeartbeatMonitor {
+  id: string;
+  name: string;
+  interval: number;
+  grace: number;
+  lastPing: number | null;
+  deadline: number | null;
+  lastMissed: number | null;
+  lastRecovered: number | null;
+  state: 'waiting' | 'healthy' | 'overdue' | 'disabled';
+}
+export interface StatusPage { slug: string; title: string; entries: { id: string; label: string }[] }
+export interface MonitoringState {
+  incidents: Incident[];
+  maintenance: MaintenanceWindow[];
+  heartbeats: HeartbeatMonitor[];
+  statusPage: StatusPage | null;
+}
 export interface Analytics {
   total: number;
   active: number;
