@@ -16,7 +16,7 @@ try {
   const report = JSON.parse(run(process.execPath, [process.env.npm_execpath, 'pack', staging,
     '--ignore-scripts', '--json', '--pack-destination', root]));
   const [packed] = Array.isArray(report) ? report : Object.values(report);
-  for (const file of ['LICENSE', 'bin.mjs', 'commands.mjs', 'release.mjs']) {
+  for (const file of ['LICENSE', 'README.md', 'bin.mjs', 'commands.mjs', 'release.mjs']) {
     if (!packed.files.some(entry => entry.path === file)) throw new Error('Packed CLI is missing ' + file);
   }
   run('tar', ['-xf', join(root, packed.filename), '-C', root]);

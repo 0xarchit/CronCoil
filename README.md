@@ -70,6 +70,7 @@ Use the CLI to manage this Worker. If you connect it to Git, future builds from 
 
 - **A job’s URL is blocked.** Check that its exact public HTTPS hostname is approved in **Settings → Destination security**.
 - **A successful run is missing from Logs.** Open the job and select **Show history**. Save Write Mode keeps run outcomes and detailed failure logs.
+- **Filtered Logs look out of date.** Select **Refresh** to rerun a search or outcome filter. Unfiltered logs refresh automatically while the page is visible.
 
 ## Security and operations
 
