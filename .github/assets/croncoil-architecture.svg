@@ -1,0 +1,181 @@
+<svg xmlns="http://www.w3.org/2000/svg" id="still" width="1040" height="722" viewBox="0 0 1040 722"
+     role="img" aria-labelledby="architecture-title" aria-describedby="architecture-description">
+  <title id="architecture-title">CronCoil architecture</title>
+  <desc id="architecture-description">
+    GitHub Actions builds CLI packages and immutable Worker releases. The CLI deploys or updates CronCoil
+    in the owner's Cloudflare account. The Worker serves the Svelte dashboard, accepts authenticated
+    heartbeats, and renders public status pages. A Scheduler Durable Object uses alarms and SQLite to
+    run HTTP jobs, including through an optional proxy relay, and deliver notifications.
+  </desc>
+  <style>
+    text { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+    .title { fill: #edf8f3; font-size: 32px; font-weight: 700; }
+    .section { fill: #93dcc5; font-size: 19px; font-weight: 650; }
+    .label { fill: #edf8f3; font-size: 19px; font-weight: 650; }
+    .detail { fill: #b5cfc4; font-size: 15px; }
+    .code { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; }
+    .group { fill: #152521; stroke: #304b43; }
+    .card { fill: #1c302a; stroke: #3b5b50; }
+    .core { fill: #20392f; stroke: #548775; }
+    .actor { fill: #182824; stroke: #3b5b50; }
+    .icon { fill: none; stroke: #93dcc5; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .wire, .pulse { fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .wire { stroke: #628f80; marker-end: url(#arrow); }
+    .branch { marker-end: none; }
+    .optional { stroke-dasharray: 4 5; }
+    .pulse { stroke: #b4f8df; stroke-width: 2.75; stroke-dasharray: 9 111; opacity: .85;
+             animation: travel 4.2s linear infinite; animation-delay: var(--delay, 0s); }
+    @keyframes travel { to { stroke-dashoffset: -120; } }
+    svg:target .pulse { display: none; animation: none; }
+    @media (prefers-reduced-motion: reduce), print {
+      .pulse { display: none; animation: none; }
+    }
+  </style>
+  <defs>
+    <linearGradient id="background" x2="1" y2="1">
+      <stop stop-color="#14221e"/>
+      <stop offset="1" stop-color="#101b19"/>
+    </linearGradient>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M1 1 L7 4 L1 7" fill="none" stroke="#80b2a1" stroke-width="1.4"
+            stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <path id="ci-packages" d="M245 192 V170 Q245 164 251 164 H266" pathLength="120"/>
+    <path id="ci-release" d="M245 192 V218 Q245 224 251 224 H266" pathLength="120"/>
+    <path id="packages-cli" d="M444 164 H455 Q462 164 462 171 V182 Q462 188 468 188 H482" pathLength="120"/>
+    <path id="release-cli" d="M444 224 H455 Q462 224 462 217 V216 Q462 210 468 210 H482" pathLength="120"/>
+    <path id="cli-deploy" d="M660 200 H707" pathLength="120"/>
+    <path id="deploy-worker" d="M984 200 H991 Q1000 200 1000 209 V392 Q1000 403 989 403 H972 Q964 403 964 412 V419" pathLength="120"/>
+    <path id="browser-worker" d="M279 352 V419" pathLength="120"/>
+    <path id="heartbeat-worker" d="M520 352 V419" pathLength="120"/>
+    <path id="visitor-worker" d="M806 352 V419" pathLength="120"/>
+    <path id="worker-scheduler" d="M318 475 V503" pathLength="120"/>
+    <path id="scheduler-storage" d="M587 546 H625" pathLength="120"/>
+    <path id="scheduler-targets" d="M180 586 V642" pathLength="120"/>
+    <path id="scheduler-relay" d="M464 586 V642" pathLength="120"/>
+    <path id="scheduler-alerts" d="M562 586 V609 Q562 616 569 616 H826 Q834 616 834 624 V642" pathLength="120"/>
+  </defs>
+
+  <rect width="1040" height="722" rx="24" fill="url(#background)"/>
+  <rect x=".5" y=".5" width="1039" height="721" rx="24" fill="none" stroke="#36534a"/>
+  <svg x="33" y="27" width="44" height="44" viewBox="0 0 64 64" aria-hidden="true">
+    <rect width="64" height="64" rx="15" fill="#15352f"/>
+    <path d="M49.8 29a18 18 0 1 0-8.1 18.2" fill="none" stroke="#a2e8d5" stroke-width="4" stroke-linecap="round"/>
+    <path d="M32 22v10l5 3m2 9 5 5 10-12" fill="none" stroke="#a2e8d5" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  </svg>
+  <text class="title" x="92" y="49">CronCoil architecture</text>
+  <text class="detail" x="93" y="72">From a CLI release to scheduled requests in your Cloudflare account</text>
+
+  <rect class="group" x="28" y="96" width="984" height="178" rx="15"/>
+  <text class="section" x="49" y="127">Release and install</text>
+  <rect class="group" x="28" y="369" width="984" height="233" rx="15"/>
+  <text class="section" x="49" y="400">Your Cloudflare account</text>
+
+  <g aria-hidden="true">
+    <path class="wire branch" d="M224 192 H245"/>
+    <use class="wire" href="#ci-packages"/>
+    <use class="wire" href="#ci-release"/>
+    <use class="wire" href="#packages-cli"/>
+    <use class="wire" href="#release-cli"/>
+    <use class="wire" href="#cli-deploy"/>
+    <use class="wire" href="#deploy-worker"/>
+    <use class="wire" href="#browser-worker"/>
+    <use class="wire" href="#heartbeat-worker"/>
+    <use class="wire" href="#visitor-worker"/>
+    <use class="wire" href="#worker-scheduler"/>
+    <use class="wire" href="#scheduler-storage"/>
+    <use class="wire" href="#scheduler-targets"/>
+    <use class="wire optional" href="#scheduler-relay"/>
+    <use class="wire" href="#scheduler-alerts"/>
+    <path class="wire optional" d="M375 673 H349"/>
+    <use class="pulse" href="#packages-cli" style="--delay: -0.5s"/>
+    <use class="pulse" href="#release-cli" style="--delay: -0.8s"/>
+    <use class="pulse" href="#cli-deploy" style="--delay: -1.2s"/>
+    <use class="pulse" href="#deploy-worker" style="--delay: -1.3s"/>
+    <use class="pulse" href="#browser-worker" style="--delay: -2s"/>
+    <use class="pulse" href="#heartbeat-worker" style="--delay: -2.7s"/>
+    <use class="pulse" href="#worker-scheduler" style="--delay: -2.9s"/>
+    <use class="pulse" href="#scheduler-storage" style="--delay: -3.1s"/>
+    <use class="pulse" href="#scheduler-targets" style="--delay: -3.5s"/>
+    <use class="pulse" href="#scheduler-alerts" style="--delay: -3.7s"/>
+  </g>
+
+  <g class="node">
+    <rect class="card" x="49" y="163" width="175" height="74" rx="10"/>
+    <text class="label" x="66" y="193">GitHub Actions</text>
+    <text class="detail" x="66" y="216">Tests and builds</text>
+  </g>
+  <g class="node">
+    <rect class="card" x="266" y="137" width="178" height="51" rx="10"/>
+    <text class="label" x="279" y="161">CLI packages</text>
+    <text class="detail" x="279" y="179">npm · GitHub Packages</text>
+  </g>
+  <g class="node">
+    <rect class="card" x="266" y="197" width="178" height="51" rx="10"/>
+    <text class="label" x="279" y="221">Worker release</text>
+    <text class="detail" x="279" y="239">Immutable bundle</text>
+  </g>
+  <g class="node">
+    <rect class="core" x="482" y="163" width="178" height="74" rx="10"/>
+    <text class="label" x="499" y="193">CronCoil CLI</text>
+    <text class="detail code" x="499" y="216">deploy · update</text>
+  </g>
+  <g class="node">
+    <rect class="card" x="707" y="163" width="277" height="74" rx="10"/>
+    <text class="label" x="724" y="193">Cloudflare deployment</text>
+    <text class="detail" x="724" y="216">Wrangler sign-in · Worker versions</text>
+  </g>
+  <g class="node">
+    <rect class="actor" x="49" y="295" width="251" height="57" rx="10"/>
+    <text class="label" x="97" y="319">Owner browser</text>
+    <text class="detail" x="97" y="340">Dashboard login and API</text>
+    <path class="icon" d="M64 309 H83 V323 H64 Z M68 327 H79 M64 313 H83"/>
+  </g>
+  <g class="node">
+    <rect class="actor" x="376" y="295" width="251" height="57" rx="10"/>
+    <text class="label" x="424" y="319">External job</text>
+    <text class="detail" x="424" y="340">Authenticated heartbeat</text>
+    <path class="icon" d="M392 315 H397 L400 307 L404 325 L407 315 H412"/>
+  </g>
+  <g class="node">
+    <rect class="actor" x="703" y="295" width="251" height="57" rx="10"/>
+    <text class="label" x="748" y="319">Status visitor</text>
+    <text class="detail" x="748" y="340">Opt-in public status page</text>
+    <path class="icon" d="M717 316 Q725 305 735 316 Q725 326 717 316 Z M725.8 316 h.1"/>
+  </g>
+  <g class="node">
+    <rect class="core" x="49" y="419" width="940" height="56" rx="10"/>
+    <text class="label" x="66" y="442">Cloudflare Worker</text>
+    <text class="detail" x="66" y="462">HTTP routes, owner sessions and public status</text>
+    <text class="label" x="638" y="442">Svelte dashboard</text>
+    <text class="detail" x="638" y="462">Static assets served by the Worker</text>
+    <path d="M616 431 V463" stroke="#547362"/>
+  </g>
+  <g class="node">
+    <rect class="core" x="49" y="503" width="538" height="83" rx="10"/>
+    <text class="label" x="66" y="533">Scheduler Durable Object</text>
+    <text class="detail" x="66" y="557">Alarms · HTTP runs · retries · incident and heartbeat handling</text>
+  </g>
+  <g class="node">
+    <rect class="card" x="625" y="503" width="364" height="83" rx="10"/>
+    <text class="label" x="642" y="533">Durable Object SQLite</text>
+    <text class="detail" x="642" y="557">Jobs, history, alerts and encrypted credentials</text>
+  </g>
+  <g class="node">
+    <rect class="actor" x="49" y="642" width="300" height="56" rx="10"/>
+    <text class="label" x="65" y="666">HTTPS targets</text>
+    <text class="detail" x="65" y="686">Scheduled requests and uptime checks</text>
+  </g>
+  <g class="node">
+    <rect class="actor" x="375" y="642" width="282" height="56" rx="10"/>
+    <text class="label" x="392" y="666">Optional HTTP proxy</text>
+    <text class="detail" x="392" y="686">Via a separately hosted HTTPS relay</text>
+  </g>
+  <g class="node">
+    <rect class="actor" x="683" y="642" width="306" height="56" rx="10"/>
+    <text class="label" x="700" y="666">Notifications</text>
+    <text class="detail" x="700" y="686">Webhook · Discord · Telegram</text>
+  </g>
+  <text class="detail" x="49" y="259">Project site on GitHub Pages</text>
+  <text class="detail" x="482" y="259">Credentials backed up locally</text>
+</svg>
