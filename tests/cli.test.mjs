@@ -26,7 +26,7 @@ const bindings = (version, install = uuid) => ({
 });
 
 function fixture(opts = {}) {
-  const writes = [], lines = [], assetHashes = [], records = new Map(), backups = new Map();
+  const writes = [], lines = [], probes = [], assetHashes = [], records = new Map(), backups = new Map();
   const workers = new Map([[account, [{ id: 'croncoil', tag: 'tag-a' }]], [other, [{ id: 'croncoil', tag: 'tag-b' }]]]);
   if (opts.empty) workers.set(account, []);
   if (opts.multi) workers.get(account).push({ id: 'croncoil-test', tag: 'tag-test' });
@@ -74,10 +74,13 @@ function fixture(opts = {}) {
         return new Response(opts.badDigest ? blob.slice(0, -1) + ' ' : blob);
       }
       if (url.hostname.endsWith('.workers.dev')) {
-        const pending = url.hostname.startsWith('7f9de777-');
+        const pending = [...staged.keys()].some(version => url.hostname.startsWith(version.slice(0, 8) + '-'));
         const newVersion = pending || staged.has(current) || current === 'first';
-        const failed = pending ? opts.previewFails : newVersion && opts.healthFails;
-        return Response.json({ product: 'croncoil', ready: !failed, version: newVersion ? release : original },
+        const deep = url.searchParams.get('check') === 'scheduler';
+        probes.push({ pending, deep });
+        const failed = pending ? opts.previewFails : newVersion && (opts.healthFails || deep && opts.schedulerFails);
+        return Response.json({ product: 'croncoil', ready: !failed, version: newVersion ? release : original,
+          ...(deep && !opts.omitSchedulerHealth && { schedulerReady: !failed }) },
           { status: failed ? 503 : 200 });
       }
       assert.equal(url.host, 'api.cloudflare.com');
@@ -147,7 +150,7 @@ function fixture(opts = {}) {
       if (dependencies.failFirstDeploy) throw new Error('Deploy response lost');
     },
   };
-  return { dependencies, writes, lines, records, backups, active: () => current };
+  return { dependencies, writes, lines, probes, records, backups, active: () => current };
 }
 
 const byAccount = ['--account', account, '--worker', 'croncoil'];
@@ -326,6 +329,26 @@ test('confirmed live failure restores the previous version and permits another u
   options.healthFails = false;
   await run(update, mock.dependencies);
   assert.equal(mock.active(), candidate.replace('7f9de777', '7f9de778'));
+});
+
+test('scheduler readiness is checked on live traffic and a confirmed failure rolls back', async () => {
+  const options = { metadata: { schedulerHealth: true }, schedulerFails: true };
+  const mock = fixture(options);
+  Object.assign(mock.dependencies.env, { CF_ACCESS_CLIENT_ID: 'fixture', CF_ACCESS_CLIENT_SECRET: 'fixture' });
+  await assert.rejects(run(update, mock.dependencies), /Restored 0.2.0/);
+  assert.equal(mock.active(), 'baseline');
+  assert.deepEqual(mock.probes[0], { pending: true, deep: false });
+  assert.ok(mock.probes.slice(1).every(probe => !probe.pending && probe.deep));
+
+  options.schedulerFails = false;
+  await run(update, mock.dependencies);
+  assert.equal(mock.active(), candidate.replace('7f9de777', '7f9de778'));
+});
+
+test('a shallow reply cannot confirm a release that advertises scheduler readiness', async () => {
+  const mock = fixture({ metadata: { schedulerHealth: true }, omitSchedulerHealth: true });
+  await assert.rejects(run(update, mock.dependencies), /Live update could not be verified/);
+  assert.equal(mock.active(), candidate);
 });
 
 test('a pinned Worker update uses its exact GitHub release regardless of Latest', async () => {

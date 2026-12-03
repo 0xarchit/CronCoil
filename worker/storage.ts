@@ -1,4 +1,5 @@
-import { defaultSettings, emptyNotificationDefaults, methods, type Analytics, type AnalyticsHistory, type Attempt, type HistoryRange, type JobInput, type RequestConfig, type RunEvidence, type RunHistoryPage, type RunOutcome, type Settings, type TimingSample, type TimingTrend } from '../src/model';
+import { defaultSettings, emptyNotificationDefaults, methods, type Analytics, type AnalyticsHistory, type Attempt, type HistoryRange, type Job, type JobInput, type RequestConfig, type RunEvidence, type RunHistoryPage, type RunOutcome, type Schedule, type Settings, type TimingSample, type TimingTrend } from '../src/model';
+import { meetsMinimumInterval } from './validation';
 
 const migrations = [
   `
@@ -131,6 +132,13 @@ export class Store {
   settings(): Settings { return { ...defaultSettings, ...this.get('preferences', defaultSettings) }; }
   notificationDefaults() { return this.get('notificationDefaults', emptyNotificationDefaults); }
   job(id: string) { return this.one<JobRow>('SELECT * FROM jobs WHERE id = ? AND deleted = 0', id); }
+  jobState(job: JobRow, schedule: Schedule, minimum: number, now: number): Job['state'] {
+    if (job.completed) return 'completed';
+    if (!job.enabled) return 'paused';
+    if ((schedule.end == null || schedule.end > now) && !meetsMinimumInterval(schedule, minimum)) return 'blocked';
+    if (job.next === null && !this.one('SELECT 1 FROM runs WHERE job_id = ? AND finished IS NULL', job.id)) return 'expired';
+    return 'active';
+  }
   config(job: Pick<JobRow, 'config'>): Omit<JobInput, 'request'> {
     const config: Omit<JobInput, 'request'> = JSON.parse(job.config);
     return { ...config, notificationMode: config.notificationMode ?? (config.notificationIds.length ? 'custom' : 'default') };

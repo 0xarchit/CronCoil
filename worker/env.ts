@@ -1,5 +1,7 @@
+import type { Scheduler } from './scheduler';
+
 export interface Env {
-  SCHEDULER: DurableObjectNamespace;
+  SCHEDULER: DurableObjectNamespace<Scheduler>;
   ASSETS: Fetcher;
   CRONCOIL_OWNER_TOKEN: string;
   CRONCOIL_ENCRYPTION_KEY: string;

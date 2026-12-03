@@ -28,7 +28,8 @@ async function assets(directory, prefix = '') {
 if (command === 'bundle') {
   const cli = JSON.parse(await readFile(new URL('../cli/package.json', import.meta.url), 'utf8'));
   const metadata = { schema: 1, version: values.version, minCli: values['min-cli'] ?? cli.version,
-    minSource: values['min-source'] ?? values.version, rollbackCompatible: Boolean(values['rollback-compatible']) };
+    minSource: values['min-source'] ?? values.version, rollbackCompatible: Boolean(values['rollback-compatible']),
+    schedulerHealth: true };
   checkReleaseMetadata(metadata, values.version);
   const config = JSON.parse(await readFile('wrangler.jsonc', 'utf8'));
   for (const [key, value] of Object.entries(assetRouting)) {

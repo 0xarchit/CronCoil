@@ -67,21 +67,24 @@ async function confirm(io, yes) {
   if ((await io.ask('Continue? [y/N] ')).toLowerCase() !== 'y') throw new Error('Cancelled');
 }
 
-export async function health(fetcher, url, release, headers) {
+export async function health(fetcher, url, release, headers, checkScheduler = false) {
   try {
-    const response = await fetcher(new URL('/.well-known/croncoil', url), {
+    const endpoint = new URL('/.well-known/croncoil', url);
+    if (checkScheduler) endpoint.searchParams.set('check', 'scheduler');
+    const response = await fetcher(endpoint, {
       headers, redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(5_000),
     });
     const status = await response.json();
     if (status?.product !== 'croncoil' || status.version !== release) return 'unknown';
-    return response.ok && status.ready === true ? 'ready' : response.status === 503 && status.ready === false ? 'failed' : 'unknown';
+    if (response.status === 503 && status.ready === false) return 'failed';
+    return response.ok && status.ready === true && (!checkScheduler || status.schedulerReady === true) ? 'ready' : 'unknown';
   } catch { return 'unknown'; }
 }
 
-async function probe(io, origin, release, headers) {
+async function probe(io, origin, release, { headers, checkScheduler } = {}) {
   let last = 'unknown';
   for (let attempt = 0; attempt < 5; attempt++) {
-    last = await io.probe(origin, release, headers);
+    last = await io.probe(origin, release, headers, checkScheduler);
     if (last === 'ready') return last;
     if (attempt < 4) await io.wait(1_500 * (attempt + 1));
   }
@@ -158,7 +161,9 @@ async function deploy(options, ctx) {
       }
       checkBindings(active.bindings);
       await io.stage('Verifying the pending Worker dashboard.', async () => {
-        if (await probe(io, url, active.release) !== 'ready') throw new Error('Pending deployment exists. Its dashboard is not ready.');
+        if (await probe(io, url, active.release, { checkScheduler: active.release === release.version && release.schedulerHealth }) !== 'ready') {
+          throw new Error('Pending deployment exists. Its health check did not pass.');
+        }
       });
       await journal.saveRecord({ uuid: active.uuid, tag: occupied.tag, url });
       io.print('Deployment verified: ' + url + '/login');
@@ -187,7 +192,8 @@ async function deploy(options, ctx) {
     const created = await io.stage('Checking the deployed Worker and dashboard.', async () => {
       const worker = await lookup();
       const active = worker && await api.active(account.id, worker);
-      if (!worker?.tag || active?.uuid !== uuid || active.release !== release.version || await probe(io, url, active.release) !== 'ready') {
+      if (!worker?.tag || active?.uuid !== uuid || active.release !== release.version ||
+          await probe(io, url, active.release, { checkScheduler: release.schedulerHealth }) !== 'ready') {
         throw new Error('Deployment was submitted. Run deploy again with the same account and name to verify it.');
       }
       checkBindings(active.bindings);
@@ -267,16 +273,17 @@ async function update(options, ctx) {
     if (access && /^[a-f0-9]{8}-/i.test(candidate)) {
       const preview = new URL(url);
       preview.hostname = candidate.slice(0, 8) + '-' + preview.hostname;
-      const previewStatus = await probe(io, preview, release.version, {
+      const previewStatus = await probe(io, preview, release.version, { headers: {
         'CF-Access-Client-Id': ctx.env.CF_ACCESS_CLIENT_ID,
         'CF-Access-Client-Secret': ctx.env.CF_ACCESS_CLIENT_SECRET,
-      });
+      } });
       if (previewStatus !== 'ready') throw new Error('Protected Version URL health check failed');
     }
     await requireBaseline();
     await journal.saveRecord({ uuid: baseline.uuid, tag: worker.tag, url, previous: baseline.versionId, candidate });
     const promoted = await io.stage('Candidate checks passed. Switching production traffic.', () => switchVersion(api, account.id, worker, candidate));
-    const live = await io.stage('Checking the live dashboard.', () => probe(io, url, release.version), result => result === 'ready');
+    const live = await io.stage(release.schedulerHealth ? 'Checking the live dashboard and scheduler.' : 'Checking the live dashboard.',
+      () => probe(io, url, release.version, { checkScheduler: release.schedulerHealth }), result => result === 'ready');
     const active = await current(api, account.id, worker.id, worker.tag);
     if (live === 'ready' && active?.versionId === candidate) {
       io.print('Updated to ' + release.version + ': ' + url);

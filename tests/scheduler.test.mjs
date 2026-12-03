@@ -30,6 +30,27 @@ async function openDatabase(persist) {
   return new DatabaseSync(resolve(directory, sqlite));
 }
 
+test('live readiness checks scheduler storage and reports failure separately from the dashboard', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'scheduler-health-'));
+  const bindings = { CRONCOIL_INSTALL_ID: 'fixture-install', CRONCOIL_RELEASE: '0.3.0' };
+  const url = 'https://croncoil.example.com/.well-known/croncoil';
+  const deepUrl = url + '?check=scheduler';
+  let mf = await runtime({ persist, bindings });
+  t.after(() => mf.dispose());
+  const ready = await mf.dispatchFetch(deepUrl);
+  assert.equal(ready.status, 200);
+  assert.deepEqual(await ready.json(), { product: 'croncoil', version: '0.3.0', ready: true, schedulerReady: true });
+  await mf.dispose();
+
+  const db = await openDatabase(persist);
+  try { db.exec('DROP TABLE jobs'); } finally { db.close(); }
+  mf = await runtime({ persist, bindings });
+  assert.equal((await mf.dispatchFetch(url)).status, 200);
+  const failed = await mf.dispatchFetch(deepUrl);
+  assert.equal(failed.status, 503);
+  assert.deepEqual(await failed.json(), { product: 'croncoil', version: '0.3.0', ready: false, schedulerReady: false });
+});
+
 async function setup(t, options, preferences = {}) {
   const mf = await runtime(options);
   t.after(() => mf.dispose());

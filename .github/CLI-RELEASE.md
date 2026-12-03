@@ -42,11 +42,11 @@ Use these checks for the canary:
 - Update a disposable Worker running the oldest supported source release. Confirm the Worker identity, Scheduler namespace, secrets, jobs, history, and pending work survive the update. Check failure recovery and rollback when supported.
 - Exercise incidents, maintenance suppression, heartbeat pings, and public status privacy. Repeat the same healthy HTTP workload in both logging modes and compare SQLite writes. Inspect heartbeat, incident, and alarm writes independently.
 - Confirm `update --release VERSION` installs the requested version while the default path resolves GitHub Latest. For an unpublished CLI build, run `node cli/bin.mjs` with the same arguments.
-- If Version URLs are enabled and protected, set `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` for the optional pre-promotion health check. With no Version URL configured, the CLI checks candidate bindings and probes the active `workers.dev` URL after promotion.
+- If Version URLs are enabled and protected, set `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` for the optional dashboard-only pre-promotion check. Keep the preview probe shallow to avoid opening scheduler state there. Use the candidate CLI to verify the live scheduler after promotion.
 
 For the first GitHub-backed release with a fresh-install baseline, verify a live deploy and an already-current update check. Rehearse the first live forward upgrade when publishing the next supported release.
 
-Each supported release carries schema `1` metadata with `version`, `minCli`, `minSource`, and `rollbackCompatible`. The CLI checks GitHub's SHA-256 digests for both assets. GitHub Releases is the approval source. Historical releases and the signed artifacts used by CLI 0.2.1 remain in the repository history.
+Each supported release carries schema `1` metadata with `version`, `minCli`, `minSource`, and `rollbackCompatible`. New bundles advertise `schedulerHealth`. The candidate CLI checks the live dashboard and scheduler for those bundles. Older bundles keep their existing dashboard probe. Set the minimum CLI to a release with scheduler checks when making them mandatory for this Worker release. The CLI checks GitHub's SHA-256 digests for both assets. GitHub Releases is the approval source. Historical releases and the signed artifacts used by CLI 0.2.1 remain in the repository history.
 
 When rolling back to `0.2.2`, the previous code can continue HTTP scheduling against the additive schema. Operations views, maintenance alert suppression, heartbeat tracking, and public status are available again when the newer Worker returns. Heartbeat senders should expect their endpoint to be unavailable during the rollback.
 

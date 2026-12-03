@@ -1,4 +1,4 @@
-import type { HeartbeatMonitor, Incident, MaintenanceWindow, MonitoringState, NotificationPolicy, StatusPage } from '../src/model';
+import type { HeartbeatMonitor, Incident, Job, MaintenanceWindow, MonitoringState, NotificationPolicy, StatusPage } from '../src/model';
 import { hash, randomToken, validToken } from './crypto';
 import { type JobRow, Store } from './storage';
 import { ApiError, integer, invalid, object, string } from './validation';
@@ -163,12 +163,20 @@ export class Monitoring {
   publicStatus(slug: string, now: number) {
     const page = this.db.get<StatusPage | null>(statusKey, null);
     if (page?.slug !== slug) return null;
+    const { minInterval } = this.db.settings();
     return { title: page.title, entries: page.entries.flatMap(({ id, label }) => {
       const job = this.db.job(id);
-      const heartbeat = job ? undefined : this.heartbeat(id);
-      if (!heartbeat && (!job || !monitorTags(this.db.config(job).tags))) return [];
-      return [{ label, state: this.inMaintenance(id, now) ? 'Maintenance' :
-        heartbeat ? this.publicHeartbeatState(heartbeat, now) : this.publicJobState(job!) }];
+      let state: string;
+      if (job) {
+        const config = this.db.config(job);
+        if (!monitorTags(config.tags)) return [];
+        state = this.publicJobState(job, this.db.jobState(job, config.schedule, minInterval, now));
+      } else {
+        const heartbeat = this.heartbeat(id);
+        if (!heartbeat) return [];
+        state = this.publicHeartbeatState(heartbeat, now);
+      }
+      return [{ label, state: this.inMaintenance(id, now) ? 'Maintenance' : state }];
     }) };
   }
   private publicHeartbeatState(row: HeartbeatRow, now: number) {
@@ -176,8 +184,9 @@ export class Monitoring {
     if (row.state === 'overdue' || (row.deadline !== null && row.deadline <= now)) return 'Disrupted';
     return row.state === 'healthy' ? 'Operational' : 'Awaiting first check';
   }
-  private publicJobState(job: JobRow) {
-    if (!job.enabled || job.completed) return 'Paused';
+  private publicJobState(job: JobRow, scheduleState: Job['state']) {
+    if (scheduleState === 'paused' || scheduleState === 'completed') return 'Paused';
+    if (scheduleState === 'blocked' || scheduleState === 'expired') return 'Monitoring inactive';
     if (job.last === 'success') return 'Operational';
     return job.last ? job.failures >= 2 ? 'Disrupted' : 'Investigating' : 'Awaiting first check';
   }

@@ -43,6 +43,10 @@ export class Scheduler extends DurableObject<Env> {
     });
   }
   alarm() { return this.queue.alarm(); }
+  readiness() {
+    this.db.one('SELECT 1 FROM jobs LIMIT 1');
+    return true;
+  }
   private dashboardAnalytics(now: number, job: string | undefined, refresh: boolean): Analytics {
     const key = job ?? '';
     let entry = this.analyticsCache.get(key);
@@ -62,14 +66,11 @@ export class Scheduler extends DurableObject<Env> {
     if (!historyRanges.includes(value as HistoryRange)) invalid('Choose a 24h, 7d, or 30d range');
     return value as HistoryRange;
   }
-  private view(job: JobRow, now: number): Job {
+  private view(job: JobRow, now: number, minInterval = job.enabled && !job.completed ? this.db.settings().minInterval : 0): Job {
     const config = this.db.config(job);
     return { ...config, id: job.id, enabled: !!job.enabled, revision: job.revision, next: job.next, last: job.last,
       failures: job.failures, scheduleDescription: scheduleInfo(config.schedule, now, 0).description,
-      state: job.completed ? 'completed' : !job.enabled ? 'paused'
-        : !meetsMinimumInterval(config.schedule, this.db.settings().minInterval) &&
-          (config.schedule.end == null || config.schedule.end > now) ? 'blocked' : job.next === null &&
-        !this.db.one('SELECT 1 FROM runs WHERE job_id = ? AND finished IS NULL', job.id) ? 'expired' : 'active',
+      state: this.db.jobState(job, config.schedule, minInterval, now),
       request: { method: job.method as RequestConfig['method'], origin: job.origin, hasAuth: !!job.has_auth } };
   }
   private required(id: string) { return this.db.job(id) ?? notFound(); }
@@ -419,7 +420,10 @@ export class Scheduler extends DurableObject<Env> {
       notFound();
     }
     if (resource !== 'jobs') notFound();
-    if (!id && method === 'GET') return json(this.db.rows<JobRow>('SELECT * FROM jobs WHERE deleted = 0 ORDER BY name').map(row => this.view(row, now)));
+    if (!id && method === 'GET') {
+      const { minInterval } = this.db.settings();
+      return json(this.db.rows<JobRow>('SELECT * FROM jobs WHERE deleted = 0 ORDER BY name').map(row => this.view(row, now, minInterval)));
+    }
     if (!id && method === 'POST') return json(await this.save(await body(req), url.hostname, now), 201);
     if (!id) notFound();
     if (action === 'runs' && method === 'GET') {

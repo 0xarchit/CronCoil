@@ -100,6 +100,36 @@ test('confirmed incidents follow final runs, preserve acknowledgement, and respe
   assert.equal((await api('logs?method=GET')).result.rows.length, 0, 'Save Write Mode skips successful detailed logs');
 });
 
+test('a blocked HTTP monitor stops showing its last success as operational on the public page', async t => {
+  const mf = await runtime({ onFetch: () => new Response(null, { status: 204 }) });
+  t.after(() => mf.dispose());
+  const api = await login(mf);
+  const { result: settings } = await api('settings');
+  const preferences = { ...settings, allowlist: [receiver] };
+  assert.equal((await api('settings', 'PUT', preferences)).status, 200);
+  const { status, result: monitor } = await api('jobs', 'POST', {
+    name: 'HTTP monitor', tags: ['monitor'],
+    schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 5 } },
+    request: { url: 'https://' + receiver, method: 'GET' },
+  });
+  assert.equal(status, 201);
+  const path = 'jobs/' + monitor.id;
+  assert.equal((await api(path + '/run', 'POST')).status, 202);
+  await eventually(async () => (await api(path)).result.last === 'success');
+  const page = await api('status-page', 'PUT', {
+    enabled: true, title: 'Public service', entries: [{ id: monitor.id, label: 'Service' }],
+  });
+  assert.equal(page.status, 200);
+  const render = async () => (await mf.dispatchFetch(origin + '/status/' + page.result.slug)).text();
+  assert.match(await render(), /Operational/);
+  assert.equal((await api('settings', 'PUT', { ...preferences, minInterval: 10 })).status, 200);
+  assert.equal((await api(path)).result.state, 'blocked');
+  assert.match(await render(), /Monitoring inactive/);
+  assert.doesNotMatch(await render(), /Operational/);
+  assert.equal((await api('settings', 'PUT', preferences)).status, 200);
+  assert.match(await render(), /Operational/);
+});
+
 test('heartbeat deadlines survive restart and duplicate or revoked pings do not advance them', async t => {
   const persist = await mkdtemp(resolve('.wrangler', 'heartbeat-'));
   const alerts = [];

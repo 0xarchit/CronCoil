@@ -22,9 +22,17 @@ export default {
       }
       const asset = await env.ASSETS.fetch(new Request(new URL('/index.html', url))).catch(() => null);
       await asset?.body?.cancel().catch(() => {});
-      const ready = asset?.ok === true && validToken(env.CRONCOIL_OWNER_TOKEN) && validEncryptionKey(env.CRONCOIL_ENCRYPTION_KEY);
-      return secured(Response.json({ product: 'croncoil', version: env.CRONCOIL_RELEASE, ready },
-        { status: ready ? 200 : 503, headers: { 'cache-control': 'no-store' } }));
+      const dashboardReady = asset?.ok === true && validToken(env.CRONCOIL_OWNER_TOKEN) && validEncryptionKey(env.CRONCOIL_ENCRYPTION_KEY);
+      const checkScheduler = url.searchParams.get('check') === 'scheduler';
+      let schedulerReady = false;
+      if (dashboardReady && checkScheduler) {
+        try { schedulerReady = await env.SCHEDULER.getByName('croncoil-installation').readiness(); }
+        catch { /* Keep the public response free of internal storage or migration details. */ }
+      }
+      const ready = dashboardReady && (!checkScheduler || schedulerReady);
+      return secured(Response.json({
+        product: 'croncoil', version: env.CRONCOIL_RELEASE, ready, ...(checkScheduler && { schedulerReady }),
+      }, { status: ready ? 200 : 503, headers: { 'cache-control': 'no-store' } }));
     }
     const scheduler = env.SCHEDULER.getByName('croncoil-installation');
     const status = /^\/status\/([^/]+)$/.exec(url.pathname);

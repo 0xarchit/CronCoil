@@ -51,12 +51,12 @@ export function checkBundle(bundle) {
 
 export function checkReleaseMetadata(metadata, expectedVersion) {
   if (metadata?.schema !== 1) throw new Error('Unsupported CronCoil release metadata schema');
-  const { version, minCli, minSource, rollbackCompatible } = metadata;
+  const { version, minCli, minSource, rollbackCompatible, schedulerHealth = false } = metadata;
   if (version !== expectedVersion || ![version, minCli, minSource].every(stableVersion) ||
-      compare(minSource, version) > 0 || typeof rollbackCompatible !== 'boolean') {
+      compare(minSource, version) > 0 || typeof rollbackCompatible !== 'boolean' || typeof schedulerHealth !== 'boolean') {
     throw new Error('Invalid CronCoil release metadata');
   }
-  return { version, minCli, minSource, rollbackCompatible };
+  return { version, minCli, minSource, rollbackCompatible, schedulerHealth };
 }
 
 function releaseAsset(release, name, limit) {
