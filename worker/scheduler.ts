@@ -136,7 +136,7 @@ export class Scheduler extends DurableObject<Env> {
           : nextSchedule(config.schedule, now);
       if (config.enabled && scheduleChanged && next === null) invalid('This schedule has no future occurrence within its date bounds');
       if (old) {
-        if (previous && monitorTags(previous.tags) && !monitorTags(config.tags)) this.monitoring.closeIncident(id, now);
+        if (previous && monitorTags(previous.tags) && !monitorTags(config.tags) && !this.monitoring.hasJobMonitor(id)) this.monitoring.closeIncident(id, now);
         if (executionChanged) this.queue.cancelUnstarted(id, now);
         this.db.write(`UPDATE jobs SET name = ?, config = ?, method = ?, origin = ?, has_auth = ?,
           revision = revision + 1, execution_revision = execution_revision + ?, enabled = ?, next = ?, completed = ? WHERE id = ?`,
@@ -166,7 +166,8 @@ export class Scheduler extends DurableObject<Env> {
         this.db.write('INSERT INTO requests VALUES (?, ?)', id, this.db.encrypted(old.id)!);
       } else if (action === 'delete') {
         this.queue.cancelUnstarted(id, now);
-        if (monitorTags(this.db.config(old).tags)) this.monitoring.closeIncident(id, now);
+        if (monitorTags(this.db.config(old).tags) || this.monitoring.hasJobMonitor(id)) this.monitoring.closeIncident(id, now);
+        this.db.write('DELETE FROM job_monitors WHERE job_id = ?', id);
         this.db.write('UPDATE jobs SET deleted = 1, enabled = 0, next = NULL, revision = revision + 1, execution_revision = execution_revision + 1 WHERE id = ?', id);
         this.db.write('DELETE FROM requests WHERE job_id = ?', id);
       } else {
@@ -299,6 +300,14 @@ export class Scheduler extends DurableObject<Env> {
     const session = await this.auth.session(req, mutation);
     if (route.length > 3) notFound();
     if (resource === 'monitoring' && !id && method === 'GET') return json(this.monitoring.state(now));
+    if (resource === 'job-monitors' && !action) {
+      if (!id && method === 'GET') return json(this.monitoring.jobMonitors());
+      if (!id && method === 'POST') {
+        const input = await body(req);
+        return json(this.db.storage.transactionSync(() => this.monitoring.addJobMonitor(input)), 201);
+      }
+      if (id && method === 'DELETE') return json(this.db.storage.transactionSync(() => this.monitoring.removeJobMonitor(id, now)));
+    }
     if (resource === 'incidents' && id && action === 'acknowledge' && method === 'POST') {
       return json(this.db.storage.transactionSync(() => this.monitoring.acknowledge(id, now)));
     }

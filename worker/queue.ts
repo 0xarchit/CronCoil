@@ -208,7 +208,10 @@ export class Queue {
     }
     this.db.write('UPDATE jobs SET failures = ?, last = ?, completed = MAX(completed, ?) WHERE id = ?',
       failures, result.outcome, complete, job.id);
-    if (monitorTags(jobConfig.tags)) this.monitoring.incident(job.id, job.name, failures, job.failures, now);
+    if ((failures >= 2 || (failures === 0 && job.failures >= 2)) &&
+        (monitorTags(jobConfig.tags) || this.monitoring.hasJobMonitor(job.id))) {
+      this.monitoring.incident(job.id, job.name, failures, job.failures, now);
+    }
     if (jobConfig.notificationMode === 'off') return false;
     const policy = jobConfig.notificationMode === 'default' ? this.db.notificationDefaults() : jobConfig;
     if (!policy.notificationIds.length) return false;

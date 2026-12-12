@@ -3,6 +3,7 @@
   import { Activity, ArrowRight, ArrowUpRight, CalendarClock, ChevronLeft, ChevronRight, CircleHelp, Copy, Eye, EyeOff, LoaderCircle, PanelLeftClose, PanelLeftOpen, Pause, Pencil, Play, Plus, RefreshCw, Search, Shield, Trash2, Zap } from '@lucide/svelte';
   import { api, ApiFailure, message, onSessionExpired, setCsrf, when } from './client';
   import { defaultSettings, emptyNotificationDefaults, type Analytics, type Delivery, type Job, type Notification, type NotificationPolicy, type Settings } from './model';
+  import JobMonitors from './JobMonitors.svelte';
   import JobEditor from './JobEditor.svelte';
   import JobTimings from './JobTimings.svelte';
   import UpcomingRuns from './UpcomingRuns.svelte';
@@ -86,13 +87,11 @@
   let pageReady = $derived(dataPage(route) in loadedAt);
   let staleIssue = $derived(refreshIssues[dataPage(route)]);
   let pageLoading = $derived(refreshing && !pageReady && route !== '/logs');
-  let monitors = $derived(route === '/monitors');
-  let monitorTemplate = $derived(route === '/jobs/new' && new URLSearchParams(routeSearch).get('type') === 'monitor');
-  let pageLabel = $derived(editor ? (route === '/jobs/new' ? monitorTemplate ? 'New monitor' : 'New job' : 'Edit job') :
+  let pageLabel = $derived(editor ? (route === '/jobs/new' ? 'New job' : 'Edit job') :
     details?.name ?? pageLabels[route] ?? 'Page unavailable');
   let timezone = $derived(settings.timezone);
   let query = $derived(search.trim().toLowerCase());
-  let listed = $derived(monitors ? jobs.filter(isMonitor) : jobs);
+  let listed = $derived(jobs);
   let shown = $derived(listed.filter(job => (!filter || filter === job.state) &&
     (!resultFilter || resultFilter === (job.last ?? 'unrecorded')) && (!query ||
     [job.name, job.description, ...job.tags, job.request.origin].some(part => part.toLowerCase().includes(query))))
@@ -420,52 +419,55 @@
         {#if route === '/jobs/new' || details}
           {#key route + routeSearch}
             <JobEditor job={route === '/jobs/new' ? undefined : details} {settings} {targets} {approveHost} defaults={notificationDefaults}
-              monitor={monitorTemplate} saved={savedJob} back={details ? '/jobs/' + details.id : monitorTemplate ? '/monitors' : '/jobs'}/>
+              saved={savedJob} back={details ? '/jobs/' + details.id : '/jobs'}/>
           {/key}
         {/if}
       {:else if route === '/'}
         <header class="page-head dashboard-head"><div><h1>Overview</h1>{#if loadedAt['/']}<p>Last refreshed {when(loadedAt['/'], timezone)}</p>{/if}</div>
           <div class="actions"><button class="icon refresh" aria-label="Refresh overview" title="Refresh overview" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={16}/></button>
-            <a class="button" href="/jobs/new?type=monitor"><Activity size={16}/> New monitor</a>
+            <a class="button" href="/monitors"><Activity size={16}/> Add monitor</a>
             <a class="button primary" href="/jobs/new"><Plus size={17}/> New job</a></div></header>
         {#if analytics}<Overview data={analytics} {timezone} now={loadedAt['/'] || Date.now()} retention={settings.retention} saveWriteMode={settings.saveWriteMode}/>{/if}
       {:else if route === '/operations'}
         <Operations {timezone}/>
-      {:else if dataPage(route) === '/jobs'}
-        <header class="page-head dashboard-head"><div><h1>{pageLabel}</h1>{#if monitors}<p>Track endpoint availability and scheduled health checks.</p>{/if}</div>
-          <div class="actions"><button class="icon refresh" aria-label={monitors ? 'Refresh monitors' : 'Refresh jobs'} title="Refresh" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={16}/></button>
-            <a class="button primary" href={monitors ? '/jobs/new?type=monitor' : '/jobs/new'}><Plus size={17}/> {monitors ? 'New monitor' : 'New job'}</a></div></header>
+      {:else if route === '/monitors'}
+        <header class="page-head"><h1>Monitors</h1>
+          <div class="actions"><a class="button" href="/operations">Public status settings</a></div></header>
+        <JobMonitors {jobs} {timezone} refreshing={refreshing}/>
+      {:else if route === '/jobs'}
+        <header class="page-head dashboard-head"><h1>{pageLabel}</h1>
+          <div class="actions"><button class="icon refresh" aria-label="Refresh jobs" title="Refresh" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={16}/></button>
+            <a class="button primary" href="/jobs/new"><Plus size={17}/> New job</a></div></header>
         <section class="panel table-panel">
-          <div class="toolbar"><label class="search"><Search size={16}/><input aria-label={monitors ? 'Search monitors' : 'Search jobs'} type="search" bind:value={search} placeholder={monitors ? 'Search monitors' : 'Search jobs'}/></label>
+          <div class="toolbar"><label class="search"><Search size={16}/><input aria-label="Search jobs" type="search" bind:value={search} placeholder="Search jobs"/></label>
             <select aria-label="Filter by schedule state" bind:value={filter}><option value="">All schedules</option>{#each Object.entries(scheduleStates) as [state, label] (state)}<option value={state}>{label}</option>{/each}</select>
             <select aria-label="Filter by last result" bind:value={resultFilter}><option value="">All results</option><option value="success">Success</option>
               <option value="failure">Failure</option><option value="interrupted">Interrupted</option><option value="unrecorded">No result</option></select>
             <select aria-label="Sort jobs" bind:value={sort}><option value="next">Next run</option><option value="name">Name</option></select>
-            <span class="toolbar-count" aria-live="polite">{shown.length === listed.length ? listed.length : shown.length + ' of ' + listed.length} {monitors ? listed.length === 1 ? 'monitor' : 'monitors' : listed.length === 1 ? 'job' : 'jobs'}</span>
+            <span class="toolbar-count" aria-live="polite">{shown.length === listed.length ? listed.length : shown.length + ' of ' + listed.length} {listed.length === 1 ? 'job' : 'jobs'}</span>
           </div>
           {#if !shown.length}
-            <div class="empty"><span class="empty-icon">{#if monitors}<Activity size={23}/>{:else}<CalendarClock size={23}/>{/if}</span>
-              <h2>{listed.length ? monitors ? 'No matching monitors' : 'No matching jobs' : monitors ? 'No monitors yet' : 'No jobs yet'}</h2>
+            <div class="empty"><span class="empty-icon"><CalendarClock size={23}/></span>
+              <h2>{listed.length ? 'No matching jobs' : 'No jobs yet'}</h2>
               {#if listed.length}<button onclick={() => { search = filter = resultFilter = ''; }}>Clear filters</button>
-              {:else if monitors}<a class="button" href="/jobs/new?type=monitor"><Plus size={16}/> Create your first monitor</a>
               {:else}<a class="button" href="/jobs/new"><Plus size={16}/> Create your first job</a>{/if}
             </div>
           {:else}
             <!-- svelte-ignore a11y_no_redundant_roles (Preserve table semantics when mobile rows use CSS grid.) -->
-            <div class="table-scroll"><table class="jobs-table" role="table" aria-label={monitors ? 'Endpoint monitors' : 'Scheduled jobs'}>
-              <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">{monitors ? 'Monitor' : 'Job'}</th><th role="columnheader" scope="col">Schedule state</th>
-                <th role="columnheader" scope="col">{monitors ? 'Next check' : 'Next run'}</th><th role="columnheader" scope="col">Last result</th><th role="columnheader" scope="col">Actions</th>
+            <div class="table-scroll"><table class="jobs-table" role="table" aria-label="Scheduled jobs">
+              <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Job</th><th role="columnheader" scope="col">Schedule state</th>
+                <th role="columnheader" scope="col">Next run</th><th role="columnheader" scope="col">Last result</th><th role="columnheader" scope="col">Actions</th>
               </tr></thead>
               <tbody role="rowgroup">{#each shown as job (job.id)}
                 <tr role="row">
                   <td class="job-identity" role="cell"><a class="row-link" href={'/jobs/' + job.id}>{job.name}</a>
-                    <small class="job-summary"><span class="method">{job.request.method}</span><span title={monitors ? job.request.origin : job.scheduleDescription}>{monitors ? job.request.origin : job.scheduleDescription}</span></small>
+                    <small class="job-summary"><span class="method">{job.request.method}</span><span title={job.scheduleDescription}>{job.scheduleDescription}</span></small>
                   </td>
                   <td class="job-state" role="cell"><StatusBadge tone={job.state} title={job.state === 'blocked' ? 'Blocked by the minimum interval setting' : undefined} label={scheduleStates[job.state]}/></td>
-                  <td class="job-next" role="cell"><span class="mobile-label" aria-hidden="true">{monitors ? 'Next check' : 'Next run'}</span>{when(job.next, timezone)}</td>
+                  <td class="job-next" role="cell"><span class="mobile-label" aria-hidden="true">Next run</span>{when(job.next, timezone)}</td>
                   <td class="job-result" role="cell"><span class="mobile-label" aria-hidden="true">Last result</span>
                     {#if job.last}<span class={'badge ' + job.last}>{job.last}</span>{:else}<small>Awaiting first run</small>{/if}
-                    {#if monitors && job.failures}<small>{job.failures} consecutive {job.failures === 1 ? 'failure' : 'failures'}</small>{/if}
+
                   </td>
                   <td class="job-actions" role="cell"><div class="actions">
                     <a class="button icon" href={'/jobs/' + job.id + '/edit'} aria-label={'Edit ' + job.name} title="Edit"><Pencil size={15}/></a>
@@ -480,6 +482,7 @@
         <header class="page-head"><div><h1>{details.name}</h1><p>{details.description || details.scheduleDescription}</p></div>
           <div class="actions"><button disabled={!!jobActions[details.id]} onclick={() => action(details!, 'run')}>{#if jobActions[details.id] === 'run'}<LoaderCircle class="spin" size={16}/>{:else}<Zap size={16}/>{/if} Run now</button>
             <a class="button primary" href={'/jobs/' + details.id + '/edit'}><Pencil size={16}/> Edit</a></div></header>
+        {#key details.id}<JobMonitors jobs={[details]} {timezone} single/>{/key}
         <section class="panel section">
           <div class="section-heading"><h2>Configuration</h2><span class={'badge ' + details.state}>{details.state === 'blocked' ? 'Blocked by minimum interval' : details.state}</span></div>
           <dl class="details"><div><dt>Last result</dt><dd>{#if details.last}<span class={'badge ' + details.last}>{details.last}</span>{:else}Awaiting first run{/if}</dd></div>

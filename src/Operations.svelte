@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { RefreshCw } from '@lucide/svelte';
   import { api, message, parseLocal, when } from './client';
-  import type { HeartbeatMonitor, Job, MaintenanceWindow, MonitoringState, StatusPage } from './model';
+  import type { HeartbeatMonitor, Job, JobMonitor, MaintenanceWindow, MonitoringState, StatusPage } from './model';
   import ActionNotice from './ActionNotice.svelte';
   import ConfirmAction from './ConfirmAction.svelte';
   import EmptyState from './EmptyState.svelte';
@@ -17,6 +17,7 @@
   const heartbeatLabels = { waiting: 'Awaiting first ping', healthy: 'Receiving pings', overdue: 'Deadline missed', disabled: 'Token revoked' };
   let workspace = $state<MonitoringState>();
   let jobs = $state<Job[]>([]);
+  let jobMonitors = $state<JobMonitor[]>([]);
   let pending = $state('');
   let confirmation = $state<ConfirmAction>();
   let feedback = $state('');
@@ -37,10 +38,12 @@
   let clock = $state(Date.now());
   let active = true;
   let controller: AbortController | undefined;
+  let monitoredJobIds = $derived(new Set(jobMonitors.map(monitor => monitor.jobId)));
   let choices = $derived([
-    ...jobs.filter(job => job.tags.some(tag => tag.toLowerCase() === 'monitor')).map(job => ({ id: job.id, name: job.name })),
+    ...jobs.filter(job => monitoredJobIds.has(job.id)).map(job => ({ id: job.id, name: job.name })),
     ...(workspace?.heartbeats ?? []).map(({ id, name }) => ({ id, name })),
   ]);
+  let publicChoices = $derived([...jobMonitors, ...(workspace?.heartbeats ?? [])]);
 
   function updateStatusForm(page: StatusPage | null) {
     pageTitle = page?.title ?? 'Service status';
@@ -53,14 +56,16 @@
     fetching = true;
     loadIssue = '';
     try {
-      const [next, list] = await Promise.all([
+      const [next, list, monitors] = await Promise.all([
         api<MonitoringState>('monitoring', 'GET', undefined, signal),
         includeJobs ? api<Job[]>('jobs', 'GET', undefined, signal) : undefined,
+        includeJobs ? api<JobMonitor[]>('job-monitors', 'GET', undefined, signal) : undefined,
       ]);
       if (signal.aborted) return;
       if (!workspace) updateStatusForm(next.statusPage);
       workspace = next;
       if (list) jobs = list;
+      if (monitors) jobMonitors = monitors;
       clock = Date.now();
     } catch (error) { if (!signal.aborted) loadIssue = message(error); }
     finally { if (!signal.aborted) fetching = false; }
@@ -126,7 +131,7 @@
   }
   function saveStatus(rotate = false, enabled = true) {
     void change('status', enabled ? 'Status page saved.' : 'Status page disabled.', async () => {
-      const entries = choices.filter(choice => choice.id in publicNames).map(({ id }) => ({ id, label: publicNames[id] }));
+      const entries = publicChoices.filter(choice => choice.id in publicNames).map(({ id }) => ({ id, label: publicNames[id] }));
       const page = await api<StatusPage | null>('status-page', 'PUT', { enabled, rotate, title: pageTitle, entries });
       updateStatusForm(page);
     });
@@ -187,7 +192,7 @@
           <FormField label="Window name"><input required maxlength="100" bind:value={maintenanceName}/></FormField>
           <div class="fields"><label>Starts ({timezone})<input required type="datetime-local" bind:value={starts}/></label>
             <label>Ends ({timezone})<input required type="datetime-local" bind:value={ends}/></label></div>
-          <fieldset class="operation-choices"><legend>Monitors</legend>
+          <fieldset class="operation-choices"><legend>Jobs and heartbeats</legend>
             {#each choices as choice (choice.id)}<label class="check"><input type="checkbox" value={choice.id} bind:group={subjects}/> {choice.name}</label>
             {:else}<p class="help">Create a monitor first.</p>{/each}
           </fieldset>
@@ -229,7 +234,7 @@
       </details>
     </Panel>
 
-    <Panel title="Public status page" description="Choose which monitors to share and give each one a public display name.">
+    <Panel title="Public status page" description="Share the results of existing cron jobs and heartbeat monitors under public display names.">
       {@render issue('status')}
       {#if workspace.statusPage}
         <div class="actions"><a class="button" href={'/status/' + workspace.statusPage.slug} target="_blank" rel="noopener noreferrer">Open public status</a>
@@ -240,13 +245,13 @@
       <form class="stack" onsubmit={event => { event.preventDefault(); saveStatus(); }} aria-label="Public status page settings">
         <FormField label="Page title"><input required maxlength="100" bind:value={pageTitle}/></FormField>
         <fieldset class="operation-choices"><legend>Public monitors</legend>
-          {#each choices as choice (choice.id)}
+          {#each publicChoices as choice (choice.id)}
             <div class="public-choice"><label class="check"><input type="checkbox" checked={choice.id in publicNames}
               onchange={event => { if (event.currentTarget.checked) publicNames[choice.id] = ''; else delete publicNames[choice.id]; }}/> {choice.name}</label>
               {#if choice.id in publicNames}<label>Public display name<input required maxlength="100" bind:value={publicNames[choice.id]}/></label>{/if}</div>
-          {:else}<p class="help">Create a monitor first.</p>{/each}
+          {:else}<p class="help"><a href="/monitors">Link an existing job</a> or create a heartbeat monitor first.</p>{/each}
         </fieldset>
-        <div class="actions"><button class="primary" disabled={!!pending || !choices.some(choice => choice.id in publicNames)}>{workspace.statusPage ? 'Save page' : 'Enable status page'}</button></div>
+        <div class="actions"><button class="primary" disabled={!!pending || !publicChoices.some(choice => choice.id in publicNames)}>{workspace.statusPage ? 'Save page' : 'Enable status page'}</button></div>
       </form>
     </Panel>
   </div>

@@ -728,6 +728,7 @@ test('migrates an expired claim with encrypted credentials, resumes its retry an
   // Recreate the preceding schema and the persisted state expected just after a crash.
   const db = await openDatabase(persist);
   try {
+    db.exec('DROP TABLE job_monitors');
     db.exec('DROP INDEX deliveries_run');
     db.exec('ALTER TABLE jobs DROP COLUMN execution_revision');
     db.exec('DROP TABLE login_failures');

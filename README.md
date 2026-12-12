@@ -26,7 +26,7 @@ The CLI is also mirrored as `@0xarchit/croncoil` for users who install from GitH
 2. Go to **Jobs → New job**. Enter the endpoint URL, approve its hostname in the editor, choose **One-time run**, and schedule it a few minutes ahead.
 3. Save the job and check its last result in **Jobs** after it runs. Use **Run now** on a saved job to test it immediately.
 
-To check an endpoint regularly, use **Monitors → New monitor** and choose an interval. Open the saved monitor and select **Show history** to see recent check results. **Show timing charts** opens the durations and scheduled start delays that CronCoil retained.
+Use **Monitors** to link an existing cron job to a named monitor. You can also add one under **Monitors for this job** on the job’s details page. Multiple monitors can share a job’s schedule and run results. Open the linked job and select **Show history** or **Show timing charts** to inspect its recorded runs.
 
 ## Incidents, external jobs, and status pages
 

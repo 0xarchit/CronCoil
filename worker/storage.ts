@@ -76,6 +76,8 @@ const migrations = [
    CREATE TABLE heartbeats (id TEXT PRIMARY KEY, name TEXT NOT NULL, interval INTEGER NOT NULL, grace INTEGER NOT NULL,
     token_digest TEXT, last_ping INTEGER, deadline INTEGER, state TEXT NOT NULL, last_missed INTEGER, last_recovered INTEGER);
    CREATE INDEX heartbeats_due ON heartbeats(deadline) WHERE state IN ('waiting', 'healthy');`,
+  `CREATE TABLE job_monitors (id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id), name TEXT NOT NULL);
+   CREATE INDEX job_monitors_job ON job_monitors(job_id);`,
 ];
 export type JobRow = {
   id: string; name: string; config: string; method: string; origin: string; has_auth: number;

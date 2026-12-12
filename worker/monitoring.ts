@@ -1,4 +1,4 @@
-import type { HeartbeatMonitor, Incident, Job, MaintenanceWindow, MonitoringState, NotificationPolicy, StatusPage } from '../src/model';
+import type { HeartbeatMonitor, Incident, Job, JobMonitor, MaintenanceWindow, MonitoringState, NotificationPolicy, StatusPage } from '../src/model';
 import { hash, randomToken, validToken } from './crypto';
 import { type JobRow, Store } from './storage';
 import { ApiError, integer, invalid, object, string } from './validation';
@@ -16,6 +16,38 @@ export function monitorTags(tags: string[]) { return tags.some(tag => tag.toLowe
 
 export class Monitoring {
   constructor(private db: Store) {}
+
+  jobMonitors(): JobMonitor[] {
+    return this.db.rows<JobMonitor>(`SELECT m.id, m.job_id AS jobId, m.name FROM job_monitors m
+      JOIN jobs j ON j.id = m.job_id WHERE j.deleted = 0
+      UNION ALL SELECT j.id, j.id, j.name FROM jobs j WHERE j.deleted = 0
+      AND EXISTS (SELECT 1 FROM json_each(j.config, '$.tags') WHERE lower(value) = 'monitor')
+      ORDER BY name, id`);
+  }
+  addJobMonitor(input: Record<string, unknown>): JobMonitor {
+    const jobId = string(input.jobId, 'Job', 36, 36);
+    if (!this.db.job(jobId)) invalid('Choose an existing job');
+    const name = string(input.name, 'Monitor name', 100, 1).trim() || invalid('Enter a monitor name');
+    const id = crypto.randomUUID();
+    this.db.write('INSERT INTO job_monitors (id, job_id, name) VALUES (?, ?, ?)', id, jobId, name);
+    return { id, jobId, name };
+  }
+  hasJobMonitor(jobId: string) {
+    return !!this.db.one('SELECT 1 FROM job_monitors WHERE job_id = ? LIMIT 1', jobId);
+  }
+  removeJobMonitor(id: string, now: number) {
+    const row = this.db.one<{ job_id: string }>('SELECT job_id FROM job_monitors WHERE id = ?', id);
+    if (!row) throw new ApiError(404, 'not_found', 'Job monitor not found');
+    this.db.write('DELETE FROM job_monitors WHERE id = ?', id);
+    if (!this.isMonitor(row.job_id)) this.closeIncident(row.job_id, now);
+    return { ok: true };
+  }
+  private statusJob(id: string) {
+    const monitor = this.db.one<{ job_id: string }>('SELECT job_id FROM job_monitors WHERE id = ?', id);
+    if (monitor) return this.db.job(monitor.job_id);
+    const job = this.db.job(id);
+    return job && monitorTags(this.db.config(job).tags) ? job : undefined;
+  }
 
   state(now: number): MonitoringState {
     const open = this.db.rows<Incident>('SELECT * FROM incidents WHERE resolved IS NULL ORDER BY opened DESC LIMIT 50');
@@ -52,7 +84,7 @@ export class Monitoring {
   }
   private isMonitor(id: string) {
     const job = this.db.job(id);
-    return job ? monitorTags(this.db.config(job).tags) : !!this.heartbeat(id);
+    return job ? monitorTags(this.db.config(job).tags) || this.hasJobMonitor(id) : !!this.heartbeat(id);
   }
   scheduleMaintenance(input: Record<string, unknown>, now: number) {
     const name = string(input.name, 'Name', 100, 1);
@@ -150,7 +182,7 @@ export class Monitoring {
     const entries = input.entries.map(value => {
       const entry = object(value);
       const id = string(entry.id, 'Monitor', 36, 36);
-      if (used.has(id) || !this.isMonitor(id)) invalid('Choose distinct existing monitors');
+      if (used.has(id) || (!this.statusJob(id) && !this.heartbeat(id))) invalid('Choose distinct existing monitors');
       used.add(id);
       return { id, label: string(entry.label, 'Public display name', 100, 1) };
     });
@@ -165,18 +197,17 @@ export class Monitoring {
     if (page?.slug !== slug) return null;
     const { minInterval } = this.db.settings();
     return { title: page.title, entries: page.entries.flatMap(({ id, label }) => {
-      const job = this.db.job(id);
+      const job = this.statusJob(id);
       let state: string;
       if (job) {
         const config = this.db.config(job);
-        if (!monitorTags(config.tags)) return [];
         state = this.publicJobState(job, this.db.jobState(job, config.schedule, minInterval, now));
       } else {
         const heartbeat = this.heartbeat(id);
         if (!heartbeat) return [];
         state = this.publicHeartbeatState(heartbeat, now);
       }
-      return [{ label, state: this.inMaintenance(id, now) ? 'Maintenance' : state }];
+      return [{ label, state: this.inMaintenance(job?.id ?? id, now) ? 'Maintenance' : state }];
     }) };
   }
   private publicHeartbeatState(row: HeartbeatRow, now: number) {

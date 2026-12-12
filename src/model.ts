@@ -151,6 +151,7 @@ export interface HeartbeatMonitor {
   lastRecovered: number | null;
   state: 'waiting' | 'healthy' | 'overdue' | 'disabled';
 }
+export interface JobMonitor { id: string; jobId: string; name: string }
 export interface StatusPage { slug: string; title: string; entries: { id: string; label: string }[] }
 export interface MonitoringState {
   incidents: Incident[];
