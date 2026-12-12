@@ -20,6 +20,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: npm-release
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+      tarball_sha256: ${{ steps.tarball.outputs.sha256 }}
     steps:
       - name: Check out release
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -45,6 +48,13 @@ jobs:
           '
       - name: Pack and verify the CLI
         run: npm run check:cli-package
+      - name: Record the checked tarball checksum
+        id: tarball
+        env:
+          RELEASE_VERSION: ${{ steps.package.outputs.version }}
+        run: |
+          checksum="$(sha256sum ".wrangler/cli-release/croncoil-$RELEASE_VERSION.tgz")"
+          printf 'sha256=%s\n' "${checksum%% *}" >> "$GITHUB_OUTPUT"
       - name: Verify the public Latest Worker release with the packed CLI
         env:
           RELEASE_VERSION: ${{ steps.package.outputs.version }}
@@ -62,7 +72,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: croncoil-npm-tarball
-          path: .wrangler/cli-release/*.tgz
+          path: .wrangler/cli-release/croncoil-${{ steps.package.outputs.version }}.tgz
           if-no-files-found: error
       - name: Stage the verified tarball for npm approval
         env:
@@ -77,3 +87,12 @@ jobs:
           printf '%s\n' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' > "$npmrc"
           NPM_CONFIG_USERCONFIG="$npmrc" npm stage publish ".wrangler/cli-release/croncoil-$RELEASE_VERSION.tgz" \
             --registry=https://registry.npmjs.org --access public --tag latest --ignore-scripts
+  mirror:
+    needs: stage
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/mirror-github-package.yml
+    with:
+      version: ${{ needs.stage.outputs.version }}
+      tarball_sha256: ${{ needs.stage.outputs.tarball_sha256 }}

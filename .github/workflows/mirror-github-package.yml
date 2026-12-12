@@ -1,14 +1,12 @@
 name: Mirror CronCoil to GitHub Packages
 
 on:
-  workflow_run:
-    workflows: [Stage CronCoil CLI on npm]
-    branches: [main]
-    types: [completed]
-  workflow_dispatch:
+  workflow_call:
     inputs:
-      staging_run_id:
-        description: Successful npm staging workflow run ID
+      version:
+        required: true
+        type: string
+      tarball_sha256:
         required: true
         type: string
 
@@ -21,13 +19,10 @@ concurrency:
 
 jobs:
   mirror:
-    if: >-
-      github.repository == '0xarchit/CronCoil' && github.ref == 'refs/heads/main' &&
-      (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success')
+    if: github.repository == '0xarchit/CronCoil' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      actions: read
       contents: read
       packages: write
     steps:
@@ -41,43 +36,25 @@ jobs:
           scope: '@0xarchit'
           package-manager-cache: false
       - name: Download the exact tarball staged for npm
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SOURCE_RUN: ${{ github.event.workflow_run.id || inputs.staging_run_id }}
-        run: |
-          if [[ ! "$SOURCE_RUN" =~ ^[0-9]+$ ]]; then
-            echo 'A valid npm staging run ID is required.' >&2
-            exit 1
-          fi
-          trusted="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" --jq '
-            .path == ".github/workflows/publish-npm.yml" and .head_branch == "main" and
-            .event == "workflow_dispatch" and .conclusion == "success" and
-            .head_repository.full_name == "0xarchit/CronCoil"
-          ')"
-          if [[ "$trusted" != true ]]; then
-            echo 'Choose a successful CronCoil npm staging run from main.' >&2
-            exit 1
-          fi
-          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name croncoil-npm-tarball \
-            --dir "$RUNNER_TEMP/croncoil-staged"
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: croncoil-npm-tarball
+          path: ${{ runner.temp }}/croncoil-staged
       - name: Pack the staged CLI under the GitHub scope
         id: package
+        env:
+          VERSION: ${{ inputs.version }}
+          TARBALL_SHA256: ${{ inputs.tarball_sha256 }}
         run: |
-          shopt -s nullglob
-          archives=("$RUNNER_TEMP"/croncoil-staged/croncoil-*.tgz)
-          if [[ "${#archives[@]}" != 1 ]]; then
-            echo 'The staging artifact must contain exactly one CronCoil tarball.' >&2
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || ! "$TARBALL_SHA256" =~ ^[a-f0-9]{64}$ ]]; then
+            echo 'Invalid staged version or checksum.' >&2
             exit 1
           fi
-          filename="$(basename "${archives[0]}")"
-          if [[ ! "$filename" =~ ^croncoil-([0-9]+\.[0-9]+\.[0-9]+)\.tgz$ ]]; then
-            echo 'Invalid CronCoil tarball name.' >&2
-            exit 1
-          fi
-          version="${BASH_REMATCH[1]}"
+          archive="$RUNNER_TEMP/croncoil-staged/croncoil-$VERSION.tgz"
+          printf '%s  %s\n' "$TARBALL_SHA256" "$archive" | sha256sum --check --strict
           work="$(mktemp -d)"
-          tar -xzf "${archives[0]}" -C "$work"
-          node --input-type=module - "$work/package/package.json" "$version" <<'NODE'
+          tar -xzf "$archive" -C "$work"
+          node --input-type=module - "$work/package/package.json" "$VERSION" <<'NODE'
           import { readFileSync, writeFileSync } from 'node:fs';
           const [, , path, version] = process.argv;
           const manifest = JSON.parse(readFileSync(path, 'utf8'));
@@ -87,17 +64,16 @@ jobs:
           manifest.publishConfig = { registry: 'https://npm.pkg.github.com' };
           writeFileSync(path, JSON.stringify(manifest, null, 2) + '\n');
           NODE
-          test "$(node "$work/package/bin.mjs" --version)" = "$version"
           npm pack "$work/package" --ignore-scripts --pack-destination "$work"
-          tarball="$work/0xarchit-croncoil-$version.tgz"
+          tarball="$work/0xarchit-croncoil-$VERSION.tgz"
           test -s "$tarball"
-          printf 'tarball=%s\nversion=%s\n' "$tarball" "$version" >> "$GITHUB_OUTPUT"
+          printf 'tarball=%s\n' "$tarball" >> "$GITHUB_OUTPUT"
       - name: Publish and verify the GitHub mirror
         env:
           NODE_AUTH_TOKEN: ${{ github.token }}
           GH_TOKEN: ${{ github.token }}
           TARBALL: ${{ steps.package.outputs.tarball }}
-          VERSION: ${{ steps.package.outputs.version }}
+          VERSION: ${{ inputs.version }}
         run: |
           current="$(npm view @0xarchit/croncoil@latest version --registry=https://npm.pkg.github.com --prefer-online)"
           order="$(node --input-type=module -e '
