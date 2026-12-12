@@ -49,10 +49,15 @@ export class PublicStatus extends WorkerEntrypoint<Env> {
       const slugs = (await req.text()).split(',');
       if (slugs.length > 2 || !slugs.every(slug => publicSlug.test(slug))) return new Response(null, { status: 400, headers: noStore });
       const cache = this.ctx.cache;
-      const purged = !cache || (await cache.purge({
+      if (!cache) return new Response(null, { status: 204, headers: noStore });
+      const options = {
         tags: slugs.map(statusTag), pathPrefixes: slugs.map(slug => '/status/' + slug),
-      })).success;
-      return new Response(null, { status: purged ? 204 : 503, headers: noStore });
+      };
+      // A cache miss may still be storing a response when the first purge arrives.
+      this.ctx.waitUntil(new Promise<void>(resolve => setTimeout(resolve, 1000))
+        .then(() => cache.purge(options)).catch(() => null));
+      const purge = await cache.purge(options);
+      return new Response(null, { status: purge.success ? 204 : 503, headers: noStore });
     }
     const slug = /^\/status\/([^/]+)$/.exec(path)?.[1];
     if (req.method !== 'GET' || !slug || !publicSlug.test(slug)) return new Response(null, { status: 404, headers: noStore });
