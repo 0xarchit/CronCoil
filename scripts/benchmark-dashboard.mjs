@@ -9,6 +9,7 @@ const { values } = parseArgs({ options: {
   bundle: { type: 'string' },
   out: { type: 'string', default: '.wrangler/dashboard-benchmark.json' },
   legacy: { type: 'boolean' },
+  baseline: { type: 'boolean' },
 } });
 const base = resolve('.wrangler/dashboard-benchmark');
 await mkdir(base, { recursive: true });
@@ -21,12 +22,17 @@ class MeasuredScheduler extends Scheduler {
   constructor(ctx, env) {
     super(ctx, env);
     const counters = this.counters = { reads: 0, writes: 0, alarmSets: 0 };
+    const queries = this.queries = new Map();
     const native = this.db.storage;
     const sql = native.sql;
     this.db.storage = new Proxy(native, { get(target, prop) {
       if (prop === 'sql') return { exec(...args) {
         const cursor = sql.exec(...args);
-        function record() { counters.reads += cursor.rowsRead; counters.writes += cursor.rowsWritten; }
+        function record() {
+          counters.reads += cursor.rowsRead;
+          counters.writes += cursor.rowsWritten;
+          if (cursor.rowsRead) queries.set(args[0], (queries.get(args[0]) ?? 0) + cursor.rowsRead);
+        }
         return {
           toArray() { const rows = cursor.toArray(); record(); return rows; },
           get rowsWritten() { record(); return cursor.rowsWritten; },
@@ -42,8 +48,37 @@ class MeasuredScheduler extends Scheduler {
       return typeof member === 'function' ? member.bind(target) : member;
     } });
   }
-  fetch(req) {
-    if (new URL(req.url).pathname === '/api/v1/fixture-storage') return Promise.resolve(Response.json(this.counters));
+  async fetch(req) {
+    const path = new URL(req.url).pathname;
+    if (path === '/api/v1/fixture-storage') return Response.json(this.counters);
+    if (path === '/api/v1/fixture-status-refresh') {
+      return Response.json(this.statusPages.publicView('benchmark-service', Date.now() + 31_000));
+    }
+    if (path.startsWith('/api/v1/fixture-alarm')) {
+      if (path.endsWith('-due')) this.db.write('UPDATE jobs SET next = ? WHERE id IN (SELECT id FROM jobs ORDER BY name LIMIT 3)', Date.now());
+      const retry = path.endsWith('-retry');
+      if (retry) this.db.write("UPDATE jobs SET next = ? WHERE name = 'Retry fixture'", Date.now());
+      if (path.endsWith('-expired')) {
+        const job = this.db.one("SELECT * FROM jobs WHERE name = 'Expired fixture'");
+        const now = Date.now();
+        const id = crypto.randomUUID();
+        this.db.write("INSERT INTO runs (id, job_id, job_name, revision, source, scheduled, state) VALUES (?, ?, ?, ?, 'scheduled', ?, 'queued')",
+          id, job.id, job.name, job.execution_revision, now - 60_000);
+        this.db.write("INSERT INTO pending (run_id, due, attempt, lease, lease_until) VALUES (?, ?, 1, 'fixture-lease', ?)",
+          id, now - 60_000, now - 1);
+      }
+      this.queries.clear();
+      const before = { ...this.counters };
+      await super.alarm();
+      if (retry) {
+        this.db.write("UPDATE pending SET due = ? WHERE lease IS NULL", Date.now());
+        await super.alarm();
+      }
+      const top = [...this.queries].sort((a, b) => b[1] - a[1]).slice(0, 4)
+        .map(([sql, reads]) => ({ sql: sql.replace(/\\s+/g, ' ').trim(), reads }));
+      return Response.json({ readRows: this.counters.reads - before.reads, writtenRows: this.counters.writes - before.writes,
+        setAlarms: this.counters.alarmSets - before.alarmSets, top });
+    }
     return super.fetch(req);
   }
 }
@@ -97,7 +132,13 @@ async function workload(count, logging) {
       db.exec('COMMIT');
     } finally { db.close(); }
 
-    instance = await runtime({ persist, bundle });
+    let executed = 0;
+    let failures = 0;
+    instance = await runtime({ persist, bundle, onFetch: () => {
+      executed++;
+      if (failures) { failures--; return new Response(null, { status: 503 }); }
+      return new Response(null, { status: 204 });
+    } });
     const live = sessionClient(instance);
     assert.equal((await live('login', 'POST', { token: owner })).status, 200);
     const get = async path => {
@@ -120,7 +161,10 @@ async function workload(count, logging) {
     const older = history.data.next ? await get('jobs/' + job + '/runs?cursor=' + history.data.next) : null;
     const logs = await get('logs');
     const filteredLogs = await get('logs?outcome=unsuccessful');
-    const snapshot = { runs: count, logging, overview, background, detail, history, older, timings, logs, filteredLogs };
+    const activity = values.legacy ? null : await get('analytics?dashboard=1&activity=1');
+    const range = values.legacy ? null : await get('analytics?range=24h&activity=1');
+    const warmRange = values.legacy ? null : await get('analytics?range=24h&activity=1');
+    const snapshot = { runs: count, logging, overview, background, detail, history, older, timings, logs, filteredLogs, activity, range, warmRange };
     const versions = {};
     for (const [label, value] of Object.entries(snapshot)) {
       if (!value || typeof value !== 'object') { versions[label] = value; continue; }
@@ -130,7 +174,55 @@ async function workload(count, logging) {
       if (Array.isArray(data)) sizes.resultRows = data.length;
       if (label === 'overview') sizes.uncachedPollingRowsPerDay = sizes.readRows * 2880;
     }
-    return versions;
+    const statusMetrics = {};
+    const publicPage = async (method, slug = 'benchmark-service') => {
+      const before = (await live('fixture-storage')).result;
+      const response = await instance.dispatchFetch('https://croncoil.example.com/status/' + slug, { method });
+      assert.equal(response.status, 200);
+      await response.text();
+      const after = (await live('fixture-storage')).result;
+      return { readRows: after.reads - before.reads, writtenRows: after.writes - before.writes,
+        setAlarms: after.alarmSets - before.alarmSets };
+    };
+    if (!values.legacy) {
+      for (const slug of ['benchmark-service', 'benchmark-head']) {
+        const page = await live('status-pages', 'POST', {
+          title: 'Benchmark service', slug, published: true,
+          components: jobs.slice(0, 3).map(job => ({ sourceType: 'job', sourceId: job.id })),
+        });
+        assert.equal(page.status, 201);
+      }
+      statusMetrics.statusCold = await publicPage('GET');
+      statusMetrics.statusWarm = await publicPage('GET');
+      statusMetrics.statusHead = await publicPage('HEAD', 'benchmark-head');
+      const { data: status, ...statusRefresh } = await get('fixture-status-refresh');
+      assert.equal(status.components.length, 3);
+      statusMetrics.statusRefresh = statusRefresh;
+    }
+    const idleAlarm = await live('fixture-alarm');
+    const healthyAlarm = await live('fixture-alarm-due');
+    assert.equal(idleAlarm.status, 200);
+    assert.equal(healthyAlarm.status, 200);
+    assert.equal(executed, 3, 'The fixture alarm executed every due job');
+    const alarmMetrics = { idleAlarm: idleAlarm.result, healthyAlarm: healthyAlarm.result };
+    if (count === 28_000 && logging === 'save-writes' && !values.legacy) {
+      for (const [name, enabled, retries] of [['Retry fixture', true, 1], ['Expired fixture', false, 0]]) {
+        const fixture = await live('jobs', 'POST', {
+          name, enabled, schedule: { timezone: 'UTC', start: Date.now() + day, kind: { type: 'interval', minutes: 5 } },
+          request: { url: 'https://' + receiver + '/', retries, delay: 10_000 },
+        });
+        assert.equal(fixture.status, 201);
+      }
+      failures = 1;
+      const retry = await live('fixture-alarm-retry');
+      const expired = await live('fixture-alarm-expired');
+      assert.equal(retry.status, 200);
+      assert.equal(expired.status, 200);
+      assert.equal(executed, 5, 'The fixture sent one failed attempt and its retry. Expired work made no network call');
+      alarmMetrics.retryAlarm = retry.result;
+      alarmMetrics.expiredAlarm = expired.result;
+    }
+    return { ...versions, ...statusMetrics, ...alarmMetrics };
   } finally { await instance?.dispose(); }
 }
 
@@ -144,12 +236,20 @@ const output = resolve(values.out);
 await mkdir(dirname(output), { recursive: true });
 await writeFile(output, JSON.stringify(result, null, 2) + '\n');
 
-if (!values.legacy) {
-  for (const { runs, logging, background, logs, ...samples } of result) {
+if (!values.legacy && !values.baseline) {
+  for (const { runs, logging, background, logs, idleAlarm, healthyAlarm, retryAlarm, expiredAlarm, history, statusHead, statusRefresh, warmRange, ...samples } of result) {
     const fixture = `${runs} retained runs, ${logging}`;
     assert.ok(background.readRows <= 100, `${fixture}: warm Overview read ${background.readRows} rows`);
     assert.ok(logs.readRows <= 100, `${fixture}: unfiltered Logs read ${logs.readRows} rows`);
-    for (const sample of [background, logs, ...Object.values(samples)].filter(Boolean)) {
+    assert.ok(history.readRows <= 150, `${fixture}: one history page read ${history.readRows} rows`);
+    assert.ok(statusHead.readRows <= 5, `${fixture}: public HEAD read ${statusHead.readRows} rows`);
+    assert.ok(statusRefresh.readRows <= 250, `${fixture}: public health refresh read ${statusRefresh.readRows} rows`);
+    assert.ok(warmRange.readRows <= 15, `${fixture}: cached activity range read ${warmRange.readRows} rows`);
+    assert.ok(idleAlarm.readRows <= 80, `${fixture}: idle alarm read ${idleAlarm.readRows} rows`);
+    assert.ok(healthyAlarm.readRows <= 500, `${fixture}: three jobs read ${healthyAlarm.readRows} rows`);
+    if (retryAlarm) assert.ok(retryAlarm.readRows <= 500, `${fixture}: a retry read ${retryAlarm.readRows} rows`);
+    if (expiredAlarm) assert.ok(expiredAlarm.readRows <= 250, `${fixture}: expired lease recovery read ${expiredAlarm.readRows} rows`);
+    for (const sample of [background, logs, history, statusHead, statusRefresh, warmRange, ...Object.values(samples)].filter(Boolean)) {
       assert.equal(sample.writtenRows, 0, `${fixture}: dashboard wrote SQLite rows`);
       assert.equal(sample.setAlarms, 0, `${fixture}: dashboard scheduled an alarm`);
     }

@@ -87,6 +87,9 @@ const migrations = [
    ALTER TABLE runs ADD COLUMN response_ms INTEGER;
    ALTER TABLE heartbeats ADD COLUMN history TEXT NOT NULL DEFAULT '[]';
    ALTER TABLE heartbeats ADD COLUMN notification_policy TEXT;`,
+  `CREATE INDEX runs_job_source_finished ON runs(job_id, source, finished DESC, id DESC) WHERE finished IS NOT NULL;
+   CREATE INDEX runs_manual_scheduled ON runs(scheduled) WHERE source = 'manual';
+   DROP INDEX status_runs_source;`,
 ];
 export type JobRow = {
   id: string; name: string; config: string; method: string; origin: string; has_auth: number;
@@ -107,6 +110,7 @@ function historyWindow(now: number, range: HistoryRange) {
 }
 
 export class Store {
+  private cleanupDeadlines = new Map<'all' | 'logs', { retention: number; deadline: number }>();
   constructor(readonly storage: DurableObjectStorage) {}
   rows<T>(sql: string, ...values: SqlStorageValue[]): T[] {
     const cursor = this.storage.sql.exec(sql, ...values);
@@ -139,6 +143,7 @@ export class Store {
   }
   set(key: string, value: unknown) {
     this.write('INSERT INTO settings VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', key, JSON.stringify(value));
+    if (key === 'cleanupAt') this.invalidateCleanup();
   }
   settings(): Settings { return { ...defaultSettings, ...this.get('preferences', defaultSettings) }; }
   notificationDefaults() { return this.get('notificationDefaults', emptyNotificationDefaults); }
@@ -166,7 +171,14 @@ export class Store {
     this.write(`INSERT INTO daily_attempts (day, attempts) VALUES (?, ?)
       ON CONFLICT(day) DO UPDATE SET attempts = attempts + excluded.attempts`, utcDay(now), attempts);
   }
+  invalidateCleanup(eligibleSince = -Infinity) {
+    for (const [scope, { retention, deadline }] of this.cleanupDeadlines) {
+      if (eligibleSince + retention * DAY < deadline) this.cleanupDeadlines.delete(scope);
+    }
+  }
   cleanupDue(retention: number, scope: 'all' | 'logs' = 'all') {
+    const cached = this.cleanupDeadlines.get(scope);
+    if (cached?.retention === retention) return cached.deadline;
     const attempt = this.one<{ finished: number }>(`SELECT a.finished FROM attempts a
       WHERE a.finished IS NOT NULL AND EXISTS (SELECT 1 FROM runs r WHERE r.id = a.run_id AND r.finished IS NOT NULL)
       ORDER BY a.finished LIMIT 1`)?.finished;
@@ -185,7 +197,9 @@ export class Store {
     const deleted = this.one(`SELECT 1 FROM jobs j WHERE deleted = 1
       AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.job_id = j.id) LIMIT 1`);
     const deadline = deleted ? 0 : oldest + retention * DAY;
-    return Math.max(deadline, this.get('cleanupAt', 0));
+    const due = Math.max(deadline, this.get('cleanupAt', 0));
+    this.cleanupDeadlines.set(scope, { retention, deadline: due });
+    return due;
   }
   cleanup(now: number, retention: number, scope: 'all' | 'logs' = 'all') {
     if (this.cleanupDue(retention, scope) > now) return;
@@ -241,9 +255,13 @@ export class Store {
     const previous = Number(finished);
     const scoped = source === 'scheduled' || source === 'manual';
     const paged = !!id && id.length <= 64 && Number.isSafeInteger(previous);
-    const rows = this.rows<RunOutcome>(`SELECT id, source, scheduled, finished, state FROM runs
-      WHERE job_id = ? AND finished >= ?${scoped ? ' AND source = ?' : ''}${paged ? ' AND (finished, id) < (?, ?)' : ''}
-      ORDER BY finished DESC, id DESC LIMIT 26`, job, since, ...(scoped ? [source] : []), ...(paged ? [previous, id] : []));
+    const query = `SELECT id, source, scheduled, finished, state FROM runs
+      WHERE job_id = ? AND source = ? AND finished >= ?${paged ? ' AND (finished, id) < (?, ?)' : ''}
+      ORDER BY finished DESC, id DESC LIMIT 26`;
+    const args = (kind: string) => [job, kind, since, ...(paged ? [previous, id] : [])];
+    const rows = scoped ? this.rows<RunOutcome>(query, ...args(source)) :
+      this.rows<RunOutcome>(`SELECT * FROM (${query}) UNION ALL SELECT * FROM (${query})
+        ORDER BY finished DESC, id DESC LIMIT 26`, ...args('scheduled'), ...args('manual'));
     const page = rows.slice(0, 25);
     const last = page.at(-1);
     return { rows: page, next: rows.length > 25 && last ? `${last.finished}.${last.id}` : null };
@@ -273,7 +291,7 @@ export class Store {
       return byTime.get(at) ?? { at, samples: 0, average: null };
     }) };
   }
-  analyticsHistory(now: number, job?: string, range: HistoryRange = '7d', retention?: number): { history: AnalyticsHistory; reads: number } {
+  analyticsHistory(now: number, job?: string, range: HistoryRange = '7d', retention?: number, includeLatency = true): { history: AnalyticsHistory; reads: number } {
     const { start, width, buckets } = historyWindow(now, range);
     const since = retention === undefined ? start : Math.max(start, now - retention * DAY);
     const scope = job ? ' AND job_id = ?' : '';
@@ -295,8 +313,8 @@ export class Store {
       const iso = new Date(date).toISOString();
       return { day: range === '24h' ? iso : iso.slice(0, 10), success: data?.success ?? 0, failures: data?.failures ?? 0 };
     });
-    const [{ latency }] = read<{ latency: number | null }>(
-      'SELECT AVG(duration) AS latency FROM attempts WHERE started >= ? AND status IS NOT NULL' + scope);
+    const latency = includeLatency ? read<{ latency: number | null }>(
+      'SELECT AVG(duration) AS latency FROM attempts WHERE started >= ? AND status IS NOT NULL' + scope)[0].latency : null;
     return { reads, history: { latency, activity, success: activity.reduce((sum, row) => sum + row.success, 0),
       failures: activity.reduce((sum, row) => sum + row.failures, 0) } };
   }

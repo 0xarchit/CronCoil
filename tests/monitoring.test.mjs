@@ -69,7 +69,7 @@ test('confirmed incidents follow final runs, preserve acknowledgement, and respe
   assert.equal(page.status, 201);
   const publicPath = slug => origin + '/status/' + slug;
   let published = await mf.dispatchFetch(publicPath(page.result.slug));
-  assert.match(published.headers.get('cache-control'), /max-age=30/);
+  assert.match(published.headers.get('cache-control'), /max-age=0/);
   const markup = await published.text();
   assert.match(markup, /&lt;Service&gt;/);
   assert.match(markup, /&lt;Checkout&gt; &amp; API/);
@@ -83,6 +83,7 @@ test('confirmed incidents follow final runs, preserve acknowledgement, and respe
   assert.equal((await mf.dispatchFetch(publicPath(page.result.slug))).status, 404);
   assert.equal((await api('status-pages/' + page.result.id, 'PUT', { ...rotated.result, published: false })).status, 200);
   assert.equal((await mf.dispatchFetch(publicPath(rotated.result.slug))).status, 404);
+  assert.equal((await mf.dispatchFetch(publicPath(rotated.result.slug), { method: 'HEAD' })).status, 404);
   assert.equal((await api('maintenance/' + maintenance.result.id, 'DELETE')).status, 200);
 
   const current = (await api(path)).result;
@@ -330,9 +331,10 @@ test('migrating a singleton status page preserves its public URL and resolves le
   const alias = '12345678-0000-4000-8000-000000000001';
   const slug = 'old-link-0000000000000';
   try {
-    db.exec(`DROP TABLE status_incidents; DROP TABLE status_pages; DROP INDEX status_runs_source; ALTER TABLE runs DROP COLUMN response_ms;
+    db.exec(`DROP TABLE status_incidents; DROP TABLE status_pages; DROP INDEX IF EXISTS status_runs_source;
+      DROP INDEX runs_job_source_finished; DROP INDEX runs_manual_scheduled; ALTER TABLE runs DROP COLUMN response_ms;
       ALTER TABLE heartbeats DROP COLUMN history; ALTER TABLE heartbeats DROP COLUMN notification_policy;
-      DELETE FROM migrations WHERE version = (SELECT MAX(version) FROM migrations)`);
+      DELETE FROM migrations WHERE version > (SELECT MAX(version) - 2 FROM migrations)`);
     db.prepare('INSERT INTO job_monitors VALUES (?, ?, ?)').run(alias, job.id, 'Private alias');
     db.prepare('INSERT INTO settings VALUES (?, ?)').run('publicStatusPage', JSON.stringify({
       slug, title: 'Legacy public service', entries: [{ id: alias, label: 'Public check' }],

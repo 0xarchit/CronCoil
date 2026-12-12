@@ -200,6 +200,11 @@ test('run history keeps successful outcomes, paginates tied finish times, and sc
     return response.status === 200 && response.result;
   });
   assert.deepEqual(details, { attempts: [], deliveries: [] });
+  const mixed = (await after(path)).result;
+  assert.equal(mixed.rows[0].id, manual.id);
+  assert.equal(mixed.rows[1].id, 'scheduled-29');
+  assert.deepEqual((await after(path + '?cursor=' + mixed.next)).result.rows.map(run => run.id),
+    ['scheduled-05', 'scheduled-04', 'scheduled-03', 'scheduled-02', 'scheduled-01']);
   const older = (await after(path + '?cursor=' + first.next)).result;
   assert.deepEqual(older.rows.map(run => run.id), ['scheduled-04', 'scheduled-03', 'scheduled-02', 'scheduled-01']);
   assert.equal(older.next, null);
@@ -728,7 +733,8 @@ test('migrates an expired claim with encrypted credentials, resumes its retry an
   // Recreate the preceding schema and the persisted state expected just after a crash.
   const db = await openDatabase(persist);
   try {
-    db.exec('DROP TABLE status_incidents; DROP TABLE status_pages; DROP INDEX status_runs_source; ALTER TABLE runs DROP COLUMN response_ms; DROP TABLE job_monitors');
+    db.exec(`DROP TABLE status_incidents; DROP TABLE status_pages; DROP INDEX IF EXISTS status_runs_source;
+      DROP INDEX runs_job_source_finished; DROP INDEX runs_manual_scheduled; ALTER TABLE runs DROP COLUMN response_ms; DROP TABLE job_monitors`);
     db.exec('DROP INDEX deliveries_run');
     db.exec('ALTER TABLE jobs DROP COLUMN execution_revision');
     db.exec('DROP TABLE login_failures');

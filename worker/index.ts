@@ -41,11 +41,11 @@ export default {
       if (!publicSlug.test(status[1])) return secured(new Response('Not found', { status: 404, headers }));
       if (req.method !== 'GET' && req.method !== 'HEAD') return secured(new Response(null, { status: 405, headers: { ...headers, allow: 'GET, HEAD' } }));
       try {
-        const response = await scheduler.fetch(new Request(url.origin + url.pathname));
+        const response = await scheduler.fetch(new Request(url.origin + url.pathname, { method: req.method }));
         if (!response.ok) return secured(new Response(null, { status: response.status, headers }));
-        const page = await response.json<Parameters<typeof renderStatus>[0]>();
-        const result = secured(new Response(req.method === 'HEAD' ? null : renderStatus(page), {
-          headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=30, s-maxage=30, must-revalidate' },
+        const html = req.method === 'HEAD' ? null : renderStatus(await response.json<Parameters<typeof renderStatus>[0]>());
+        const result = secured(new Response(html, {
+          headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=0, must-revalidate' },
         }));
         result.headers.set('content-security-policy', "default-src 'none'; img-src 'self' https:; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'");
         return result;

@@ -15,11 +15,12 @@ const DELIVERY_COST = 3;
 const runColumns = 'r.*, p.due, p.attempt, p.lease, p.lease_until';
 const eligibleJobs = `j.enabled = 1 AND j.deleted = 0 AND j.next IS NOT NULL
   AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.job_id = j.id AND r.finished IS NULL)`;
-const expiringRuns = `FROM pending p JOIN runs r ON r.id = p.run_id JOIN jobs j ON j.id = r.job_id
+// Keep pending as the outer loop so SQLite never walks retained runs to find live work.
+const expiringRuns = `FROM pending p CROSS JOIN runs r ON r.id = p.run_id CROSS JOIN jobs j ON j.id = r.job_id
   WHERE p.lease IS NULL AND r.source = 'scheduled' AND j.deleted = 0 AND r.revision = j.execution_revision`;
 const scheduleEnd = "json_extract(j.config, '$.schedule.end')";
 
-type Work = { type: 'run'; run: RunRow; lease: string; payload: string; started: number; own: string }
+type Work = { type: 'run'; run: RunRow; lease: string; payload: string; started: number; recorded: boolean; own: string }
   | { type: 'notification'; delivery: DeliveryRow; lease: string; payload: string; own: string };
 
 export class Queue {
@@ -32,13 +33,21 @@ export class Queue {
     return Math.max(0, settings.dailyAttempts - attempts.attempts);
   }
   async change<T>(commit: () => T, wake = true): Promise<T> {
-    const value = await this.db.storage.transaction(async () => {
-      const result = commit();
-      await this.rearm();
-      return result;
-    });
-    if (wake) this.wake?.();
-    return value;
+    let attempted = false;
+    try {
+      const value = await this.db.storage.transaction(async () => {
+        if (attempted) this.db.invalidateCleanup();
+        attempted = true;
+        const result = commit();
+        await this.rearm();
+        return result;
+      });
+      if (wake) this.wake?.();
+      return value;
+    } catch (error) {
+      this.db.invalidateCleanup();
+      throw error;
+    }
   }
   private dueAt(settings: Settings, now: number, includeRuns = true) {
     const next = includeRuns ? this.db.one<{ at: number | null }>(`SELECT MIN(at) AS at FROM (
@@ -92,13 +101,16 @@ export class Queue {
     }
   }
   cancelUnstarted(id: string, now: number) {
-    this.db.write(`UPDATE runs SET state = 'cancelled', finished = ? WHERE job_id = ? AND finished IS NULL
+    const cancelled = this.db.write(`UPDATE runs SET state = 'cancelled', finished = ? WHERE job_id = ? AND finished IS NULL
       AND id IN (SELECT run_id FROM pending WHERE lease IS NULL)`, now, id);
+    if (cancelled) this.db.invalidateCleanup();
     this.db.write('DELETE FROM pending WHERE run_id IN (SELECT id FROM runs WHERE job_id = ? AND finished IS NOT NULL)', id);
   }
   private stageDue(now: number, capacity: number, settings: Settings) {
     if (capacity === 0) return;
-    const queued = this.db.value('SELECT COUNT(*) AS value FROM pending WHERE lease IS NULL AND due <= ?', now);
+    const queued = this.db.value(`SELECT COUNT(*) AS value FROM (
+      SELECT 1 FROM pending WHERE lease IS NULL AND due <= ? LIMIT ?
+    )`, now, capacity);
     let available = capacity - queued;
     if (available <= 0) return;
     const due = this.db.rows<JobRow>(`SELECT j.* FROM jobs j WHERE ${eligibleJobs} AND j.next <= ? ORDER BY j.next LIMIT 25`, now);
@@ -124,13 +136,14 @@ export class Queue {
   }
   private claim(now: number, limit: number, jobLimit: number, budget: number, saveWriteMode: boolean): Work[] {
     const work: Work[] = [];
+    let maintenance: Set<string> | undefined;
     const own = this.db.get('hostname', '');
     // Pick both work types by deadline so a busy job queue cannot starve notifications.
-    const rows = this.db.rows<{ id: string; kind: 'run' | 'notification' }>(`
-      SELECT run_id AS id, 'run' AS kind, due FROM (
-        SELECT run_id, due FROM pending WHERE lease IS NULL AND due <= ? ORDER BY due LIMIT ?
+    const rows = this.db.rows<{ id: string; kind: 'run' | 'notification'; due: number; attempt: number }>(`
+      SELECT run_id AS id, 'run' AS kind, due, attempt FROM (
+        SELECT run_id, due, attempt FROM pending WHERE lease IS NULL AND due <= ? ORDER BY due LIMIT ?
       )
-      UNION ALL SELECT id, 'notification', due FROM deliveries WHERE finished IS NULL AND lease IS NULL AND due <= ?
+      UNION ALL SELECT id, 'notification', due, 0 FROM deliveries WHERE finished IS NULL AND lease IS NULL AND due <= ?
       ORDER BY due, kind LIMIT ?`, now, jobLimit, now, limit);
     for (const item of rows) {
       const cost = item.kind === 'run' ? RUN_COST : DELIVERY_COST;
@@ -139,13 +152,15 @@ export class Queue {
       if (item.kind === 'notification') {
         const delivery = this.db.one<DeliveryRow & { subject: string | null }>(
           'SELECT d.*, r.job_id AS subject FROM deliveries d LEFT JOIN runs r ON r.id = d.run_id WHERE d.id = ?', item.id)!;
-        if (delivery.subject && this.monitoring.inMaintenance(delivery.subject, now)) {
+        if (delivery.subject && (maintenance ??= this.monitoring.activeMaintenanceSubjects(now)).has(delivery.subject)) {
           this.db.write("UPDATE deliveries SET finished = ?, error = 'Suppressed by maintenance' WHERE id = ?", now, item.id);
+          this.db.invalidateCleanup(now);
           continue;
         }
         const target = this.db.one<{ encrypted: string }>('SELECT encrypted FROM notifications WHERE id = ?', delivery.target);
         if (!target) {
           this.db.write('UPDATE deliveries SET finished = ?, error = ? WHERE id = ?', now, 'Notification removed', item.id);
+          this.db.invalidateCleanup(now);
           continue;
         }
         this.db.write('UPDATE deliveries SET lease = ?, lease_until = ?, tries = tries + 1 WHERE id = ?', lease, now + LEASE_MS, item.id);
@@ -153,7 +168,8 @@ export class Queue {
         budget -= cost;
         continue;
       }
-      const run = this.db.one<RunRow>(`SELECT ${runColumns} FROM runs r JOIN pending p ON p.run_id = r.id WHERE r.id = ?`, item.id)!;
+      const row = this.db.one<Omit<RunRow, 'attempt' | 'due' | 'lease' | 'lease_until'>>('SELECT * FROM runs WHERE id = ?', item.id)!;
+      const run = { ...row, attempt: item.attempt, due: item.due, lease: null, lease_until: null };
       const job = this.db.job(run.job_id);
       const payload = this.db.encrypted(run.job_id);
       const end = job ? this.db.config(job).schedule.end : null;
@@ -171,7 +187,7 @@ export class Queue {
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running')`, crypto.randomUUID(), run.id, run.job_id, run.job_name, run.source,
           run.scheduled, now, now - run.scheduled, run.attempt, job.method);
       }
-      work.push({ type: item.kind, run, lease, payload, started: now, own });
+      work.push({ type: item.kind, run, lease, payload, started: now, recorded: !saveWriteMode, own });
       budget -= cost;
     }
     this.db.addAttempts(now, work.filter(item => item.type === 'run').length);
@@ -198,21 +214,28 @@ export class Queue {
     }
     this.db.write('DELETE FROM pending WHERE run_id = ?', run.id);
     this.db.write('UPDATE runs SET state = ?, finished = ?, response_ms = ? WHERE id = ?', result.outcome, now, responseMs, run.id);
+    // Ending a run can make its earlier attempts eligible for retention.
+    this.db.invalidateCleanup(run.attempt > 1 ? run.scheduled : now);
     if (!current || !jobConfig || result.outcome === 'cancelled') return false;
     const failures = result.outcome === 'success' ? 0 : job.failures + 1;
     const complete = Number(run.source === 'scheduled' && jobConfig.schedule.kind.type === 'once');
+    let next = job.next;
     if (run.source === 'scheduled' && jobConfig.schedule.kind.type === 'random' && job.enabled) {
-      const next = meetsMinimumInterval(jobConfig.schedule, this.db.settings().minInterval)
+      next = meetsMinimumInterval(jobConfig.schedule, this.db.settings().minInterval)
         ? nextSchedule(jobConfig.schedule, now) : null;
-      this.db.write('UPDATE jobs SET next = ? WHERE id = ?', next, job.id);
     }
-    this.db.write('UPDATE jobs SET failures = ?, last = ?, completed = MAX(completed, ?) WHERE id = ?',
-      failures, result.outcome, complete, job.id);
+    if (next !== job.next) {
+      this.db.write('UPDATE jobs SET next = ?, failures = ?, last = ?, completed = MAX(completed, ?) WHERE id = ?',
+        next, failures, result.outcome, complete, job.id);
+    } else if (failures !== job.failures || result.outcome !== job.last || complete > job.completed) {
+      this.db.write('UPDATE jobs SET failures = ?, last = ?, completed = MAX(completed, ?) WHERE id = ?',
+        failures, result.outcome, complete, job.id);
+    }
     if ((failures >= 2 || (failures === 0 && job.failures >= 2)) &&
         (monitorTags(jobConfig.tags) || this.monitoring.hasJobMonitor(job.id))) {
       this.monitoring.incident(job.id, job.name, failures, job.failures, now);
     }
-    if (jobConfig.notificationMode === 'off') return false;
+    if (jobConfig.notificationMode === 'off' || (!failures && !job.failures)) return false;
     const policy = jobConfig.notificationMode === 'default' ? this.db.notificationDefaults() : jobConfig;
     if (!policy.notificationIds.length) return false;
     const events: ('failure' | 'repeated' | 'recovery')[] = [];
@@ -228,11 +251,14 @@ export class Queue {
     }
     return false;
   }
-  private finishAttempt(run: RunRow, lease: string, result: Result, now: number, config?: RequestConfig) {
+  private finishAttempt(run: RunRow, lease: string, result: Result, now: number, config?: RequestConfig,
+    claimed?: { started: number; recorded: boolean }) {
     const pending = this.db.one<{ lease: string; lease_until: number }>('SELECT lease, lease_until FROM pending WHERE run_id = ?', run.id);
     if (pending?.lease !== lease) return;
-    const saved = this.db.one<{ started: number }>('SELECT started FROM attempts WHERE run_id = ? AND attempt = ?', run.id, run.attempt);
-    const started = saved?.started ?? pending.lease_until - LEASE_MS;
+    const stored = claimed ? undefined : this.db.one<{ started: number }>(
+      'SELECT started FROM attempts WHERE run_id = ? AND attempt = ?', run.id, run.attempt);
+    const saved = claimed?.recorded ?? !!stored;
+    const started = claimed?.started ?? stored?.started ?? pending.lease_until - LEASE_MS;
     const retrying = this.finishRun(run, result, now, config, result.status === null ? null : Math.max(0, now - started));
     if (this.db.settings().saveWriteMode && (result.outcome === 'success' || result.outcome === 'cancelled')) {
       if (saved) this.db.write('DELETE FROM attempts WHERE run_id = ? AND attempt = ?', run.id, run.attempt);
@@ -257,6 +283,7 @@ export class Queue {
     const retry = error && delivery.tries < 1;
     this.db.write('UPDATE deliveries SET lease = NULL, lease_until = NULL, due = ?, finished = ?, error = ? WHERE id = ? AND lease = ?',
       now + 30000, retry ? null : now, error, delivery.id, lease);
+    if (!retry) this.db.invalidateCleanup(now);
   }
   private async recover(now: number) {
     const expired = this.db.rows<RunRow>(`SELECT ${runColumns} FROM pending p JOIN runs r ON r.id = p.run_id
@@ -281,7 +308,7 @@ export class Queue {
       const result = config ? await executeHttp(config, work.run.id, settings.allowlist, work.own,
         endpoint && token ? { endpoint, token } : undefined)
         : failed('Saved request could not be decrypted', false);
-      await this.change(() => this.finishAttempt(work.run, work.lease, result, Date.now(), config));
+      await this.change(() => this.finishAttempt(work.run, work.lease, result, Date.now(), config, work));
     } else {
       const config = await decrypt<Notification>(work.payload, this.env.CRONCOIL_ENCRYPTION_KEY).catch(() => undefined);
       const result = config ? await notify(config, work.delivery.message, settings.allowlist, work.own) :

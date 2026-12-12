@@ -14,7 +14,7 @@ npm run check:cli-package
 
 The Worker build writes `bundle.json` and `release.json` to `.wrangler/cli-release/`. The package check runs from an empty directory against the packaged CLI.
 
-The Check CronCoil workflow runs the dashboard read benchmark against the packaged Worker. To check locally, run `node --experimental-strip-types scripts/benchmark-dashboard.mjs` after the build. The benchmark writes `.wrangler/dashboard-benchmark.json` and checks that cached Overview and unfiltered Logs requests each read at most 100 SQLite rows per fixture. It also checks that sampled dashboard requests with cleanup pending in the future write zero rows and set zero alarms. The report includes uncached Overview, filtered Logs, and on-demand history costs separately.
+The Check CronCoil workflow measures SQLite reads, writes, and alarm scheduling against the packaged Worker. Run `node --experimental-strip-types scripts/benchmark-dashboard.mjs` after the build to reproduce it locally. The report in `.wrangler/dashboard-benchmark.json` covers cold and warm dashboard and status requests, history pagination, and isolated idle, healthy, retry, and expired-lease alarm runs. The checks enforce read budgets and verify that dashboard reads with cleanup pending write zero rows and set zero alarms. Use `--baseline --bundle PATH --out REPORT` to collect comparable measurements from an earlier Worker bundle.
 
 ## Preview the product site
 

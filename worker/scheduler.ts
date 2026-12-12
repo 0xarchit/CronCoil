@@ -9,7 +9,7 @@ import { Monitoring, monitorTags, objectId } from './monitoring';
 import { publicSlug, StatusPages } from './status-pages';
 import { boundedBody, destination } from './outbound';
 import { Queue } from './queue';
-import { DAY, Store, utcDay, type JobRow } from './storage';
+import { DAY, Store, type JobRow } from './storage';
 import { ApiError, integer, invalid, meetsMinimumInterval, object, readHostname, readJob, readNotificationPolicy, readRequest, readSchedule, readSettings, string } from './validation';
 
 const BACKGROUND_HISTORY_READS_PER_DAY = 1_250_000;
@@ -52,20 +52,22 @@ export class Scheduler extends DurableObject<Env> {
     this.db.one('SELECT 1 FROM jobs LIMIT 1');
     return true;
   }
-  private dashboardAnalytics(now: number, job: string | undefined, refresh: boolean): Analytics {
-    const key = job ?? '';
+  private historySnapshot(now: number, job: string | undefined, refresh: boolean, range: HistoryRange, activityOnly: boolean) {
+    const key = [job ?? '', range, activityOnly].join(':');
     let entry = this.analyticsCache.get(key);
-    if (refresh || !entry || utcDay(now) !== utcDay(entry.at) || now >= Math.max(entry.at + 30_000, this.historyRefreshAt)) {
-      const { history, reads } = this.db.analyticsHistory(now, job);
+    const bucket = range === '24h' ? DAY / 24 : DAY;
+    if (refresh || !entry || Math.floor(now / bucket) !== Math.floor(entry.at / bucket) ||
+        now >= (activityOnly ? entry.at + 300_000 : Math.max(entry.at + 30_000, this.historyRefreshAt))) {
+      const { history, reads } = this.db.analyticsHistory(now, job, range, activityOnly ? this.db.settings().retention : undefined, !activityOnly);
       entry = { history, at: now };
       if (!this.analyticsCache.has(key) && this.analyticsCache.size >= 32) {
         this.analyticsCache.delete(this.analyticsCache.keys().next().value!);
       }
       this.analyticsCache.set(key, entry);
       // Share the automatic chart refresh budget across open dashboard views without writing counters.
-      this.historyRefreshAt = Math.max(this.historyRefreshAt, now + Math.ceil(reads * DAY / BACKGROUND_HISTORY_READS_PER_DAY));
+      if (!activityOnly) this.historyRefreshAt = Math.max(this.historyRefreshAt, now + Math.ceil(reads * DAY / BACKGROUND_HISTORY_READS_PER_DAY));
     }
-    return { ...this.db.analyticsCurrent(job, true), ...entry.history, historyAt: entry.at };
+    return entry;
   }
   private historyRange(value: string | null): HistoryRange {
     if (!historyRanges.includes(value as HistoryRange)) invalid('Choose a 24h, 7d, or 30d range');
@@ -175,6 +177,7 @@ export class Scheduler extends DurableObject<Env> {
         this.db.write('DELETE FROM job_monitors WHERE job_id = ?', id);
         this.db.write('UPDATE jobs SET deleted = 1, enabled = 0, next = NULL, revision = revision + 1, execution_revision = execution_revision + 1 WHERE id = ?', id);
         this.db.write('DELETE FROM requests WHERE job_id = ?', id);
+        this.db.invalidateCleanup();
       } else {
         const config = this.db.config(old);
         config.enabled = action === 'resume';
@@ -213,6 +216,7 @@ export class Scheduler extends DurableObject<Env> {
       await this.queue.change(() => {
         this.db.write('DELETE FROM notifications WHERE id = ?', id);
         this.db.write("UPDATE deliveries SET finished = ?, error = 'Notification removed' WHERE target = ? AND finished IS NULL AND lease IS NULL", now, id);
+        this.db.invalidateCleanup(now);
         const defaults = this.db.notificationDefaults();
         if (defaults.notificationIds.includes(id)) {
           defaults.notificationIds = defaults.notificationIds.filter(target => target !== id);
@@ -268,6 +272,7 @@ export class Scheduler extends DurableObject<Env> {
   async fetch(req: Request): Promise<Response> {
     try { return await this.route(req); }
     catch (error) {
+      this.db.invalidateCleanup();
       if (error instanceof ApiError) return json({ code: error.code, message: error.message }, error.status);
       const message = error instanceof Error ? error.message : '';
       if (/quota|exceed|storage limit|database.*full|overloaded/i.test(message)) {
@@ -283,6 +288,10 @@ export class Scheduler extends DurableObject<Env> {
     const method = req.method;
     const statusRoute = /^\/status\/([^/]+)$/.exec(url.pathname);
     if (statusRoute && publicSlug.test(statusRoute[1]) && (method === 'GET' || method === 'HEAD')) {
+      if (method === 'HEAD') {
+        if (!this.statusPages.isPublished(statusRoute[1])) notFound();
+        return new Response(null);
+      }
       const slug = statusRoute[1];
       const page = this.statusPages.publicView(slug, now) ?? notFound();
       return json(page);
@@ -423,6 +432,7 @@ export class Scheduler extends DurableObject<Env> {
         if (retentionChanged) {
           this.analyticsCache.clear();
           this.historyRefreshAt = 0;
+          this.statusPages.invalidateHistory();
         }
         return json(settings);
       }
@@ -434,10 +444,19 @@ export class Scheduler extends DurableObject<Env> {
     if (resource === 'analytics' && !id && method === 'GET') {
       const job = url.searchParams.get('job') || undefined;
       const range = url.searchParams.get('range');
-      if (range !== null) return json({ ...this.db.analyticsHistory(now, job, this.historyRange(range), this.db.settings().retention).history, at: now });
-      return json(url.searchParams.get('dashboard') === '1'
-        ? this.dashboardAnalytics(now, job, url.searchParams.get('refresh') === 'fresh')
-        : this.db.analytics(now, job));
+      const activityOnly = url.searchParams.get('activity') === '1';
+      const refresh = url.searchParams.get('refresh') === 'fresh';
+      if (range !== null) {
+        const selected = this.historyRange(range);
+        const snapshot = activityOnly ? this.historySnapshot(now, job, refresh, selected, true) :
+          { history: this.db.analyticsHistory(now, job, selected, this.db.settings().retention).history, at: now };
+        return json({ ...snapshot.history, at: snapshot.at });
+      }
+      if (url.searchParams.get('dashboard') === '1') {
+        const { history, at } = this.historySnapshot(now, job, refresh, '7d', activityOnly);
+        return json({ ...this.db.analyticsCurrent(job, true), ...history, historyAt: at } satisfies Analytics);
+      }
+      return json(this.db.analytics(now, job));
     }
     if (resource === 'notifications') {
       if (!action) return this.notifications(req, id, now, url.hostname);
@@ -479,7 +498,9 @@ export class Scheduler extends DurableObject<Env> {
       const run = await this.queue.change(() => {
         const job = this.required(id);
         if (this.db.one('SELECT 1 FROM runs WHERE job_id = ? AND finished IS NULL', id)) conflict('A run is already outstanding');
-        if (this.db.value("SELECT COUNT(*) AS value FROM runs WHERE source = 'manual' AND scheduled > ?", now - 60000) >= 10) {
+        if (this.db.value(`SELECT COUNT(*) AS value FROM (
+          SELECT 1 FROM runs WHERE source = 'manual' AND scheduled > ? LIMIT 10
+        )`, now - 60000) >= 10) {
           throw new ApiError(429, 'rate_limit', 'Manual run limit reached. Try again shortly.');
         }
         return this.queue.enqueue(job, 'manual', now, now);

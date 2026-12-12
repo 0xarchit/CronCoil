@@ -12,7 +12,10 @@ type PageConfig = Omit<ManagedStatusPage, 'id' | 'slug' | 'revision' | 'updatedA
 type PageRow = { id: string; slug: string; revision: number; updated: number; config: string };
 type Sample = { at: number; state: string };
 type Latency = { duration: number };
-type HistoryEvidence = Map<string, { samples: Sample[]; manual: Sample[]; latency: Latency[] }>;
+type CurrentEvidence = Map<string, { scheduled: Sample[]; manual: Sample[] }>;
+type ProjectionScope = 'list' | 'detail' | 'public';
+const HISTORY_TTL = 5 * 60_000;
+const HEALTH_TTL = 30_000;
 type Evidence = { state: PublicHealth; reason?: string; uptime: number | null; latency: number | null; bars: { day: number; total: number; success: number }[] };
 export type PublicStatusView = {
   title: string; description: string; logo: string; theme: StatusPageSettings['theme']; layout: StatusPageSettings['layout']; timezone: string;
@@ -67,6 +70,8 @@ function component(input: Record<string, unknown>, id: string, label: string): S
 
 export class StatusPages {
   private cache = new Map<string, { expires: number; page: PublicStatusView }>();
+  private samples = new Map<string, { at: number; rows: Sample[] }>();
+  private latencies = new Map<string, { at: number; rows: Latency[] }>();
   constructor(private db: Store, private monitoring: Monitoring) {}
 
   migrateLegacy(now: number) {
@@ -92,17 +97,19 @@ export class StatusPages {
     return { ...fields, id: row.id, slug: row.slug, revision: row.revision, updatedAt: row.updated, componentCount: components.length, health };
   }
   list(now: number) {
-    const evidence: HistoryEvidence = new Map();
+    const evidence: CurrentEvidence = new Map();
+    const windows = this.monitoring.maintenanceWindows(now);
+    const minimum = this.db.settings().minInterval;
     return this.db.rows<PageRow>('SELECT * FROM status_pages ORDER BY updated DESC, id').map(row => {
       const config = JSON.parse(row.config) as PageConfig;
-      const projected = this.projection(row, config, now, false, evidence);
+      const projected = this.projection(row, config, now, 'list', windows, minimum, evidence);
       return this.summary(row, config, projected.health);
     });
   }
   detail(id: string, now: number): ManagedStatusPage {
     const row = this.row(id);
     const config = JSON.parse(row.config) as PageConfig;
-    const { health, componentHealth, incidents } = this.projection(row, config, now, true);
+    const { health, componentHealth, incidents } = this.projection(row, config, now, 'detail');
     return { ...this.summary(row, config, health), components: config.components, groups: config.groups, componentHealth, incidents };
   }
   save(input: Record<string, unknown>, now: number, id?: string) {
@@ -175,13 +182,19 @@ export class StatusPages {
     this.cache.delete(page.slug);
   }
 
-  private projection(row: PageRow, config: PageConfig, now: number, full: boolean, evidence: HistoryEvidence = new Map()) {
+  invalidateHistory() {
+    this.cache.clear();
+    this.samples.clear();
+    this.latencies.clear();
+  }
+
+  private projection(row: PageRow, config: PageConfig, now: number, scope: ProjectionScope,
+    windows = this.monitoring.maintenanceWindows(now), minimum = this.db.settings().minInterval, evidence: CurrentEvidence = new Map()) {
     const incidents = this.incidents(row.id);
-    const windows = this.monitoring.maintenanceWindows(now);
-    const minimum = this.db.settings().minInterval;
     const componentHealth: Record<string, PublicHealth> = {};
-    const mapped = config.components.filter(item => full || item.visible).map(item => {
-      const report = this.health(item, now, minimum, full ? config.historyDays : 0, config.showLatency && full, windows, evidence);
+    const mapped = config.components.filter(item => scope === 'detail' || item.visible).map(item => {
+      const report = this.health(item, now, minimum, scope === 'public' ? config.historyDays : 0,
+        config.showLatency && scope === 'public', windows, evidence);
       const overrides = incidents.filter(incident => incident.state !== 'resolved' && incident.startedAt <= now &&
         (!incident.componentIds.length || incident.componentIds.includes(item.id)));
       if (overrides.length) {
@@ -205,8 +218,34 @@ export class StatusPages {
     return { incidents, publicIncidents, health, componentHealth, visible, windows, publicLabels };
   }
 
+  private cachedRows<T>(cache: Map<string, { at: number; rows: T[] }>, id: string, now: number, ttl: number, read: () => T[]) {
+    const entry = cache.get(id);
+    if (entry && now < entry.at + ttl) return entry.rows;
+    const rows = read();
+    cache.delete(id);
+    if (cache.size >= 100) cache.delete(cache.keys().next().value!);
+    cache.set(id, { at: now, rows });
+    return rows;
+  }
+
+  private scheduledSamples(id: string, since: number, limit: number) {
+    return this.db.rows<Sample>(`SELECT finished AS at, state FROM runs
+      WHERE job_id = ? AND source = 'scheduled' AND finished >= ? AND state IN ('success', 'failure')
+      ORDER BY finished DESC LIMIT ?`, id, since, limit);
+  }
+
+  private latencySamples(id: string, since: number) {
+    const latency = this.db.rows<{ duration: number | null }>(`SELECT response_ms AS duration FROM runs
+      WHERE job_id = ? AND source = 'scheduled' AND finished >= ?
+      ORDER BY finished DESC LIMIT 100`, id, since).filter((row): row is Latency => row.duration !== null);
+    if (!latency.length) latency.push(...this.db.rows<{ duration: number | null; source: string; status: number | null }>(
+      'SELECT duration, source, status FROM attempts WHERE job_id = ? AND started >= ? ORDER BY started DESC LIMIT 100', id, since)
+      .filter((row): row is Latency & typeof row => row.source === 'scheduled' && row.status !== null && row.duration !== null));
+    return latency;
+  }
+
   private health(item: StatusComponent, now: number, minimum: number, days: number, showLatency: boolean,
-    windows: ReturnType<Monitoring['maintenanceWindows']>, evidence: HistoryEvidence): Evidence {
+    windows: ReturnType<Monitoring['maintenanceWindows']>, evidence: CurrentEvidence): Evidence {
     const empty: Evidence = { state: 'Unknown', uptime: null, latency: null, bars: [] };
     const maintenance = windows.some(window => window.starts <= now && window.subjects.includes(item.sourceId));
     if (item.sourceType === 'heartbeat') {
@@ -221,54 +260,48 @@ export class StatusPages {
     if (!job) return { ...empty, reason: 'Source unavailable' };
     const schedule = this.db.config(job).schedule;
     const scheduleState = this.db.jobState(job, schedule, minimum, now);
+    const inactive = maintenance || scheduleState !== 'active';
+    const inactiveReport = maintenance ? { ...empty, state: 'Under Maintenance' as const } :
+      { ...empty, reason: 'Schedule ' + scheduleState };
+    if (inactive && !days && !showLatency) return inactiveReport;
+    const since = now - 7 * DAY;
     const withLatency = showLatency || item.latencyThreshold !== null;
-    const sampleLimit = days || item.successThreshold != null ? 512 : 20;
-    const evidenceKey = [job.id, days, sampleLimit, withLatency].join(':');
-    let data = evidence.get(evidenceKey);
-    if (!data) {
-      const horizon = now - Math.max(7, days) * DAY;
-      const samples = this.db.rows<Sample>(`SELECT finished AS at, state FROM runs
-        WHERE job_id = ? AND source = 'scheduled' AND finished >= ?
-          AND state IN ('success', 'failure')
-        ORDER BY finished DESC LIMIT ?`, job.id, horizon, sampleLimit);
-      // Manual runs are serialized per job and indexed by enqueue time within a revision.
-      const manual = samples.length && samples[0].at >= now - 7 * DAY ? this.db.rows<Sample>(`SELECT finished AS at, state FROM runs
-        WHERE job_id = ? AND revision = ? AND source = 'manual' AND finished >= ?
-          AND state IN ('success', 'failure')
-        ORDER BY scheduled DESC LIMIT 20`, job.id, job.execution_revision, now - 7 * DAY) : [];
-      const latency = withLatency ? this.db.rows<{ duration: number | null }>(`SELECT response_ms AS duration FROM runs
-        WHERE job_id = ? AND source = 'scheduled' AND finished >= ?
-        ORDER BY finished DESC LIMIT 100`, job.id, now - 7 * DAY).filter((row): row is Latency => row.duration !== null) : [];
-      if (withLatency && !latency.length) latency.push(...this.db.rows<{ duration: number | null; source: string; status: number | null }>(
-        'SELECT duration, source, status FROM attempts WHERE job_id = ? AND started >= ? ORDER BY started DESC LIMIT 100', job.id, now - 7 * DAY)
-        .filter((row): row is Latency & typeof row => row.source === 'scheduled' && row.status !== null && row.duration !== null));
-      data = { samples, manual, latency };
-      evidence.set(evidenceKey, data);
-    }
-    const { samples, manual, latency } = data;
-    const recent = samples.filter(sample => sample.at >= now - 7 * DAY);
+    const samples = days || !inactive && item.successThreshold !== null
+      ? this.cachedRows(this.samples, job.id, now, !inactive && item.successThreshold !== null ? HEALTH_TTL : HISTORY_TTL,
+        () => this.scheduledSamples(job.id, now - 30 * DAY, 512)) : [];
     const displayed = days ? samples.filter(sample => sample.at >= (Math.floor(now / DAY) - days + 1) * DAY) : [];
     const observedSuccess = (results: Sample[]) => results.length
       ? results.filter(sample => sample.state === 'success').length / results.length * 100 : null;
     const uptime = observedSuccess(displayed);
-    const recentSuccess = item.successThreshold === null ? null : observedSuccess(recent);
+    const recentSuccess = item.successThreshold === null ? null : observedSuccess(samples.filter(sample => sample.at >= since));
+    const latency = withLatency ? this.cachedRows(this.latencies, job.id, now,
+      !inactive && item.latencyThreshold !== null ? HEALTH_TTL : HISTORY_TTL, () => this.latencySamples(job.id, since)) : [];
     const latencyValues = latency.map(sample => sample.duration).sort((a, b) => a - b);
     const metric = latencyValues.length ? latencyValues[Math.ceil(latencyValues.length * item.latencyPercentile / 100) - 1] : null;
     const bars = days ? Array.from({ length: days }, (_, index) => {
       const day = Math.floor(now / DAY) * DAY - (days - index - 1) * DAY;
       return { day, total: 0, success: 0 };
     }) : [];
-    for (const sample of samples) {
-      const bucket = bars[Math.floor(sample.at / DAY) - (bars.length ? bars[0].day / DAY : 0)];
+    for (const sample of displayed) {
+      const bucket = bars[Math.floor(sample.at / DAY) - bars[0].day / DAY];
       if (bucket) { bucket.total++; if (sample.state === 'success') bucket.success++; }
     }
     const report: Evidence = { ...empty, uptime: days ? uptime : null, latency: showLatency ? metric : null, bars };
-    if (maintenance) return { ...report, state: 'Under Maintenance' };
-    if (scheduleState !== 'active') return { ...report, reason: 'Schedule ' + scheduleState };
-    if (item.staleMinutes != null && (!recent[0] || now - recent[0].at > item.staleMinutes * 60_000) ||
+    if (inactive) return { ...report, state: inactiveReport.state, reason: inactiveReport.reason };
+    let current = evidence.get(job.id);
+    if (!current) {
+      const scheduled = this.scheduledSamples(job.id, since, 20);
+      const manual = scheduled.length ? this.db.rows<Sample>(`SELECT finished AS at, state FROM runs
+        WHERE job_id = ? AND revision = ? AND source = 'manual' AND finished >= ?
+          AND state IN ('success', 'failure')
+        ORDER BY finished DESC LIMIT 20`, job.id, job.execution_revision, since) : [];
+      current = { scheduled, manual };
+      evidence.set(job.id, current);
+    }
+    if (item.staleMinutes != null && (!current.scheduled[0] || now - current.scheduled[0].at > item.staleMinutes * 60_000) ||
         job.next !== null && now - job.next > 15 * 60_000) return { ...report, reason: 'Scheduled results are stale' };
-    if (!recent.length) return { ...report, reason: 'No recent scheduled results' };
-    const checks = manual.length ? [...recent.slice(0, 20), ...manual].sort((a, b) => b.at - a.at) : recent;
+    if (!current.scheduled.length) return { ...report, reason: 'No recent scheduled results' };
+    const checks = current.manual.length ? [...current.scheduled, ...current.manual].sort((a, b) => b.at - a.at) : current.scheduled;
     const firstSuccess = checks.findIndex(sample => sample.state === 'success');
     if (checks[0].state === 'failure') return { ...report, state: (firstSuccess < 0 ? checks.length : firstSuccess) >= item.failureThreshold ? 'Major Outage' : 'Degraded Performance' };
     const firstFailure = checks.findIndex(sample => sample.state === 'failure');
@@ -278,14 +311,22 @@ export class StatusPages {
     return { ...report, state: 'Operational' };
   }
 
-  publicView(slug: string, now: number): PublicStatusView | null {
-    const cached = this.cache.get(slug);
-    if (cached && cached.expires > now) return cached.page;
+  private publishedPage(slug: string) {
     const row = this.db.one<PageRow>('SELECT * FROM status_pages WHERE slug = ?', slug);
     if (!row) return null;
     const config = JSON.parse(row.config) as PageConfig;
-    if (!config.published) return null;
-    const { health, publicIncidents, visible, windows, publicLabels } = this.projection(row, config, now, true);
+    return config.published ? { row, config } : null;
+  }
+
+  isPublished(slug: string) { return this.publishedPage(slug) !== null; }
+
+  publicView(slug: string, now: number): PublicStatusView | null {
+    const cached = this.cache.get(slug);
+    if (cached && cached.expires > now) return cached.page;
+    const published = this.publishedPage(slug);
+    if (!published) return null;
+    const { row, config } = published;
+    const { health, publicIncidents, visible, windows, publicLabels } = this.projection(row, config, now, 'public');
     const components = visible.map(({ item, report }) => ({ ...report, label: item.label, group: item.group, description: item.description }));
     const incidents = publicIncidents.map(({ title, description, severity, state, startedAt, resolvedAt, updates, componentIds }) =>
       ({ title, description, severity, state, startedAt, resolvedAt, updates,
@@ -296,8 +337,9 @@ export class StatusPages {
     });
     const { title, description, logo, theme, layout, timezone } = config;
     const page = { title, description, logo, theme, layout, timezone, health, updatedAt: now, components, incidents, maintenance };
-    if (this.cache.size >= 20) this.cache.clear();
-    this.cache.set(slug, { expires: now + 30_000, page });
+    this.cache.delete(slug);
+    if (this.cache.size >= 20) this.cache.delete(this.cache.keys().next().value!);
+    this.cache.set(slug, { expires: now + HEALTH_TTL, page });
     return page;
   }
 }

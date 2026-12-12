@@ -42,6 +42,7 @@ export class Monitoring {
   }
   closeIncident(subject: string, now: number) {
     this.db.write('UPDATE incidents SET resolved = ? WHERE subject = ? AND resolved IS NULL', now, subject);
+    this.db.invalidateCleanup(now);
   }
   acknowledge(id: string, now: number): Incident {
     this.db.write('UPDATE incidents SET acknowledged = ? WHERE id = ? AND acknowledged IS NULL', now, id);
@@ -53,6 +54,10 @@ export class Monitoring {
   inMaintenance(subject: string, now: number) {
     return !!this.db.one(`SELECT 1 FROM maintenance WHERE starts <= ? AND ends > ?
       AND EXISTS (SELECT 1 FROM json_each(subjects) WHERE value = ?) LIMIT 1`, now, now, subject);
+  }
+  activeMaintenanceSubjects(now: number) {
+    return new Set(this.db.rows<{ subjects: string }>('SELECT subjects FROM maintenance WHERE starts <= ? AND ends > ?', now, now)
+      .flatMap(row => JSON.parse(row.subjects) as string[]));
   }
   private isMonitor(id: string) {
     const job = this.db.job(id);
@@ -69,9 +74,13 @@ export class Monitoring {
     if (this.db.value('SELECT COUNT(*) AS value FROM maintenance WHERE ends > ?', now) >= 20) invalid('Remove a maintenance window first');
     const id = crypto.randomUUID();
     this.db.write('INSERT INTO maintenance VALUES (?, ?, ?, ?, ?)', id, name, JSON.stringify(subjects), starts, ends);
+    this.db.invalidateCleanup(ends);
     return { id, name, subjects, starts, ends } satisfies MaintenanceWindow;
   }
-  cancelMaintenance(id: string) { this.db.write('DELETE FROM maintenance WHERE id = ?', id); }
+  cancelMaintenance(id: string) {
+    this.db.write('DELETE FROM maintenance WHERE id = ?', id);
+    this.db.invalidateCleanup();
+  }
 
   private heartbeat(id: string) { return this.db.one<HeartbeatRow>('SELECT * FROM heartbeats WHERE id = ?', id); }
   heartbeats() {
@@ -144,8 +153,11 @@ export class Monitoring {
   changeHeartbeat(id: string, action: 'rotate' | 'revoke' | 'delete', digest: string | null, now: number) {
     const row = this.heartbeat(id);
     if (!row) throw new ApiError(404, 'not_found', 'Heartbeat monitor not found');
-    if (action !== 'rotate') this.db.write(`UPDATE deliveries SET finished = ?, error = 'Heartbeat disabled'
-      WHERE lease IS NULL AND finished IS NULL AND run_id IN (SELECT id FROM runs WHERE job_id = ?)`, now, id);
+    if (action !== 'rotate') {
+      this.db.write(`UPDATE deliveries SET finished = ?, error = 'Heartbeat disabled'
+        WHERE lease IS NULL AND finished IS NULL AND run_id IN (SELECT id FROM runs WHERE job_id = ?)`, now, id);
+      this.db.invalidateCleanup(now);
+    }
     if (action === 'delete') this.db.write('DELETE FROM heartbeats WHERE id = ?', id);
     else if (action === 'revoke') this.db.write("UPDATE heartbeats SET token_digest = NULL, deadline = NULL, state = 'disabled' WHERE id = ?", id);
     else if (row.state === 'disabled') {
@@ -159,14 +171,15 @@ export class Monitoring {
     if (!validToken(token)) throw new ApiError(401, 'heartbeat_credentials', 'Invalid heartbeat credentials');
     return hash(token);
   }
-  canPing(id: string, digest: string, now: number) {
+  private pingTarget(id: string, digest: string, now: number) {
     const row = this.heartbeat(id);
     if (!row?.token_digest || row.token_digest !== digest) throw new ApiError(401, 'heartbeat_credentials', 'Invalid heartbeat credentials');
-    return row.state !== 'paused' && (row.last_ping === null || now - row.last_ping >= row.interval * minute / 2);
+    return row.state !== 'paused' && (row.last_ping === null || now - row.last_ping >= row.interval * minute / 2) ? row : undefined;
   }
+  canPing(id: string, digest: string, now: number) { return !!this.pingTarget(id, digest, now); }
   ping(id: string, digest: string, now: number) {
-    if (!this.canPing(id, digest, now)) return;
-    const row = this.heartbeat(id)!;
+    const row = this.pingTarget(id, digest, now);
+    if (!row) return;
     const missed = row.state !== 'overdue' && row.deadline !== null && row.deadline <= now;
     if (missed) this.heartbeatAlert(row, 'failure', now);
     if (missed || row.state === 'overdue') this.heartbeatAlert(row, 'recovery', now);
@@ -196,6 +209,7 @@ export class Monitoring {
     // Attach queued deliveries to a finished transition so existing delivery retention applies.
     this.db.write(`INSERT INTO runs (id, job_id, job_name, revision, source, scheduled, state, finished)
       VALUES (?, ?, ?, 0, ?, ?, 'heartbeat', ?)`, run, row.id, row.name, 'heartbeat-' + event, now, now);
+    this.db.invalidateCleanup(now);
     this.deliver(run, policy, event, row.name + (event === 'failure' ? ' missed its heartbeat deadline' : ' heartbeat recovered'), now);
   }
   deliver(run: string, policy: NotificationPolicy, event: NotificationPolicy['events'][number], message: string, now: number) {
