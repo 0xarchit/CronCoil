@@ -1,13 +1,12 @@
-import type { HeartbeatMonitor, Incident, Job, JobMonitor, MaintenanceWindow, MonitoringState, NotificationPolicy, StatusPage } from '../src/model';
+import type { HeartbeatEvent, HeartbeatMonitor, Incident, MaintenanceWindow, MonitoringState, NotificationPolicy } from '../src/model';
 import { hash, randomToken, validToken } from './crypto';
 import { type JobRow, Store } from './storage';
 import { ApiError, integer, invalid, object, string } from './validation';
 
 const minute = 60_000;
 export const objectId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-export const statusSlug = /^[A-Za-z0-9_-]{22}$/;
-const statusKey = 'publicStatusPage';
 type HeartbeatRow = Omit<HeartbeatMonitor, 'lastPing' | 'lastMissed' | 'lastRecovered'> & {
+  history: string; notification_policy: string | null;
   token_digest: string | null; last_ping: number | null; last_missed: number | null; last_recovered: number | null;
 };
 type WindowRow = Omit<MaintenanceWindow, 'subjects'> & { subjects: string };
@@ -17,49 +16,22 @@ export function monitorTags(tags: string[]) { return tags.some(tag => tag.toLowe
 export class Monitoring {
   constructor(private db: Store) {}
 
-  jobMonitors(): JobMonitor[] {
-    return this.db.rows<JobMonitor>(`SELECT m.id, m.job_id AS jobId, m.name FROM job_monitors m
-      JOIN jobs j ON j.id = m.job_id WHERE j.deleted = 0
-      UNION ALL SELECT j.id, j.id, j.name FROM jobs j WHERE j.deleted = 0
-      AND EXISTS (SELECT 1 FROM json_each(j.config, '$.tags') WHERE lower(value) = 'monitor')
-      ORDER BY name, id`);
-  }
-  addJobMonitor(input: Record<string, unknown>): JobMonitor {
-    const jobId = string(input.jobId, 'Job', 36, 36);
-    if (!this.db.job(jobId)) invalid('Choose an existing job');
-    const name = string(input.name, 'Monitor name', 100, 1).trim() || invalid('Enter a monitor name');
-    const id = crypto.randomUUID();
-    this.db.write('INSERT INTO job_monitors (id, job_id, name) VALUES (?, ?, ?)', id, jobId, name);
-    return { id, jobId, name };
-  }
   hasJobMonitor(jobId: string) {
     return !!this.db.one('SELECT 1 FROM job_monitors WHERE job_id = ? LIMIT 1', jobId);
   }
-  removeJobMonitor(id: string, now: number) {
-    const row = this.db.one<{ job_id: string }>('SELECT job_id FROM job_monitors WHERE id = ?', id);
-    if (!row) throw new ApiError(404, 'not_found', 'Job monitor not found');
-    this.db.write('DELETE FROM job_monitors WHERE id = ?', id);
-    if (!this.isMonitor(row.job_id)) this.closeIncident(row.job_id, now);
-    return { ok: true };
-  }
-  private statusJob(id: string) {
-    const monitor = this.db.one<{ job_id: string }>('SELECT job_id FROM job_monitors WHERE id = ?', id);
-    if (monitor) return this.db.job(monitor.job_id);
-    const job = this.db.job(id);
-    return job;
-  }
-
   state(now: number): MonitoringState {
     const open = this.db.rows<Incident>('SELECT * FROM incidents WHERE resolved IS NULL ORDER BY opened DESC LIMIT 50');
     const resolved = open.length < 50 ? this.db.rows<Incident>(
       'SELECT * FROM incidents WHERE resolved IS NOT NULL ORDER BY resolved DESC LIMIT ?', 50 - open.length) : [];
     return {
       incidents: [...open, ...resolved],
-      maintenance: this.db.rows<WindowRow>('SELECT * FROM maintenance WHERE ends > ? ORDER BY starts, id', now)
-        .map(row => ({ ...row, subjects: JSON.parse(row.subjects) as string[] })),
-      heartbeats: this.db.rows<HeartbeatRow>('SELECT * FROM heartbeats ORDER BY name, id').map(row => this.heartbeatView(row)),
-      statusPage: this.db.get<StatusPage | null>(statusKey, null),
+      maintenance: this.maintenanceWindows(now),
+      heartbeats: this.heartbeats(),
     };
+  }
+  maintenanceWindows(now: number) {
+    return this.db.rows<WindowRow>('SELECT * FROM maintenance WHERE ends > ? ORDER BY starts, id', now)
+      .map(row => ({ ...row, subjects: JSON.parse(row.subjects) as string[] }));
   }
   incident(subject: string, name: string, failures: number, previous: number, now: number) {
     if (failures >= 2) {
@@ -84,7 +56,7 @@ export class Monitoring {
   }
   private isMonitor(id: string) {
     const job = this.db.job(id);
-    return job ? monitorTags(this.db.config(job).tags) || this.hasJobMonitor(id) : !!this.heartbeat(id);
+    return !!job || !!this.heartbeat(id);
   }
   scheduleMaintenance(input: Record<string, unknown>, now: number) {
     const name = string(input.name, 'Name', 100, 1);
@@ -102,18 +74,70 @@ export class Monitoring {
   cancelMaintenance(id: string) { this.db.write('DELETE FROM maintenance WHERE id = ?', id); }
 
   private heartbeat(id: string) { return this.db.one<HeartbeatRow>('SELECT * FROM heartbeats WHERE id = ?', id); }
+  heartbeats() {
+    return this.db.rows<HeartbeatRow>('SELECT * FROM heartbeats ORDER BY name, id').map(row => this.heartbeatView(row));
+  }
+  getHeartbeat(id: string) {
+    const row = this.heartbeat(id);
+    return row ? this.heartbeatView(row) : null;
+  }
+  heartbeatDetails(id: string) {
+    const row = this.heartbeat(id);
+    if (!row) throw new ApiError(404, 'not_found', 'Heartbeat monitor not found');
+    return { monitor: this.heartbeatView(row), history: this.history(row) };
+  }
+  private history(row: HeartbeatRow, event?: HeartbeatEvent['event'], at?: number): HeartbeatEvent[] {
+    const history = JSON.parse(row.history) as HeartbeatEvent[];
+    return event && at !== undefined ? [{ event, at }, ...history].slice(0, 40) : history;
+  }
+  private heartbeatPolicy(input: Record<string, unknown>, previous: string | null = null) {
+    if (input.notificationMode === undefined) return previous;
+    const mode = input.notificationMode;
+    if (mode === 'default') return null;
+    if (mode === 'off') return JSON.stringify({ mode, notificationIds: [] });
+    if (mode !== 'custom' || !Array.isArray(input.notificationIds) || input.notificationIds.length > 8) invalid('Choose up to eight notification destinations');
+    const notificationIds = [...new Set(input.notificationIds.map(id => string(id, 'Notification ID', 36, 36)))];
+    if (!notificationIds.every(id => this.db.one('SELECT 1 FROM notifications WHERE id = ?', id))) invalid('Choose existing notification destinations');
+    return JSON.stringify({ mode, notificationIds });
+  }
+  editHeartbeat(id: string, input: Record<string, unknown>, now: number) {
+    const row = this.heartbeat(id);
+    if (!row) throw new ApiError(404, 'not_found', 'Heartbeat monitor not found');
+    const name = string(input.name, 'Name', 100, 1).trim() || invalid('Enter a monitor name');
+    const interval = integer(input.interval, 'Interval minutes', 5, 1440);
+    const grace = integer(input.grace, 'Grace minutes', 0, interval);
+    const deadline = row.deadline === null || row.interval === interval && row.grace === grace
+      ? row.deadline : (row.last_ping ?? now) + (interval + grace) * minute;
+    const state = row.state === 'overdue' && deadline !== null && deadline > now ? row.last_ping === null ? 'waiting' : 'healthy' : row.state;
+    this.db.write('UPDATE heartbeats SET name = ?, interval = ?, grace = ?, deadline = ?, state = ?, notification_policy = ? WHERE id = ?',
+      name, interval, grace, deadline, state, this.heartbeatPolicy(input, row.notification_policy), id);
+    return this.heartbeatView(this.heartbeat(id)!);
+  }
+  pauseHeartbeat(id: string, paused: boolean, now: number) {
+    const row = this.heartbeat(id);
+    if (!row) throw new ApiError(404, 'not_found', 'Heartbeat monitor not found');
+    if (row.state === 'disabled') invalid('Generate a new token before resuming this monitor');
+    if (paused && row.state !== 'paused' || !paused && row.state === 'paused') {
+      this.db.write('UPDATE heartbeats SET state = ?, deadline = ?, last_ping = ?, history = ? WHERE id = ?',
+        paused ? 'paused' : 'waiting', paused ? null : now + (row.interval + row.grace) * minute, paused ? row.last_ping : null,
+        JSON.stringify(this.history(row, paused ? 'paused' : 'resumed', now)), id);
+    }
+    return this.heartbeatView(this.heartbeat(id)!);
+  }
   private heartbeatView(row: HeartbeatRow): HeartbeatMonitor {
     const { id, name, interval, grace, last_ping: lastPing, deadline, state, last_missed: lastMissed, last_recovered: lastRecovered } = row;
-    return { id, name, interval, grace, lastPing, deadline, state, lastMissed, lastRecovered };
+    const policy = row.notification_policy ? JSON.parse(row.notification_policy) as { mode: 'off' | 'custom'; notificationIds: string[] } : null;
+    return { id, name, interval, grace, lastPing, deadline, state, lastMissed, lastRecovered,
+      notificationMode: policy?.mode ?? 'default', notificationIds: policy?.notificationIds ?? [] };
   }
   createHeartbeat(input: Record<string, unknown>, digest: string, now: number, own: string) {
     if (this.db.value('SELECT COUNT(*) AS value FROM heartbeats') >= 20) invalid('Remove a heartbeat monitor first');
     const id = crypto.randomUUID();
-    const name = string(input.name, 'Name', 100, 1);
+    const name = string(input.name, 'Name', 100, 1).trim() || invalid('Enter a monitor name');
     const interval = integer(input.interval, 'Interval minutes', 5, 1440);
     const grace = integer(input.grace, 'Grace minutes', 0, interval);
-    this.db.write(`INSERT INTO heartbeats (id, name, interval, grace, token_digest, deadline, state)
-      VALUES (?, ?, ?, ?, ?, ?, 'waiting')`, id, name, interval, grace, digest, now + (interval + grace) * minute);
+    this.db.write(`INSERT INTO heartbeats (id, name, interval, grace, token_digest, deadline, state, notification_policy)
+      VALUES (?, ?, ?, ?, ?, ?, 'waiting', ?)`, id, name, interval, grace, digest, now + (interval + grace) * minute, this.heartbeatPolicy(input));
     if (this.db.get('hostname', '') !== own) this.db.set('hostname', own);
     return this.heartbeatView(this.heartbeat(id)!);
   }
@@ -138,7 +162,7 @@ export class Monitoring {
   canPing(id: string, digest: string, now: number) {
     const row = this.heartbeat(id);
     if (!row?.token_digest || row.token_digest !== digest) throw new ApiError(401, 'heartbeat_credentials', 'Invalid heartbeat credentials');
-    return row.last_ping === null || now - row.last_ping >= row.interval * minute / 2;
+    return row.state !== 'paused' && (row.last_ping === null || now - row.last_ping >= row.interval * minute / 2);
   }
   ping(id: string, digest: string, now: number) {
     if (!this.canPing(id, digest, now)) return;
@@ -147,20 +171,26 @@ export class Monitoring {
     if (missed) this.heartbeatAlert(row, 'failure', now);
     if (missed || row.state === 'overdue') this.heartbeatAlert(row, 'recovery', now);
     this.db.write(`UPDATE heartbeats SET last_ping = ?, deadline = ?, state = 'healthy',
-      last_missed = ?, last_recovered = ? WHERE id = ?`, now, now + (row.interval + row.grace) * minute,
-      missed ? row.deadline : row.last_missed, missed || row.state === 'overdue' ? now : row.last_recovered, id);
+      last_missed = ?, last_recovered = ?, history = ? WHERE id = ?`, now, now + (row.interval + row.grace) * minute,
+      missed ? row.deadline : row.last_missed, missed || row.state === 'overdue' ? now : row.last_recovered,
+      JSON.stringify(this.history(row, missed || row.state === 'overdue' ? 'recovered' : 'received', now)), id);
   }
   heartbeatDue() {
     return this.db.one<{ at: number | null }>("SELECT MIN(deadline) AS at FROM heartbeats WHERE state IN ('waiting', 'healthy')")?.at ?? Infinity;
   }
   expireHeartbeats(now: number) {
     for (const row of this.db.rows<HeartbeatRow>("SELECT * FROM heartbeats WHERE state IN ('waiting', 'healthy') AND deadline <= ? LIMIT 20", now)) {
-      this.db.write("UPDATE heartbeats SET state = 'overdue', last_missed = deadline WHERE id = ?", row.id);
+      this.db.write("UPDATE heartbeats SET state = 'overdue', last_missed = deadline, history = ? WHERE id = ?",
+        JSON.stringify(this.history(row, 'missed', row.deadline ?? now)), row.id);
       this.heartbeatAlert(row, 'failure', now);
     }
   }
   private heartbeatAlert(row: HeartbeatRow, event: 'failure' | 'recovery', now: number) {
-    const policy = this.db.notificationDefaults();
+    const custom = row.notification_policy ? JSON.parse(row.notification_policy) as { mode: 'off' | 'custom'; notificationIds: string[] } : null;
+    if (custom?.mode === 'off') return;
+    const defaults = this.db.notificationDefaults();
+    const policy: NotificationPolicy = custom ? { ...defaults, events: ['failure', 'recovery'],
+      notificationIds: custom.notificationIds.filter(id => !!this.db.one('SELECT 1 FROM notifications WHERE id = ?', id)) } : defaults;
     if (!policy.notificationIds.length || !policy.events.includes(event) || this.inMaintenance(row.id, now)) return;
     const run = crypto.randomUUID();
     // Attach queued deliveries to a finished transition so existing delivery retention applies.
@@ -173,52 +203,5 @@ export class Monitoring {
       this.db.write('INSERT OR IGNORE INTO deliveries (id, run_id, target, event, message, due) VALUES (?, ?, ?, ?, ?, ?)',
         run + ':' + target + ':' + event, run, target, event, message, now);
     }
-  }
-
-  saveStatus(input: Record<string, unknown>, rotate: boolean) {
-    if (input.enabled === false) { this.db.set(statusKey, null); return null; }
-    if (!Array.isArray(input.entries) || !input.entries.length || input.entries.length > 20) invalid('Choose 1–20 monitors');
-    const used = new Set<string>();
-    const entries = input.entries.map(value => {
-      const entry = object(value);
-      const id = string(entry.id, 'Monitor', 36, 36);
-      if (used.has(id) || (!this.statusJob(id) && !this.heartbeat(id))) invalid('Choose distinct existing monitors');
-      used.add(id);
-      return { id, label: string(entry.label, 'Public display name', 100, 1) };
-    });
-    const previous = this.db.get<StatusPage | null>(statusKey, null);
-    const slug = !rotate && previous ? previous.slug : randomToken().slice(0, 22);
-    const page = { slug, entries, title: string(input.title, 'Page title', 100, 1) };
-    this.db.set(statusKey, page);
-    return page;
-  }
-  publicStatus(slug: string, now: number) {
-    const page = this.db.get<StatusPage | null>(statusKey, null);
-    if (page?.slug !== slug) return null;
-    const { minInterval } = this.db.settings();
-    return { title: page.title, entries: page.entries.flatMap(({ id, label }) => {
-      const job = this.statusJob(id);
-      let state: string;
-      if (job) {
-        const config = this.db.config(job);
-        state = this.publicJobState(job, this.db.jobState(job, config.schedule, minInterval, now));
-      } else {
-        const heartbeat = this.heartbeat(id);
-        if (!heartbeat) return [];
-        state = this.publicHeartbeatState(heartbeat, now);
-      }
-      return [{ label, state: this.inMaintenance(job?.id ?? id, now) ? 'Maintenance' : state }];
-    }) };
-  }
-  private publicHeartbeatState(row: HeartbeatRow, now: number) {
-    if (row.state === 'disabled') return 'Paused';
-    if (row.state === 'overdue' || (row.deadline !== null && row.deadline <= now)) return 'Disrupted';
-    return row.state === 'healthy' ? 'Operational' : 'Awaiting first check';
-  }
-  private publicJobState(job: JobRow, scheduleState: Job['state']) {
-    if (scheduleState === 'paused' || scheduleState === 'completed') return 'Paused';
-    if (scheduleState === 'blocked' || scheduleState === 'expired') return 'Monitoring inactive';
-    if (job.last === 'success') return 'Operational';
-    return job.last ? job.failures >= 2 ? 'Disrupted' : 'Investigating' : 'Awaiting first check';
   }
 }

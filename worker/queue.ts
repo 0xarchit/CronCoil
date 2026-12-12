@@ -185,7 +185,7 @@ export class Queue {
     this.db.write("UPDATE attempts SET readiness = 'not_ready' WHERE run_id = ? AND attempt = ? AND readiness = 'retrying'",
       run.id, run.attempt - 1);
   }
-  private finishRun(run: RunRow, result: Result, now: number, config?: RequestConfig) {
+  private finishRun(run: RunRow, result: Result, now: number, config?: RequestConfig, responseMs: number | null = null) {
     const job = this.db.job(run.job_id);
     const current = job && job.execution_revision === run.revision;
     const jobConfig = job && this.db.config(job);
@@ -197,7 +197,7 @@ export class Queue {
       }
     }
     this.db.write('DELETE FROM pending WHERE run_id = ?', run.id);
-    this.db.write('UPDATE runs SET state = ?, finished = ? WHERE id = ?', result.outcome, now, run.id);
+    this.db.write('UPDATE runs SET state = ?, finished = ?, response_ms = ? WHERE id = ?', result.outcome, now, responseMs, run.id);
     if (!current || !jobConfig || result.outcome === 'cancelled') return false;
     const failures = result.outcome === 'success' ? 0 : job.failures + 1;
     const complete = Number(run.source === 'scheduled' && jobConfig.schedule.kind.type === 'once');
@@ -231,13 +231,13 @@ export class Queue {
   private finishAttempt(run: RunRow, lease: string, result: Result, now: number, config?: RequestConfig) {
     const pending = this.db.one<{ lease: string; lease_until: number }>('SELECT lease, lease_until FROM pending WHERE run_id = ?', run.id);
     if (pending?.lease !== lease) return;
-    const retrying = this.finishRun(run, result, now, config);
     const saved = this.db.one<{ started: number }>('SELECT started FROM attempts WHERE run_id = ? AND attempt = ?', run.id, run.attempt);
+    const started = saved?.started ?? pending.lease_until - LEASE_MS;
+    const retrying = this.finishRun(run, result, now, config, result.status === null ? null : Math.max(0, now - started));
     if (this.db.settings().saveWriteMode && (result.outcome === 'success' || result.outcome === 'cancelled')) {
       if (saved) this.db.write('DELETE FROM attempts WHERE run_id = ? AND attempt = ?', run.id, run.attempt);
       return;
     }
-    const started = saved?.started ?? pending.lease_until - LEASE_MS;
     const readiness = !config?.wake ? null : result.outcome === 'success' ? 'ready' : retrying ? 'retrying' : 'not_ready';
     const first = readiness === 'ready' ? this.db.one<{ started: number | null }>(
       'SELECT MIN(started) AS started FROM attempts WHERE run_id = ?', run.id)?.started : null;

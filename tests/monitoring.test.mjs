@@ -65,8 +65,8 @@ test('confirmed incidents follow final runs, preserve acknowledgement, and respe
   assert.equal((await api(path + '/runs?trend=30d')).result.buckets.length, 30);
   assert.equal((await api('analytics?range=24h')).result.activity.length, 24);
   assert.equal((await api(path + '/runs?trend=bogus')).status, 400);
-  const page = await api('status-page', 'PUT', { enabled: true, title: '<Service>', entries: [{ id: job.id, label: '<Checkout> & API' }] });
-  assert.equal(page.status, 200);
+  const page = await api('status-pages', 'POST', { published: true, title: '<Service>', components: [{ sourceId: job.id, sourceType: 'job', label: '<Checkout> & API' }] });
+  assert.equal(page.status, 201);
   const publicPath = slug => origin + '/status/' + slug;
   let published = await mf.dispatchFetch(publicPath(page.result.slug));
   assert.match(published.headers.get('cache-control'), /max-age=30/);
@@ -78,10 +78,10 @@ test('confirmed incidents follow final runs, preserve acknowledgement, and respe
   const head = await mf.dispatchFetch(publicPath(page.result.slug), { method: 'HEAD' });
   assert.equal(head.status, 200);
   assert.equal(await head.text(), '');
-  const rotated = await api('status-page', 'PUT', { ...page.result, rotate: true });
+  const rotated = await api('status-pages/' + page.result.id, 'PUT', { ...page.result, slug: 'new-service' });
   assert.notEqual(rotated.result.slug, page.result.slug);
   assert.equal((await mf.dispatchFetch(publicPath(page.result.slug))).status, 404);
-  assert.equal((await api('status-page', 'PUT', { enabled: false })).status, 200);
+  assert.equal((await api('status-pages/' + page.result.id, 'PUT', { ...rotated.result, published: false })).status, 200);
   assert.equal((await mf.dispatchFetch(publicPath(rotated.result.slug))).status, 404);
   assert.equal((await api('maintenance/' + maintenance.result.id, 'DELETE')).status, 200);
 
@@ -100,7 +100,7 @@ test('confirmed incidents follow final runs, preserve acknowledgement, and respe
   assert.equal((await api('logs?method=GET')).result.rows.length, 0, 'Save Write Mode skips successful detailed logs');
 });
 
-test('a blocked HTTP monitor stops showing its last success as operational on the public page', async t => {
+test('a public page distinguishes manual-only results from blocked scheduling', async t => {
   const mf = await runtime({ onFetch: () => new Response(null, { status: 204 }) });
   t.after(() => mf.dispose());
   const api = await login(mf);
@@ -116,18 +116,21 @@ test('a blocked HTTP monitor stops showing its last success as operational on th
   const path = 'jobs/' + monitor.id;
   assert.equal((await api(path + '/run', 'POST')).status, 202);
   await eventually(async () => (await api(path)).result.last === 'success');
-  const page = await api('status-page', 'PUT', {
-    enabled: true, title: 'Public service', entries: [{ id: monitor.id, label: 'Service' }],
+  const page = await api('status-pages', 'POST', {
+    published: true, title: 'Public service', components: [{ sourceId: monitor.id, sourceType: 'job', label: 'Service' }],
   });
-  assert.equal(page.status, 200);
+  assert.equal(page.status, 201);
   const render = async () => (await mf.dispatchFetch(origin + '/status/' + page.result.slug)).text();
-  assert.match(await render(), /Operational/);
+  assert.match(await render(), /No recent scheduled results/);
   assert.equal((await api('settings', 'PUT', { ...preferences, minInterval: 10 })).status, 200);
   assert.equal((await api(path)).result.state, 'blocked');
-  assert.match(await render(), /Monitoring inactive/);
+  await api('status-pages/' + page.result.id, 'PUT', page.result);
+  assert.match(await render(), /Schedule blocked/);
   assert.doesNotMatch(await render(), /Operational/);
   assert.equal((await api('settings', 'PUT', preferences)).status, 200);
-  assert.match(await render(), /Operational/);
+  const current = (await api('status-pages/' + page.result.id)).result;
+  await api('status-pages/' + page.result.id, 'PUT', current);
+  assert.match(await render(), /No recent scheduled results/);
 });
 
 test('heartbeat deadlines survive restart and duplicate or revoked pings do not advance them', async t => {
@@ -181,4 +184,120 @@ test('heartbeat deadlines survive restart and duplicate or revoked pings do not 
   assert.equal((await api('heartbeats/' + id + '/revoke', 'POST')).status, 200);
   assert.equal((await ping(rotated.result.token)).status, 401);
   assert.equal((await operationState(api)).heartbeats[0].deadline, null);
+});
+
+test('status pages share sources, isolate public settings and incidents, and hide unpublished pages', async t => {
+  let requests = 0;
+  const mf = await runtime({ onFetch: () => { requests++; return new Response(null, { status: 204 }); } });
+  t.after(() => mf.dispose());
+  const api = await login(mf);
+  await configureAlerts(api);
+  const { result: job } = await api('jobs', 'POST', {
+    name: 'Private service', enabled: false, schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 60 } },
+    request: { url: 'https://' + receiver + '/private?ignored=credentials', auth: { type: 'bearer', token: 'private-fixture' } },
+  });
+  const created = await api('heartbeats', 'POST', { name: 'Private external task', interval: 5, grace: 2, notificationMode: 'off' });
+  assert.equal(created.status, 201);
+  const heartbeat = created.result.monitor;
+  const ping = () => mf.dispatchFetch(origin + '/api/v1/heartbeat/' + heartbeat.id, {
+    method: 'POST', headers: { authorization: 'Bearer ' + created.result.token },
+  });
+  assert.equal((await ping()).status, 204);
+  assert.equal((await api('heartbeats/' + heartbeat.id)).result.history[0].event, 'received');
+  assert.equal((await api('heartbeats/' + heartbeat.id + '/pause', 'POST')).result.state, 'paused');
+  assert.equal((await ping()).status, 204);
+  assert.equal((await api('heartbeats/' + heartbeat.id)).result.monitor.state, 'paused');
+  assert.equal((await api('heartbeats/' + heartbeat.id + '/resume', 'POST')).result.state, 'waiting');
+  assert.equal((await ping()).status, 204);
+  const publicPage = slug => mf.dispatchFetch(origin + '/status/' + slug);
+  const first = await api('status-pages', 'POST', {
+    title: 'Contest Sync', slug: 'contest', published: true, groups: ['Workers'],
+    components: [
+      { sourceType: 'heartbeat', sourceId: heartbeat.id, label: 'External runner', group: 'Workers' },
+      { sourceType: 'job', sourceId: job.id, label: 'Web server' },
+    ],
+  });
+  assert.equal(first.status, 201);
+  const second = await api('status-pages', 'POST', {
+    title: 'Personal infrastructure', slug: 'personal',
+    components: [{ sourceType: 'heartbeat', sourceId: heartbeat.id, label: 'Daily task' }],
+  });
+  assert.equal(second.status, 201);
+  assert.equal((await publicPage('personal')).status, 404);
+  assert.equal((await sessionClient(mf)('status-pages')).status, 401);
+  const secondUrl = 'status-pages/' + second.result.id;
+  assert.equal((await api(secondUrl, 'PUT', { ...second.result, published: true })).status, 200);
+  assert.equal((await api(secondUrl, 'PUT', second.result)).status, 409);
+  const affected = first.result.components[0].id;
+  const incidentUrl = 'status-pages/' + first.result.id + '/incidents';
+  const incident = await api(incidentUrl, 'POST', {
+    title: 'Runner outage', description: 'Public notes', severity: 'major', componentIds: [affected], message: 'Initial report',
+  });
+  assert.equal(incident.status, 201);
+  assert.equal(incident.result.health, 'Partial Outage');
+  let markup = await (await publicPage('contest')).text();
+  assert.match(markup, /Runner outage|Initial report/);
+  const otherMarkup = await (await publicPage('personal')).text();
+  assert.match(otherMarkup, /Daily task/);
+  assert.doesNotMatch(otherMarkup, /Runner outage|External runner/);
+  for (const privateText of [job.id, heartbeat.id, 'Private service', 'Private external task', receiver, 'private-fixture', created.result.token]) {
+    assert.ok(!markup.includes(privateText));
+  }
+  const resolved = await api(incidentUrl, 'PUT', {
+    ...incident.result.incidents[0], state: 'resolved', message: 'Recovered',
+  });
+  assert.equal(resolved.status, 200);
+  markup = await (await publicPage('contest')).text();
+  assert.match(markup, /Incident history/);
+  assert.match(markup, /Recovered/);
+  assert.equal((await api('status-pages/' + first.result.id, 'DELETE')).status, 200);
+  assert.equal((await publicPage('contest')).status, 404);
+  assert.equal((await publicPage('personal')).status, 200);
+  assert.equal((await api('jobs')).result.length, 1);
+  assert.equal((await api('heartbeats')).result.length, 1);
+  assert.equal(requests, 0);
+});
+
+test('migrating a singleton status page preserves its public URL and resolves legacy aliases', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'status-migration-'));
+  let mf = await runtime({ persist });
+  t.after(() => mf?.dispose());
+  let api = await login(mf);
+  await configureAlerts(api);
+  const { result: job } = await api('jobs', 'POST', {
+    name: 'Private legacy job', enabled: false, schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 5 } },
+    request: { url: 'https://' + receiver },
+  });
+  await mf.dispose();
+  mf = undefined;
+  const dbDir = resolve(persist, 'do', '-Scheduler');
+  const sqlite = (await readdir(dbDir)).find(file => /^[a-f0-9]{64}\.sqlite$/.test(file));
+  const db = new DatabaseSync(resolve(dbDir, sqlite));
+  const alias = '12345678-0000-4000-8000-000000000001';
+  const slug = 'old-link-0000000000000';
+  try {
+    db.exec(`DROP TABLE status_incidents; DROP TABLE status_pages; DROP INDEX status_runs_source; ALTER TABLE runs DROP COLUMN response_ms;
+      ALTER TABLE heartbeats DROP COLUMN history; ALTER TABLE heartbeats DROP COLUMN notification_policy;
+      DELETE FROM migrations WHERE version = (SELECT MAX(version) FROM migrations)`);
+    db.prepare('INSERT INTO job_monitors VALUES (?, ?, ?)').run(alias, job.id, 'Private alias');
+    db.prepare('INSERT INTO settings VALUES (?, ?)').run('publicStatusPage', JSON.stringify({
+      slug, title: 'Legacy public service', entries: [{ id: alias, label: 'Public check' }],
+    }));
+    const finished = Date.now() - 20_000;
+    db.prepare('UPDATE jobs SET enabled = 1, next = ?, last = ? WHERE id = ?').run(Date.now() + 240_000, 'success', job.id);
+    db.prepare(`INSERT INTO runs (id, job_id, job_name, revision, source, scheduled, state, finished)
+      VALUES (?, ?, ?, ?, 'scheduled', ?, 'success', ?)`).run(crypto.randomUUID(), job.id, job.name, job.revision, finished - 50, finished);
+  } finally { db.close(); }
+  mf = await runtime({ persist });
+  api = await login(mf);
+  const [migrated] = (await api('status-pages')).result;
+  assert.equal(migrated.slug, slug);
+  assert.equal((await api('status-pages/' + migrated.id)).result.components[0].sourceId, job.id);
+  const response = await mf.dispatchFetch(origin + '/status/' + slug);
+  assert.equal(response.status, 200);
+  const markup = await response.text();
+  assert.match(markup, /Legacy public service/);
+  assert.match(markup, /Public check/);
+  assert.match(markup, /100\.00% of sampled checks passed/);
+  assert.doesNotMatch(markup, /Private legacy job|Private alias/);
 });

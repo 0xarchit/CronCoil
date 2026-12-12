@@ -78,6 +78,15 @@ const migrations = [
    CREATE INDEX heartbeats_due ON heartbeats(deadline) WHERE state IN ('waiting', 'healthy');`,
   `CREATE TABLE job_monitors (id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id), name TEXT NOT NULL);
    CREATE INDEX job_monitors_job ON job_monitors(job_id);`,
+  `CREATE TABLE status_pages (id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, revision INTEGER NOT NULL, updated INTEGER NOT NULL, config TEXT NOT NULL);
+   CREATE TABLE status_incidents (id TEXT PRIMARY KEY, page_id TEXT NOT NULL REFERENCES status_pages(id) ON DELETE CASCADE,
+     started INTEGER NOT NULL, resolved INTEGER, config TEXT NOT NULL);
+   CREATE INDEX status_incidents_page ON status_incidents(page_id, started DESC);
+   CREATE INDEX status_incidents_active ON status_incidents(page_id, resolved, started DESC);
+   CREATE INDEX status_runs_source ON runs(job_id, finished DESC) WHERE source = 'scheduled' AND finished IS NOT NULL;
+   ALTER TABLE runs ADD COLUMN response_ms INTEGER;
+   ALTER TABLE heartbeats ADD COLUMN history TEXT NOT NULL DEFAULT '[]';
+   ALTER TABLE heartbeats ADD COLUMN notification_policy TEXT;`,
 ];
 export type JobRow = {
   id: string; name: string; config: string; method: string; origin: string; has_auth: number;

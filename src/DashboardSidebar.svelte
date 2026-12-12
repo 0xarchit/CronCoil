@@ -1,6 +1,6 @@
 <script lang="ts">
   import { tick } from 'svelte';
-  import { Activity, CalendarClock, Clock3, Gauge, List, LogOut, Menu, Moon, Settings, Siren, Sun, X } from '@lucide/svelte';
+  import { Activity, CalendarClock, Clock3, Earth, Gauge, List, LogOut, Menu, Moon, Settings, Siren, Sun, X } from '@lucide/svelte';
 
   let { route, timezone, release, dark, mobileOpen = $bindable(), toggleTheme, signOut }: {
     route: string; timezone: string; release?: string; dark: boolean;
@@ -19,9 +19,10 @@
 
   const sections = [
     { label: 'Overview', href: '/', icon: Gauge },
-    { label: 'Monitors', href: '/monitors', icon: Activity },
     { label: 'Operations', href: '/operations', icon: Siren },
     { label: 'Jobs', href: '/jobs', icon: CalendarClock },
+    { label: 'Heartbeat Monitors', href: '/heartbeats', icon: Activity },
+    { label: 'Status Pages', href: '/status-pages', icon: Earth },
     { label: 'Logs', href: '/logs', icon: List },
     { label: 'Settings', href: '/settings', icon: Settings },
   ];

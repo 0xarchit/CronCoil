@@ -5,7 +5,8 @@ import { decrypt, encrypt, hash, randomToken } from './crypto';
 import { nextSchedule, scheduleInfo } from './engine';
 import type { Env } from './env';
 import { notify } from './http';
-import { Monitoring, monitorTags, objectId, statusSlug } from './monitoring';
+import { Monitoring, monitorTags, objectId } from './monitoring';
+import { publicSlug, StatusPages } from './status-pages';
 import { boundedBody, destination } from './outbound';
 import { Queue } from './queue';
 import { DAY, Store, utcDay, type JobRow } from './storage';
@@ -29,6 +30,7 @@ export class Scheduler extends DurableObject<Env> {
   private queue: Queue;
   private auth: Auth;
   private monitoring: Monitoring;
+  private statusPages: StatusPages;
   private analyticsCache = new Map<string, { history: AnalyticsHistory; at: number }>();
   private historyRefreshAt = 0;
 
@@ -36,10 +38,13 @@ export class Scheduler extends DurableObject<Env> {
     super(ctx, env);
     this.db = new Store(ctx.storage);
     this.monitoring = new Monitoring(this.db);
+    this.statusPages = new StatusPages(this.db, this.monitoring);
     this.queue = new Queue(this.db, env, this.monitoring);
     this.auth = new Auth(this.db, env);
     ctx.blockConcurrencyWhile(async () => {
-      if (this.db.migrate()) await this.queue.change(() => this.queue.reconcileIntervals(Date.now()));
+      const migrated = this.db.migrate();
+      this.db.storage.transactionSync(() => this.statusPages.migrateLegacy(Date.now()));
+      if (migrated) await this.queue.change(() => this.queue.reconcileIntervals(Date.now()));
     });
   }
   alarm() { return this.queue.alarm(); }
@@ -277,8 +282,9 @@ export class Scheduler extends DurableObject<Env> {
     const now = Date.now();
     const method = req.method;
     const statusRoute = /^\/status\/([^/]+)$/.exec(url.pathname);
-    if (statusRoute && statusSlug.test(statusRoute[1]) && (method === 'GET' || method === 'HEAD')) {
-      const page = this.monitoring.publicStatus(statusRoute[1], now) ?? notFound();
+    if (statusRoute && publicSlug.test(statusRoute[1]) && (method === 'GET' || method === 'HEAD')) {
+      const slug = statusRoute[1];
+      const page = this.statusPages.publicView(slug, now) ?? notFound();
       return json(page);
     }
     const pingRoute = /^\/api\/v1\/heartbeat\/([^/]+)$/.exec(url.pathname);
@@ -300,13 +306,24 @@ export class Scheduler extends DurableObject<Env> {
     const session = await this.auth.session(req, mutation);
     if (route.length > 3) notFound();
     if (resource === 'monitoring' && !id && method === 'GET') return json(this.monitoring.state(now));
-    if (resource === 'job-monitors' && !action) {
-      if (!id && method === 'GET') return json(this.monitoring.jobMonitors());
-      if (!id && method === 'POST') {
+    if (resource === 'status-pages') {
+      if (!id && method === 'GET') return json(this.statusPages.list(now));
+      if (!id && method === 'POST' || id && !action && method === 'PUT') {
         const input = await body(req);
-        return json(this.db.storage.transactionSync(() => this.monitoring.addJobMonitor(input)), 201);
+        const pageId = this.db.storage.transactionSync(() => this.statusPages.save(input, now, id));
+        return json(this.statusPages.detail(pageId, now), id ? 200 : 201);
       }
-      if (id && method === 'DELETE') return json(this.db.storage.transactionSync(() => this.monitoring.removeJobMonitor(id, now)));
+      if (id && !action && method === 'GET') return json(this.statusPages.detail(id, now));
+      if (id && !action && method === 'DELETE') {
+        this.db.storage.transactionSync(() => this.statusPages.remove(id));
+        return json({ ok: true });
+      }
+      if (id && action === 'incidents' && (method === 'POST' || method === 'PUT')) {
+        const input = await body(req);
+        this.db.storage.transactionSync(() => this.statusPages.saveIncident(id, input, now, method === 'PUT'));
+        return json(this.statusPages.detail(id, now), method === 'POST' ? 201 : 200);
+      }
+      notFound();
     }
     if (resource === 'incidents' && id && action === 'acknowledge' && method === 'POST') {
       return json(this.db.storage.transactionSync(() => this.monitoring.acknowledge(id, now)));
@@ -323,6 +340,15 @@ export class Scheduler extends DurableObject<Env> {
       notFound();
     }
     if (resource === 'heartbeats') {
+      if (!id && method === 'GET') return json(this.monitoring.heartbeats());
+      if (id && !action && method === 'GET') return json(this.monitoring.heartbeatDetails(id));
+      if (id && !action && method === 'PUT') {
+        const input = await body(req);
+        return json(await this.queue.change(() => this.monitoring.editHeartbeat(id, input, now)));
+      }
+      if (id && (action === 'pause' || action === 'resume') && method === 'POST') {
+        return json(await this.queue.change(() => this.monitoring.pauseHeartbeat(id, action === 'pause', now)));
+      }
       if (!id && method === 'POST') {
         const input = await body(req);
         const token = randomToken();
@@ -340,10 +366,6 @@ export class Scheduler extends DurableObject<Env> {
         return json(await this.queue.change(() => this.monitoring.changeHeartbeat(id, method === 'DELETE' ? 'delete' : 'revoke', null, now)));
       }
       notFound();
-    }
-    if (resource === 'status-page' && !id && method === 'PUT') {
-      const input = await body(req);
-      return json(this.db.storage.transactionSync(() => this.monitoring.saveStatus(input, input.rotate === true)));
     }
     if (resource === 'session' && !id && method === 'GET') {
       await this.queue.change(() => this.db.cleanup(now, this.db.settings().retention));

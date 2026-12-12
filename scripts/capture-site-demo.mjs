@@ -56,7 +56,7 @@ try {
   assert.ok(database);
   const db = new DatabaseSync(join(scheduler, database));
   try {
-    const insertRun = db.prepare('INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+    const insertRun = db.prepare('INSERT INTO runs (id, job_id, job_name, revision, source, scheduled, state, finished) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
     const insertAttempt = db.prepare(`INSERT INTO attempts
       (id, run_id, job_id, job_name, source, scheduled, started, finished, drift, duration, attempt, status, outcome, error)
       VALUES (?, ?, ?, ?, 'scheduled', ?, ?, ?, ?, ?, 1, ?, ?, ?)`);
@@ -104,10 +104,12 @@ try {
   assert.equal((await operations('maintenance', 'POST', {
     name: 'Checkout database maintenance', subjects: [jobs[1].id], starts: now - 10 * 60_000, ends: now + 30 * 60_000,
   })).status, 201);
-  const statusPage = await operations('status-page', 'PUT', { enabled: true, title: 'Storefront status', entries: [
-    { id: jobs[0].id, label: 'Public API' }, { id: jobs[1].id, label: 'Checkout' }, { id: heartbeat.result.monitor.id, label: 'Warehouse imports' },
+  const statusPage = await operations('status-pages', 'POST', { published: true, title: 'Storefront status', components: [
+    { sourceId: jobs[0].id, sourceType: 'job', label: 'Public API' },
+    { sourceId: jobs[1].id, sourceType: 'job', label: 'Checkout' },
+    { sourceId: heartbeat.result.monitor.id, sourceType: 'heartbeat', label: 'Warehouse imports' },
   ] });
-  assert.equal(statusPage.status, 200);
+  assert.equal(statusPage.status, 201);
   browser = await chromium.launch({ executablePath: process.env.CRONCOIL_CHROME, headless: true });
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, colorScheme: 'light', reducedMotion: 'reduce' });
   await page.goto(origin);
@@ -120,7 +122,6 @@ try {
 
   await page.goto(origin + '/operations');
   await page.getByRole('heading', { name: 'Incidents', exact: true }).waitFor();
-  await page.getByRole('strong').filter({ hasText: /^Warehouse import$/ }).waitFor();
   await page.screenshot({ path: join(directory, 'operations.png'), animations: 'disabled' });
 
   const publicPage = await browser.newPage({ viewport: { width: 900, height: 470 }, colorScheme: 'light' });

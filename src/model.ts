@@ -149,15 +149,44 @@ export interface HeartbeatMonitor {
   deadline: number | null;
   lastMissed: number | null;
   lastRecovered: number | null;
-  state: 'waiting' | 'healthy' | 'overdue' | 'disabled';
+  state: 'waiting' | 'healthy' | 'overdue' | 'disabled' | 'paused';
+  notificationMode?: NotificationMode;
+  notificationIds?: string[];
 }
-export interface JobMonitor { id: string; jobId: string; name: string }
+export interface HeartbeatEvent { at: number; event: 'received' | 'missed' | 'recovered' | 'paused' | 'resumed' }
 export interface StatusPage { slug: string; title: string; entries: { id: string; label: string }[] }
+export type PublicHealth = 'Operational' | 'Degraded Performance' | 'Partial Outage' | 'Major Outage' | 'Under Maintenance' | 'Unknown';
+export interface StatusComponent {
+  id: string; sourceId: string; sourceType: 'job' | 'heartbeat'; label: string; description: string;
+  group: string; visible: boolean; failureThreshold: number; recoveryThreshold: number;
+  successThreshold: number | null; latencyThreshold: number | null; latencyPercentile: 90 | 95;
+  staleMinutes: number | null;
+}
+export const incidentStates = ['investigating', 'identified', 'monitoring', 'resolved'] as const;
+export const incidentSeverities = ['minor', 'major', 'critical'] as const;
+export interface StatusIncident {
+  id: string; title: string; description: string; componentIds: string[];
+  severity: typeof incidentSeverities[number]; state: typeof incidentStates[number];
+  startedAt: number; resolvedAt: number | null;
+  updates: { at: number; state: typeof incidentStates[number]; message: string }[];
+}
+export interface StatusPageSettings {
+  title: string; slug: string; description: string; logo: string;
+  theme: 'system' | 'light' | 'dark'; published: boolean;
+  layout: 'expanded' | 'compact';
+  historyDays: 0 | 7 | 30; showLatency: boolean; timezone: string;
+}
+export interface StatusPageSummary extends StatusPageSettings {
+  id: string; revision: number; updatedAt: number; health: PublicHealth; componentCount: number;
+}
+export interface ManagedStatusPage extends StatusPageSummary {
+  components: StatusComponent[]; groups: string[]; incidents: StatusIncident[];
+  componentHealth: Record<string, PublicHealth>;
+}
 export interface MonitoringState {
   incidents: Incident[];
   maintenance: MaintenanceWindow[];
   heartbeats: HeartbeatMonitor[];
-  statusPage: StatusPage | null;
 }
 export interface Analytics {
   total: number;

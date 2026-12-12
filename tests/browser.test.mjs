@@ -62,10 +62,9 @@ test('dashboard operations, row actions and retained ranges work on desktop and 
     await page.getByRole('link', { name: 'Operations', exact: true }).click();
     await page.getByRole('heading', { name: 'Incidents' }).waitFor();
     assert.equal(await page.getByRole('heading', { name: 'Public status page' }).count(), 0);
-    await page.getByRole('link', { name: 'Monitors', exact: true }).click();
-    await page.locator('summary').filter({ hasText: 'Monitor settings' }).click();
-    await page.getByText('New heartbeat monitor', { exact: true }).click();
-    const heartbeatForm = page.getByRole('form', { name: 'New heartbeat monitor' });
+    await page.getByRole('link', { name: 'Heartbeat Monitors', exact: true }).click();
+    await page.getByRole('link', { name: 'Create heartbeat monitor' }).click();
+    const heartbeatForm = page.getByRole('form', { name: 'Heartbeat monitor settings' });
     await heartbeatForm.getByLabel('Monitor name').fill('Nightly import');
     await heartbeatForm.getByRole('button', { name: 'Create heartbeat' }).click();
     const credential = page.getByRole('region', { name: 'New heartbeat credentials' });
@@ -74,27 +73,14 @@ test('dashboard operations, row actions and retained ranges work on desktop and 
     const token = await credential.getByLabel('Heartbeat token').inputValue();
     assert.equal((await page.request.post(url, { headers: { authorization: 'Bearer ' + token } })).status(), 204);
     await credential.getByRole('button', { name: 'Done' }).click();
-    await credential.waitFor({ state: 'hidden' });
-    const publicForm = page.getByRole('form', { name: 'Public status page settings' });
-    await publicForm.getByRole('checkbox', { name: 'Nightly import' }).check();
-    await publicForm.getByLabel('Public display name').fill('Imports');
-    await publicForm.getByRole('button', { name: 'Enable status page' }).click();
-    const link = await page.getByRole('link', { name: 'Open public status' }).getAttribute('href');
-    const visitor = await browser.newPage({ viewport: { width: 390, height: 844 }, colorScheme: 'dark' });
-    await visitor.goto(origin + link);
-    await visitor.getByRole('heading', { name: 'Service status' }).waitFor();
-    await visitor.getByText('Operational', { exact: true }).waitFor();
-    assert.equal(await visitor.getByText('Nightly import').count(), 0);
-    const rotate = page.locator('#main-content').getByRole('button', { name: 'Rotate link', exact: true });
-    await rotate.click();
-    const rotation = page.getByRole('alertdialog', { name: 'Rotate the public status link?' });
-    await rotation.getByRole('button', { name: 'Cancel', exact: true }).click();
-    await rotation.waitFor({ state: 'hidden' });
-    assert.equal(await page.getByRole('link', { name: 'Open public status' }).getAttribute('href'), link);
-    await rotate.click();
-    await rotation.getByRole('button', { name: 'Rotate link', exact: true }).click();
-    await rotation.waitFor({ state: 'hidden' });
-    await eventually(async () => (await page.getByRole('link', { name: 'Open public status' }).getAttribute('href')) !== link);
+    await page.getByRole('heading', { name: 'Nightly import', exact: true }).waitFor();
+    await page.getByRole('heading', { name: 'Heartbeat history' }).waitFor();
+    await page.getByRole('button', { name: 'Pause', exact: true }).click();
+    const pause = page.getByRole('alertdialog');
+    await pause.getByRole('button', { name: 'Pause monitor' }).click();
+    await pause.waitFor({ state: 'hidden' });
+    await page.getByRole('button', { name: 'Resume', exact: true }).click();
+    await page.getByRole('button', { name: 'Pause', exact: true }).waitFor();
     for (const width of [390, 768, 1024, 1440]) {
       await page.setViewportSize({ width, height: 900 });
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
@@ -108,8 +94,8 @@ test('dashboard operations, row actions and retained ranges work on desktop and 
     assert.deepEqual(errors, []);
   });
 
-test('two existing jobs appear individually on one public status page',
-  { skip: !executablePath, timeout: 45_000 }, async t => {
+test('two public pages share one job with independent labels, visibility, and component order',
+  { skip: !executablePath, timeout: 60_000 }, async t => {
     await bundleWorker();
     const fetched = [];
     const mf = await runtime({ onFetch: request => {
@@ -152,33 +138,56 @@ test('two existing jobs appear individually on one public status page',
       request: { url: 'https://' + receiver + '/worker' },
     });
     assert.equal(other.status, 201);
-    await page.getByRole('link', { name: 'Add to public status' }).click();
-    const publicForm = page.getByRole('form', { name: 'Public status page settings' });
-    await publicForm.getByLabel('Page title').fill('Contest Sync');
-    const frontend = publicForm.locator('.public-choice').filter({ hasText: 'My first check' });
-    assert.equal(await frontend.getByRole('checkbox').isChecked(), true);
-    await frontend.getByLabel('Public display name').fill('Frontend availability');
-    const worker = publicForm.locator('.public-choice').filter({ hasText: 'Private worker name' });
-    await worker.getByRole('checkbox').check();
-    await worker.getByLabel('Public display name').fill('API availability');
-    await publicForm.getByRole('button', { name: 'Enable status page' }).click();
-    const statusUrl = await page.getByRole('link', { name: 'Open public status' }).getAttribute('href');
-    const markup = await (await page.request.get((await mf.ready).origin + statusUrl)).text();
-    assert.match(markup, /Frontend availability/);
-    assert.match(markup, /API availability/);
-    assert.match(markup, /Contest Sync/);
-    assert.doesNotMatch(markup, /private=fixture|My first check|Private worker name/);
+    async function create(title, slug) {
+      const mobileMenu = page.getByRole('button', { name: 'Open navigation' });
+      if (await mobileMenu.isVisible()) await mobileMenu.click();
+      await page.getByRole('link', { name: 'Status Pages', exact: true }).click();
+      await page.getByRole('link', { name: 'Create status page' }).click();
+      await page.getByLabel('Page name').fill(title);
+      await page.getByLabel('Public URL slug').fill(slug);
+      await page.getByRole('button', { name: 'Create status page' }).click();
+      await page.getByRole('heading', { name: title, exact: true }).waitFor();
+    }
+    async function add(source, name, group = '') {
+      await page.getByRole('button', { name: 'Add component' }).click();
+      const form = page.getByRole('form', { name: 'Component settings' });
+      await form.getByRole('combobox', { name: 'Source', exact: true }).selectOption('job:' + source.id);
+      await form.getByLabel('Public display name').fill(name);
+      if (group) await form.getByLabel('Group').selectOption(group);
+      await form.getByRole('button', { name: 'Save component' }).click();
+      await form.waitFor({ state: 'hidden' });
+    }
+    const origin = (await mf.ready).origin;
+    await create('Contest Sync', 'contest-sync');
+    assert.equal((await page.request.get(origin + '/status/contest-sync')).status(), 404);
+    await page.getByLabel('Group name').fill('Infrastructure');
+    await page.getByRole('button', { name: 'Add group' }).click();
+    await page.getByRole('button', { name: 'Remove group' }).waitFor();
+    await add(job, 'Frontend availability', 'Infrastructure');
+    await add(other.result, 'API availability', 'Infrastructure');
+    await page.getByRole('button', { name: 'Move API availability up' }).click();
+    await page.getByText('Component order saved.').waitFor();
+    await page.getByRole('button', { name: 'Publish', exact: true }).click();
+    await page.getByRole('link', { name: 'Open public page' }).waitFor();
+    const first = await (await page.request.get(origin + '/status/contest-sync')).text();
+    assert.match(first, /Contest Sync/);
+    assert.match(first, /Infrastructure/);
+    assert.ok(first.indexOf('API availability') < first.indexOf('Frontend availability'));
+    assert.doesNotMatch(first, /private=fixture|My first check|Private worker name/);
+
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
+    await page.setViewportSize({ width: 1280, height: 860 });
+    await create('Personal infrastructure', 'personal-infra');
+    await add(job, 'Shared frontend');
+    await page.getByRole('button', { name: 'Publish', exact: true }).click();
+    await page.getByRole('link', { name: 'Open public page' }).waitFor();
+    const second = await (await page.request.get(origin + '/status/personal-infra')).text();
+    assert.match(second, /Shared frontend/);
+    assert.doesNotMatch(second, /Frontend availability|API availability/);
     const { result: jobs } = await api('jobs');
     assert.equal(jobs.length, 2);
     const unchanged = jobs.find(item => item.id === job.id);
     assert.deepEqual([unchanged.next, unchanged.revision], [job.next, job.revision]);
-    await worker.getByRole('checkbox').uncheck();
-    await publicForm.getByRole('button', { name: 'Save page' }).click();
-    await eventually(async () => {
-      const saved = (await api('monitoring')).result.statusPage;
-      return saved?.entries.length === 1 && saved.entries[0].id === job.id;
-    });
-    assert.equal((await api('jobs')).result.length, 2);
   });
 
 test('the visible Jobs page refreshes after a scheduled run', { skip: !executablePath, timeout: 30_000 }, async t => {
@@ -210,11 +219,11 @@ test('the visible Jobs page refreshes after a scheduled run', { skip: !executabl
   const row = page.getByRole('row', { name: /Refresh fixture/ });
   await row.waitFor();
   const readsBeforeNavigation = jobsReads;
-  await page.getByRole('link', { name: 'Monitors', exact: true }).click();
-  await page.getByRole('list', { name: 'Job monitors' }).getByRole('link', { name: 'Refresh fixture', exact: true }).waitFor();
+  await page.getByRole('link', { name: 'Status Pages', exact: true }).click();
+  await page.getByRole('heading', { name: 'Status Pages', exact: true }).waitFor();
   await page.getByRole('link', { name: 'Jobs', exact: true }).click();
   await row.waitFor();
-  assert.equal(jobsReads, readsBeforeNavigation, 'Jobs and Monitors reuse the same fresh list');
+  assert.equal(jobsReads, readsBeforeNavigation, 'Returning to Jobs reuses the fresh list');
   await page.evaluate(() => Object.defineProperty(document, 'hidden', { configurable: true, value: true }));
   await page.clock.runFor(31_000);
   assert.equal(jobsReads, readsBeforeNavigation, 'A hidden dashboard does not poll');
@@ -293,9 +302,9 @@ test('production dashboard schedules an India-time job that executes with the br
       await drawer.waitFor({ state: 'hidden' });
       assert.equal(await menu.evaluate(button => button === document.activeElement), true);
       await menu.click();
-      await drawer.getByRole('link', { name: 'Monitors' }).click();
+      await drawer.getByRole('link', { name: 'Status Pages' }).click();
       await drawer.waitFor({ state: 'hidden' });
-      await page.getByRole('heading', { name: 'Monitors', exact: true }).waitFor();
+      await page.getByRole('heading', { name: 'Status Pages', exact: true }).waitFor();
       assert.equal(await page.locator('main').evaluate(main => main === document.activeElement), true);
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
       await page.setViewportSize({ width: 1440, height: 900 });

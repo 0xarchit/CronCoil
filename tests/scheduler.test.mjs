@@ -178,7 +178,7 @@ test('run history keeps successful outcomes, paginates tied finish times, and sc
   const db = await openDatabase(persist);
   const finished = Date.now() - 10_000;
   try {
-    const insert = db.prepare('INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+    const insert = db.prepare('INSERT INTO runs (id, job_id, job_name, revision, source, scheduled, state, finished) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
     for (let i = 1; i <= 29; i++) {
       insert.run('scheduled-' + String(i).padStart(2, '0'), job.id, job.name, job.revision, 'scheduled', finished - 60_000 + i, 'success', finished);
     }
@@ -488,7 +488,7 @@ test('retention expires attempts and unlogged runs even with no enabled jobs', a
   try {
     db.prepare('UPDATE runs SET finished = ?').run(finished);
     db.prepare('UPDATE attempts SET finished = ?').run(finished);
-    db.prepare("INSERT INTO runs VALUES (?, ?, ?, ?, 'scheduled', ?, 'success', ?)")
+    db.prepare("INSERT INTO runs (id, job_id, job_name, revision, source, scheduled, state, finished) VALUES (?, ?, ?, ?, 'scheduled', ?, 'success', ?)")
       .run('childless', job.id, job.name, job.revision, childlessFinished - 200, childlessFinished);
     db.exec("UPDATE settings SET value = '0' WHERE key = 'cleanupAt'");
   } finally { db.close(); }
@@ -728,7 +728,7 @@ test('migrates an expired claim with encrypted credentials, resumes its retry an
   // Recreate the preceding schema and the persisted state expected just after a crash.
   const db = await openDatabase(persist);
   try {
-    db.exec('DROP TABLE job_monitors');
+    db.exec('DROP TABLE status_incidents; DROP TABLE status_pages; DROP INDEX status_runs_source; ALTER TABLE runs DROP COLUMN response_ms; DROP TABLE job_monitors');
     db.exec('DROP INDEX deliveries_run');
     db.exec('ALTER TABLE jobs DROP COLUMN execution_revision');
     db.exec('DROP TABLE login_failures');
@@ -736,10 +736,10 @@ test('migrates an expired claim with encrypted credentials, resumes its retry an
     db.prepare('DELETE FROM migrations WHERE version >= 9').run();
     const recent = Date.now() - 60000;
     const old = Date.now() - 9 * 86400000;
-    db.prepare('INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run('old-run', job.id, job.name, 1, 'manual', old, 'success', old);
+    db.prepare('INSERT INTO runs (id, job_id, job_name, revision, source, scheduled, state, finished) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run('old-run', job.id, job.name, 1, 'manual', old, 'success', old);
     db.prepare(`INSERT INTO attempts (id, run_id, job_id, job_name, source, scheduled, started, finished, drift, attempt, outcome)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?)`).run('old-attempt', 'old-run', job.id, job.name, 'manual', old, old, old, 'success');
-    db.prepare('INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, NULL)').run('stale-run', job.id, job.name, job.revision, 'manual', recent, 'queued');
+    db.prepare('INSERT INTO runs (id, job_id, job_name, revision, source, scheduled, state, finished) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)').run('stale-run', job.id, job.name, job.revision, 'manual', recent, 'queued');
     db.prepare('INSERT INTO pending VALUES (?, ?, ?, ?, ?)').run('stale-run', recent, 1, 'stale-lease', recent + 45000);
     db.prepare(`INSERT INTO attempts (id, run_id, job_id, job_name, source, scheduled, started, drift, attempt, outcome)
       VALUES (?, ?, ?, ?, ?, ?, ?, 0, 1, ?)`).run('stale-attempt', 'stale-run', job.id, job.name, 'manual', recent, recent, 'running');

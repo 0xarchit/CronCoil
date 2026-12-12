@@ -76,7 +76,7 @@ async function workload(count, logging) {
     const name = (await readdir(dir)).find(file => /^[a-f0-9]{64}\.sqlite$/.test(file));
     const db = new DatabaseSync(join(dir, name));
     try {
-      const run = db.prepare('INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+      const run = db.prepare('INSERT INTO runs (id, job_id, job_name, revision, source, scheduled, state, finished) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
       const attempt = db.prepare(`INSERT INTO attempts
         (id, run_id, job_id, job_name, source, scheduled, started, finished, drift, duration, attempt, status, outcome, error)
         VALUES (?, ?, ?, ?, 'scheduled', ?, ?, ?, ?, ?, 1, ?, ?, ?)`);

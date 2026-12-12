@@ -1,9 +1,10 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
-  import { Activity, ArrowRight, ArrowUpRight, CalendarClock, ChevronLeft, ChevronRight, CircleHelp, Copy, Eye, EyeOff, LoaderCircle, PanelLeftClose, PanelLeftOpen, Pause, Pencil, Play, Plus, RefreshCw, Search, Shield, Trash2, Zap } from '@lucide/svelte';
+  import { ArrowRight, ArrowUpRight, CalendarClock, ChevronLeft, ChevronRight, CircleHelp, Copy, Eye, EyeOff, LoaderCircle, PanelLeftClose, PanelLeftOpen, Pause, Pencil, Play, Plus, RefreshCw, Search, Shield, Trash2, Zap } from '@lucide/svelte';
   import { api, ApiFailure, message, onSessionExpired, setCsrf, when } from './client';
   import { defaultSettings, emptyNotificationDefaults, type Analytics, type Delivery, type Job, type Notification, type NotificationPolicy, type Settings } from './model';
-  import JobMonitors from './JobMonitors.svelte';
+  import HeartbeatMonitors from './HeartbeatMonitors.svelte';
+  import StatusPages from './StatusPages.svelte';
   import JobEditor from './JobEditor.svelte';
   import JobTimings from './JobTimings.svelte';
   import UpcomingRuns from './UpcomingRuns.svelte';
@@ -24,11 +25,10 @@
   const FRESH_MS = 30_000;
   const path = () => location.pathname.replace(/\/+$/, '') || '/';
 
-  const pageLabels: Record<string, string> = { '/': 'Overview', '/monitors': 'Monitors', '/operations': 'Operations', '/jobs': 'Jobs', '/logs': 'Logs', '/settings': 'Settings' };
+  const pageLabels: Record<string, string> = { '/': 'Overview', '/heartbeats': 'Heartbeat Monitors', '/status-pages': 'Status Pages', '/operations': 'Operations', '/jobs': 'Jobs', '/logs': 'Logs', '/settings': 'Settings' };
   const scheduleStates: Record<Job['state'], string> = {
     active: 'Active', paused: 'Paused', completed: 'Completed', expired: 'Expired', blocked: 'Blocked',
   };
-  const dataPage = (page: string) => page === '/monitors' ? '/jobs' : page;
   const isMonitor = (job: Job) => job.tags.some(tag => tag.toLowerCase() === 'monitor');
   function savedSidebar() {
     try { return localStorage.getItem('croncoil-sidebar') === 'collapsed'; } catch { return false; }
@@ -44,7 +44,6 @@
   const routes = /^\/jobs\/([^/]+)(\/edit)?\/?$/;
   let route = $state(path());
   let routeSearch = $state(location.search);
-  let monitorSettingsOpen = $state(new URLSearchParams(location.search).has('publish'));
   let authenticated = $state(false);
   let booting = $state(true);
   let loadingPath = $state<string>();
@@ -85,11 +84,11 @@
   let analytics = $derived(analyticsByPage[route]);
   let editor = $derived(route === '/jobs/new' || !!currentJob?.[2]);
   let refreshing = $derived(loadingPath === route);
-  let pageReady = $derived(dataPage(route) in loadedAt);
-  let staleIssue = $derived(refreshIssues[dataPage(route)]);
+  let pageReady = $derived(route in loadedAt);
+  let staleIssue = $derived(refreshIssues[route]);
   let pageLoading = $derived(refreshing && !pageReady && route !== '/logs');
   let pageLabel = $derived(editor ? (route === '/jobs/new' ? 'New job' : 'Edit job') :
-    details?.name ?? pageLabels[route] ?? 'Page unavailable');
+    details?.name ?? pageLabels[route] ?? pageLabels['/' + route.split('/')[1]] ?? 'Page unavailable');
   let timezone = $derived(settings.timezone);
   let query = $derived(search.trim().toLowerCase());
   let listed = $derived(jobs);
@@ -117,7 +116,6 @@
   }
   function changeRoute(path: string, replace = false) {
     if (path === location.pathname + location.search) {
-      if (route === '/monitors' && new URLSearchParams(routeSearch).has('publish')) monitorSettingsOpen = true;
       mobileOpen = false;
       return;
     }
@@ -128,8 +126,7 @@
     confirmation?.close();
     route = path();
     routeSearch = location.search;
-    monitorSettingsOpen = new URLSearchParams(routeSearch).has('publish');
-    if (dataPage(route) === '/jobs') {
+    if (route === '/jobs') {
       search = filter = resultFilter = '';
     }
     mobileOpen = false;
@@ -211,7 +208,7 @@
   async function load(force = false, quiet = false) {
     if (!authenticated) return;
     const page = route;
-    const cacheKey = dataPage(page);
+    const cacheKey = page;
     if (loadingPath === page) return;
     activeLoad?.abort();
     loadingPath = undefined;
@@ -264,10 +261,10 @@
   }
   function refreshMonitoring() {
     if (!document.hidden && authenticated && !editor && !busy && !refreshing &&
-        (route === '/' || dataPage(route) === '/jobs' || route === '/logs' || currentJob)) void load(true, true);
+        (route === '/' || route === '/jobs' || route === '/logs' || currentJob)) void load(true, true);
   }
   function refreshOnVisibility() {
-    if (Date.now() - (loadedAt[dataPage(route)] ?? 0) >= FRESH_MS) refreshMonitoring();
+    if (Date.now() - (loadedAt[route] ?? 0) >= FRESH_MS) refreshMonitoring();
   }
   function handleKeydown(event: KeyboardEvent) {
     if (event.key !== 'Escape') return;
@@ -287,7 +284,7 @@
     const page = '/jobs/' + job.id;
     for (const affected of ['/', '/jobs', page]) {
       if (affected in loadedAt) loadedAt[affected] = 0;
-      if (loadingPath && dataPage(loadingPath) === affected) {
+      if (loadingPath && loadingPath === affected) {
         activeLoad?.abort();
         activeLoad = undefined;
         loadingPath = undefined;
@@ -354,7 +351,7 @@
         jobs = jobs.filter(item => item.id !== job.id);
         delete jobDetails[job.id];
         invalidateJob(job);
-        if (page === route && currentJob) changeRoute(isMonitor(job) ? '/monitors' : '/jobs');
+        if (page === route && currentJob) changeRoute('/jobs');
         else if (page === route) info = 'Job deleted.';
       } else {
         invalidateJob(job);
@@ -418,7 +415,7 @@
       {#if staleIssue}<p class="notice stale-notice" role="status">Couldn’t refresh. Showing the last loaded data. {staleIssue}<button disabled={refreshing} onclick={refresh}>Retry</button></p>{/if}
       {#if info}<ActionNotice text={info} dismiss={() => info = ''}/>{/if}
       {#if pageLoading}
-        <PageSkeleton title={pageLabel} layout={route === '/' ? 'overview' : dataPage(route) === '/jobs' ? 'table' : 'detail'}/>
+        <PageSkeleton title={pageLabel} layout={route === '/' ? 'overview' : route === '/jobs' ? 'table' : 'detail'}/>
       {:else if issue && !pageReady && route !== '/logs'}
         <header class="page-head"><h1>{pageLabel}</h1></header>
       {:else if editor}
@@ -431,20 +428,14 @@
       {:else if route === '/'}
         <header class="page-head dashboard-head"><div><h1>Overview</h1>{#if loadedAt['/']}<p>Last refreshed {when(loadedAt['/'], timezone)}</p>{/if}</div>
           <div class="actions"><button class="icon refresh" aria-label="Refresh overview" title="Refresh overview" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={16}/></button>
-            <a class="button" href="/monitors"><Activity size={16}/> Add monitor</a>
             <a class="button primary" href="/jobs/new"><Plus size={17}/> New job</a></div></header>
         {#if analytics}<Overview data={analytics} {timezone} now={loadedAt['/'] || Date.now()} retention={settings.retention} saveWriteMode={settings.saveWriteMode}/>{/if}
       {:else if route === '/operations'}
         <Operations {timezone}/>
-      {:else if route === '/monitors'}
-        {@const publishJobId = new URLSearchParams(routeSearch).get('publish')}
-        <header class="page-head"><h1>Monitors</h1></header>
-        {#key routeSearch}
-          <details class="operation-form" bind:open={monitorSettingsOpen}><summary>Monitor settings</summary>
-            {#if monitorSettingsOpen}<Operations {timezone} monitorSettings {publishJobId}/>{/if}
-          </details>
-        {/key}
-        <JobMonitors {jobs} {timezone} refreshing={refreshing}/>
+      {:else if route === '/status-pages' || route.startsWith('/status-pages/')}
+        {#key route}<StatusPages {route} {timezone} navigate={changeRoute}/>{/key}
+      {:else if route === '/heartbeats' || route.startsWith('/heartbeats/')}
+        {#key route}<HeartbeatMonitors {route} {timezone} navigate={changeRoute}/>{/key}
       {:else if route === '/jobs'}
         <header class="page-head dashboard-head"><h1>{pageLabel}</h1>
           <div class="actions"><button class="icon refresh" aria-label="Refresh jobs" title="Refresh" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={16}/></button>
@@ -489,10 +480,9 @@
         </section>
       {:else if currentJob && details}
         {@const monitor = isMonitor(details)}
-        <a class="back" href={monitor ? '/monitors' : '/jobs'}><ChevronLeft size={16}/> {monitor ? 'Monitors' : 'Jobs'}</a>
+        <a class="back" href="/jobs"><ChevronLeft size={16}/> Jobs</a>
         <header class="page-head"><div><h1>{details.name}</h1><p>{details.description || details.scheduleDescription}</p></div>
           <div class="actions"><button disabled={!!jobActions[details.id]} onclick={() => action(details!, 'run')}>{#if jobActions[details.id] === 'run'}<LoaderCircle class="spin" size={16}/>{:else}<Zap size={16}/>{/if} Run now</button>
-            <a class="button" href={'/monitors?publish=' + details.id}>Add to public status</a>
             <a class="button primary" href={'/jobs/' + details.id + '/edit'}><Pencil size={16}/> Edit</a></div></header>
         <section class="panel section">
           <div class="section-heading"><h2>Configuration</h2><span class={'badge ' + details.state}>{details.state === 'blocked' ? 'Blocked by minimum interval' : details.state}</span></div>
