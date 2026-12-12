@@ -49,7 +49,7 @@ For the first GitHub-backed release with a fresh-install baseline, verify a live
 
 Each supported release carries schema `1` metadata with `version`, `minCli`, `minSource`, and `rollbackCompatible`. New bundles advertise `schedulerHealth`. The candidate CLI checks the live dashboard and scheduler for those bundles. Older bundles keep their existing dashboard probe. Set the minimum CLI to a release with scheduler checks when making them mandatory for this Worker release. The CLI checks GitHub's SHA-256 digests for both assets. GitHub Releases is the approval source. Historical releases and the signed artifacts used by CLI 0.2.1 remain in the repository history.
 
-Publish CLI 0.2.6 or later before promoting a Worker release with `statusEdgeCache`. The CLI enables Workers Cache for the public status entrypoint during deployment and version upload.
+Publish CLI 0.2.6 or later before promoting a Worker release with `statusEdgeCache`. The CLI enables Workers Cache for the public status entrypoint during deployment and version upload. An existing Scheduler may run its previous code while Cloudflare applies the update. During that window, expect status responses to bypass the cache. After the Scheduler updates, published responses have a 15-second edge TTL and edits trigger a purge.
 
 When rolling back to `0.2.2`, the previous code can continue HTTP scheduling against the additive schema. Operations views, maintenance alert suppression, heartbeat tracking, and public status are available again when the newer Worker returns. Heartbeat senders should expect their endpoint to be unavailable during the rollback.
 
