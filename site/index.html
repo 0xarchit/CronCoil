@@ -117,7 +117,7 @@ Credentials backup: …/croncoil-demo.secrets.json</code></pre>
       <section class="guides wrap" aria-label="First check and updates">
         <article class="guide">
           <h2>Run your first check</h2>
-          <p>In <strong>Monitors</strong>, choose <strong>New monitor</strong>. Enter a public HTTPS endpoint you control, approve its hostname, and choose an interval. Save it and use <strong>Run now</strong> to see the first result.</p>
+          <p>In <strong>Jobs</strong>, choose <strong>New job</strong>. Enter a public HTTPS endpoint you control, approve its hostname, and choose an interval. Save it and use <strong>Run now</strong> to see the first result.</p>
           <details>
             <summary>Send a scheduled JSON request</summary>
             <p>In <strong>Jobs</strong>, choose <strong>New job</strong>. Set the method to <strong>POST</strong>, enter your webhook URL, and select <strong>JSON</strong> under <strong>Body format</strong>. Enter the data your webhook expects.</p>
@@ -126,8 +126,8 @@ Credentials backup: …/croncoil-demo.secrets.json</code></pre>
           </details>
           <details>
             <summary>Watch an external job or share status</summary>
-            <p>Open <strong>Operations</strong> to create a heartbeat monitor. Send a ping from your external job after it succeeds. Set up default notifications to hear when a deadline is missed.</p>
-            <p>Under <strong>Public status page</strong>, select the monitors to share, give them public display names, and enable the page.</p>
+            <p>Open <strong>Heartbeat Monitors</strong> to create a monitor. Send a ping from your external job after it succeeds. Configure notifications to hear when a deadline is missed.</p>
+            <p>Open <strong>Status Pages</strong>, create a page, and attach jobs or heartbeat monitors as components. Set their public names, then publish the page.</p>
           </details>
         </article>
         <article class="guide" id="updates">

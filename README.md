@@ -26,26 +26,24 @@ The CLI is also mirrored as `@0xarchit/croncoil` for users who install from GitH
 2. Go to **Jobs → New job**. Enter the endpoint URL, approve its hostname in the editor, choose **One-time run**, and schedule it a few minutes ahead.
 3. Save the job and check its last result in **Jobs** after it runs. Use **Run now** on a saved job to test it immediately.
 
-**Monitors** shows the health of existing jobs. To make a service page, set its title to the service name and choose the jobs to share. For example, a Contest Sync status page can list its main server and three Workers as individual checks. Every job keeps its existing schedule and history. Use **Add to public status** from the job’s details to preselect it.
+Status Pages can show results from several jobs and heartbeat monitors. Attaching a source reuses its existing schedule and history.
+
 
 ## Incidents, external jobs, and status pages
 
 - An **incident** opens after two failed monitor runs, once each run has finished retrying. Open **Operations** to acknowledge it. The next successful run resolves it.
 - **Maintenance** lets you choose the monitors and the window in your workspace timezone. Checks keep running and alerts are muted while the window is active.
-- **Heartbeat monitors** watch jobs that run elsewhere. Create one in **Monitors → Monitor settings**, save its URL and token, and send an HTTP `POST` with the token as a Bearer credential after the external job succeeds. Configure default notification destinations in **Settings** to receive missed-deadline and recovery alerts.
-- **Public status** shows each selected job under its public display name. Use **Monitors → Monitor settings → Public status page** to enable it and copy the link. Disabling or rotating a link can take up to 30 seconds to reach visitors.
+- **Heartbeat Monitors** tracks external tasks. Create a monitor, save its URL and token, and send an HTTP POST with a Bearer token after the external task succeeds. The monitor supports its own notification destinations, pause and resume, and recent heartbeat history.
+- **Status Pages** lets you create separate public pages for different services. Create a page, attach jobs or heartbeats as components, and choose public labels, display order, groups and health thresholds. Publish it when it is ready. The same source can appear on multiple pages.
+- **Public incidents** are written and updated from a status page’s management screen. Private Operations incidents stay in the dashboard.
 
-Use **24h**, **7d**, or **30d** in Overview and the latency trend view. Charts show the history CronCoil retained. Save Write Mode prioritizes errors, so latency samples can be sparse. If you need a longer chart, choose a longer retention period in Settings. The Logs method filter marks older attempts without a recorded method as **Unknown method**.
+### How public health is calculated
 
-### Send data with a job
+Job components use recent completed scheduled checks. Consecutive failures can signal an outage, and configured success, response time, or recovery thresholds can signal degradation. Missing, stale, paused or blocked monitoring appears as **Unknown** with an explanation. Heartbeats use their configured deadline and grace period. Maintenance and active public incidents are reflected on the page.
 
-For a scheduled webhook, choose **POST** in the job editor, select **JSON** under **Body format**, and enter a payload your endpoint accepts.
+Daily bars and success percentages represent recorded checks, with at most 512 recent outcomes per source. Days without samples remain blank. Response-time percentiles use up to 100 retained scheduled attempt timings and only appear when timings exist. The public view refreshes from cached data, so health changes can take up to about a minute to reach visitors.
 
-```json
-{"event":"inventory.sync","source":"croncoil"}
-```
-
-You can also send plain text or URL-encoded form data. The editor shows how much of the 24,000 UTF-16 code unit limit you’ve used. Most characters use one unit. Press **Run now** after saving and confirm that the target received the request.
+The default public link uses the Worker hostname. On a domain you control, attach a [Cloudflare Worker Custom Domain](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/) to the same Worker and use the same public path. A dedicated hostname per page needs host-to-page routing and Cloudflare hostname configuration.
 
 ## Features
 
