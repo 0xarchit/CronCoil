@@ -6,15 +6,14 @@
   import PageSkeleton from './PageSkeleton.svelte';
 
   type Filters = { job?: string; q: string; outcome: string; range: string; method: string };
-  let { timezone, job, initialOutcome = '', initialAttempt, standalone = false, revision, refresh }: {
-    timezone: string; job?: string; initialOutcome?: string; initialAttempt?: string; standalone?: boolean; revision: number; refresh: number;
+  let { timezone, job, initialOutcome = '', initialAttempt, standalone = false, revision }: {
+    timezone: string; job?: string; initialOutcome?: string; initialAttempt?: string; standalone?: boolean; revision: number;
   } = $props();
   let data = $state<{ rows: Attempt[]; next: string | null }>({ rows: [], next: null });
   let q = $state('');
   let outcome = $state(untrack(() => ['success', 'failure', 'interrupted', 'running', 'unsuccessful'].includes(initialOutcome) ? initialOutcome : ''));
   let range = $state('');
   let method = $state('');
-  let autoRefresh = $derived(!q.trim() && !outcome && !method);
   let loading = $state(true);
   let loadingMore = $state(false);
   let issue = $state('');
@@ -25,8 +24,6 @@
   let request: AbortController | undefined;
   let previousFilters: Filters | undefined;
   let retryCursor: string | null = null;
-  let seenRefresh: number | undefined;
-  let hasOlderPages = false;
   $effect(() => {
     const filters = { job, q: q.trim(), outcome, range, method };
     void revision;
@@ -38,35 +35,28 @@
       stale = false;
     }
     previousFilters = filters;
-    hasOlderPages = false;
     request?.abort();
     loading = true;
     loadingMore = false;
     const timer = setTimeout(() => void load(filters, null), delay);
     return () => { clearTimeout(timer); request?.abort(); };
   });
-  $effect(() => {
-    const revision = refresh;
-    if (seenRefresh !== undefined) untrack(() => {
-      if (autoRefresh && !loading && !hasOlderPages && previousFilters) void load(previousFilters, null, true);
-    });
-    seenRefresh = revision;
-  });
-  async function load(query: Filters, cursor: string | null, quiet = false) {
+  async function load(query: Filters, cursor: string | null) {
     request?.abort();
     const controller = new AbortController();
     request = controller;
     loading = true;
     loadingMore = cursor !== null;
-    if (!quiet) issue = '';
+    issue = '';
     retryCursor = cursor;
     try {
-      const filters = new URLSearchParams({ q: query.q, outcome: query.outcome, range: query.range, method: query.method });
+      const filters = new URLSearchParams({
+        q: query.q, outcome: query.outcome, range: query.range || (query.q ? '24h' : ''), method: query.method,
+      });
       if (cursor) filters.set('cursor', cursor);
       if (query.job) filters.set('job', query.job);
       const incoming = await api<typeof data>('logs?' + filters.toString(), 'GET', undefined, controller.signal);
       if (controller.signal.aborted) return;
-      if (cursor) hasOlderPages = true;
       data = { next: incoming.next, rows: cursor ? [...data.rows, ...incoming.rows] : incoming.rows };
       hasSnapshot = true;
       stale = false;
@@ -109,7 +99,9 @@
       <option value="interrupted">Interrupted</option><option value="unsuccessful">Failed or interrupted</option><option value="running">Running</option>
     </select>
     <select aria-label="Filter by time" bind:value={range}>
-      <option value="">All retained time</option><option value="24h">Last 24 hours</option><option value="7d">Last 7 days</option>
+      <option value="">{q.trim() ? 'Last 24 hours (default)' : 'All retained time (default)'}</option>
+      <option value="24h">Last 24 hours</option><option value="7d">Last 7 days</option>
+      {#if q.trim() || range === 'all'}<option value="all">All retained time</option>{/if}
     </select>
     <select aria-label="Filter by HTTP method" bind:value={method}>
       <option value="">All methods</option>{#each methods as value}<option value={value}>{value}</option>{/each}
@@ -118,8 +110,6 @@
     {#if job && standalone}<a class="button" href={outcome ? '/logs?outcome=' + outcome : '/logs'}>All jobs</a>{/if}
     {#if loading && hasSnapshot && !loadingMore}
       <span class="toolbar-count toolbar-progress" role="status"><LoaderCircle class="spin" size={14}/> Updating…</span>
-    {:else if !autoRefresh}
-      <span class="toolbar-count">Use Refresh to check filtered logs again.</span>
     {/if}
   </div>
   {#if issue}

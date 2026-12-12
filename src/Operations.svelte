@@ -51,10 +51,7 @@
   }
   onMount(() => {
     void refresh(true);
-    const timer = setInterval(() => {
-      if (!document.hidden && !pending && !fetching) void refresh();
-    }, 30_000);
-    return () => { active = false; clearInterval(timer); controller?.abort(); };
+    return () => { active = false; controller?.abort(); };
   });
   async function change(section: string, done: string, operation: () => Promise<unknown>) {
     if (pending) return;

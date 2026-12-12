@@ -228,7 +228,7 @@ form > button { justify-self: start; }
 .subtle-link { color: var(--muted); font-size: .82rem; font-weight: 620; white-space: nowrap; }
 .subtle-link:hover { color: var(--accent); }
 .stats { display: grid; gap: .85rem; grid-template-columns: repeat(4, minmax(0, 1fr)); }
-.stats.compact { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.overview-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .stat { padding: 1rem 1.2rem 1.12rem; min-width: 0; }
 .stat h2 { display: flex; align-items: center; gap: .52rem; font-size: .84rem; color: var(--muted); }
 .metric-icon { display: grid; place-items: center; width: 1.92rem; height: 1.92rem; flex: none; background: var(--subtle); border-radius: var(--control-radius); color: var(--accent); }
@@ -513,8 +513,8 @@ summary { cursor: pointer; font-weight: 650; }
   .settings-layout > * { grid-column: auto; grid-row: auto; }
 }
 @media (max-width: 980px) {
-  .stats, .stats.compact { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .stats.compact .stat:last-child { grid-column: 1 / -1; }
+  .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .overview-stats .stat:last-child { grid-column: 1 / -1; }
 }
 @media (981px <= width <= 1100px) {
   .stat { padding-inline: .9rem; }
@@ -576,7 +576,7 @@ summary { cursor: pointer; font-weight: 650; }
   .dashboard-head .actions > :is(button, a) { min-height: 2.75rem; padding-inline: .53rem; }
   .dashboard-head .actions > .icon { min-width: 2.75rem; }
   .stat h2 { align-items: flex-start; }
-  .stats:not(.compact) .stat h2 { min-height: 2.35rem; }
+  .stats .stat h2 { min-height: 2.35rem; }
   .metric-icon { width: 1.45rem; height: 1.45rem; }
   .metric-icon svg { width: .88rem; height: .88rem; }
   .fields { grid-template-columns: 1fr; }

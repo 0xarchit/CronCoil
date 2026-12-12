@@ -67,7 +67,6 @@
   let resultFilter = $state('');
   let sort = $state('next');
   let logsVersion = $state(0);
-  let logsRefresh = $state(0);
   let mobileOpen = $state(false);
   let sidebarCollapsed = $state(savedSidebar());
   let theme = $state(savedTheme());
@@ -180,11 +179,9 @@
     try { if (localStorage.getItem('croncoil-density') === 'compact') density = 'compact'; } catch { /* Browser storage is optional. */ }
     onSessionExpired(signOut);
     void start();
-    const poll = setInterval(refreshMonitoring, FRESH_MS);
     function changeSystemTheme(event: MediaQueryListEvent) { systemDark = event.matches; }
     systemTheme.addEventListener('change', changeSystemTheme);
     return () => {
-      clearInterval(poll);
       systemTheme.removeEventListener('change', changeSystemTheme);
       onSessionExpired();
       activeLoad?.abort();
@@ -205,7 +202,7 @@
     } catch (error) { issue = message(error); }
     finally { busy = false; }
   }
-  async function load(force = false, quiet = false) {
+  async function load(force = false) {
     if (!authenticated) return;
     const page = route;
     const cacheKey = page;
@@ -220,14 +217,13 @@
     const match = routes.exec(page);
     const id = match && page !== '/jobs/new' ? match[1] : undefined;
     const isEditor = page === '/jobs/new' || !!match?.[2];
-    const analyticsQuery = new URLSearchParams({ dashboard: '1' });
-    if (id) analyticsQuery.set('job', id);
-    if (force && !quiet) analyticsQuery.set('refresh', 'fresh');
+    const analyticsQuery = new URLSearchParams({ dashboard: '1', activity: '1' });
+    if (force) analyticsQuery.set('refresh', 'fresh');
     try {
       const [preferences, list, stats, job, channels] = await Promise.all([
         page === '/settings' || !settingsLoaded ? get<Settings>('settings') : undefined,
         cacheKey === '/jobs' ? get<Job[]>('jobs') : undefined,
-        (page === '/' || (id && !isEditor)) ? get<Analytics>('analytics?' + analyticsQuery) : undefined,
+        page === '/' ? get<Analytics>('analytics?' + analyticsQuery) : undefined,
         id ? get<Job>('jobs/' + id) : undefined,
         page === '/settings' || isEditor ? get<{ targets: Notification[]; deliveries: Delivery[]; defaults: NotificationPolicy }>('notifications') : undefined,
       ]);
@@ -244,8 +240,7 @@
       if (!(cacheKey in loadedAt)) issue = '';
       loadedAt[cacheKey] = Date.now();
       delete refreshIssues[cacheKey];
-      if (quiet) logsRefresh++;
-      else if (force) logsVersion++;
+      if (force) logsVersion++;
     } catch (error) {
       if (controller.signal.aborted) return;
       if (cacheKey in loadedAt) refreshIssues[cacheKey] = message(error);
@@ -258,13 +253,6 @@
     if (refreshing) return;
     issue = '';
     await load(true);
-  }
-  function refreshMonitoring() {
-    if (!document.hidden && authenticated && !editor && !busy && !refreshing &&
-        (route === '/' || route === '/jobs' || route === '/logs' || currentJob)) void load(true, true);
-  }
-  function refreshOnVisibility() {
-    if (Date.now() - (loadedAt[route] ?? 0) >= FRESH_MS) refreshMonitoring();
   }
   function handleKeydown(event: KeyboardEvent) {
     if (event.key !== 'Escape') return;
@@ -371,7 +359,6 @@
 
 <svelte:window onclick={intercept} onkeydown={handleKeydown} onpopstate={() => syncRoute()}
   onresize={() => { if (mobileOpen && window.innerWidth > 760) mobileOpen = false; }} />
-<svelte:document onvisibilitychange={refreshOnVisibility}/>
 
 {#if booting}
   <div class="center-screen"><div class="boot-card" role="status"><img src="/assets/croncoil.svg" width="42" height="42" alt=""/><strong>CronCoil</strong><span><LoaderCircle class="spin" size={16}/> Opening workspace…</span></div></div>
@@ -429,7 +416,7 @@
         <header class="page-head dashboard-head"><div><h1>Overview</h1>{#if loadedAt['/']}<p>Last refreshed {when(loadedAt['/'], timezone)}</p>{/if}</div>
           <div class="actions"><button class="icon refresh" aria-label="Refresh overview" title="Refresh overview" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={16}/></button>
             <a class="button primary" href="/jobs/new"><Plus size={17}/> New job</a></div></header>
-        {#if analytics}<Overview data={analytics} {timezone} now={loadedAt['/'] || Date.now()} retention={settings.retention} saveWriteMode={settings.saveWriteMode}/>{/if}
+        {#if analytics}<Overview data={analytics} {timezone} now={loadedAt['/'] || Date.now()} retention={settings.retention}/>{/if}
       {:else if route === '/operations'}
         <Operations {timezone}/>
       {:else if route === '/status-pages' || route.startsWith('/status-pages/')}
@@ -503,19 +490,18 @@
             <button disabled={!!jobActions[details.id]} class="danger" onclick={event => confirmDelete(details!, event.currentTarget)}>{#if jobActions[details.id] === 'delete'}<LoaderCircle class="spin" size={16}/>{:else}<Trash2 size={16}/>{/if} Delete</button>
           </div>
         </section>
-        {#if analytics}{#key details.id + ':' + settings.retention}<Overview data={analytics} job={details.id} {timezone} retention={settings.retention} saveWriteMode={settings.saveWriteMode} compact/>{/key}{/if}
         {#key details.id}
           <RunHistory job={details.id} {timezone} {monitor}/>
           <JobTimings job={details.id} {timezone} saveWriteMode={settings.saveWriteMode}/>
         {/key}
         <div class="section-heading"><h2>Attempt logs</h2><button class="icon refresh" aria-label="Refresh job history" title="Refresh attempt logs" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={17}/></button></div>
-        <Logs job={details.id} {timezone} revision={logsVersion} refresh={logsRefresh}/>
+        <Logs job={details.id} {timezone} revision={logsVersion}/>
       {:else if route === '/logs'}
         <header class="page-head"><h1>Logs</h1><button class="refresh" aria-label="Refresh logs" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={16}/><span>Refresh</span></button></header>
         {#key routeSearch}
           {@const params = new URLSearchParams(routeSearch)}
           <Logs {timezone} job={params.get('job') || undefined} initialOutcome={params.get('outcome') ?? ''}
-            initialAttempt={params.get('attempt') || undefined} standalone revision={logsVersion} refresh={logsRefresh}/>
+            initialAttempt={params.get('attempt') || undefined} standalone revision={logsVersion}/>
         {/key}
       {:else if route === '/settings'}
         <header class="page-head"><h1>Settings</h1><button class="refresh icon" aria-label="Refresh settings" title="Refresh settings" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={16}/></button></header>

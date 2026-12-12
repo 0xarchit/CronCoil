@@ -190,7 +190,7 @@ test('two public pages share one job with independent labels, visibility, and co
     assert.deepEqual([unchanged.next, unchanged.revision], [job.next, job.revision]);
   });
 
-test('the visible Jobs page refreshes after a scheduled run', { skip: !executablePath, timeout: 30_000 }, async t => {
+test('Jobs stays idle until manually refreshed and history loads on demand', { skip: !executablePath, timeout: 30_000 }, async t => {
   await bundleWorker();
   const mf = await runtime({ onFetch: () => new Response(null, { status: 204 }) });
   t.after(() => mf.dispose());
@@ -228,8 +228,11 @@ test('the visible Jobs page refreshes after a scheduled run', { skip: !executabl
   await page.clock.runFor(31_000);
   assert.equal(jobsReads, readsBeforeNavigation, 'A hidden dashboard does not poll');
   await page.evaluate(() => { delete document.hidden; });
-  await page.route('**/api/v1/jobs', route => route.fulfill({ status: 503, json: { message: 'Test refresh failure' } }));
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
   await page.clock.runFor(31_000);
+  assert.equal(jobsReads, readsBeforeNavigation, 'A visible dashboard does not poll after regaining focus');
+  await page.route('**/api/v1/jobs', route => route.fulfill({ status: 503, json: { message: 'Test refresh failure' } }));
+  await page.getByRole('button', { name: 'Refresh jobs' }).click();
   const stale = page.getByRole('status').filter({ hasText: 'Showing the last loaded data' });
   await stale.waitFor();
   assert.equal(await row.isVisible(), true);
@@ -239,7 +242,7 @@ test('the visible Jobs page refreshes after a scheduled run', { skip: !executabl
   assert.equal(await row.getByText('success', { exact: true }).count(), 0);
   await api('jobs/' + job.id + '/run', 'POST');
   await eventually(async () => (await api('jobs/' + job.id)).result.last === 'success');
-  await page.clock.runFor(31_000);
+  await page.getByRole('button', { name: 'Refresh jobs' }).click();
   await row.getByText('success', { exact: true }).waitFor({ timeout: 3000 });
   await page.getByRole('combobox', { name: 'Filter by last result' }).selectOption('failure');
   await page.getByRole('heading', { name: 'No matching jobs' }).waitFor();
@@ -378,13 +381,14 @@ test('production dashboard schedules an India-time job that executes with the br
       const outcomes = mobile.getByRole('combobox', { name: 'Filter by outcome' });
       const nextLogs = () => mobile.waitForResponse(response => new URL(response.url()).pathname === '/api/v1/logs');
       await Promise.all([nextLogs(), outcomes.selectOption('success')]);
-      await mobile.getByText('Use Refresh to check filtered logs again.').waitFor();
       const filteredReads = logReads();
       await mobile.clock.runFor(31_000);
       assert.equal(logReads(), filteredReads, 'A filtered log view does not repeat a potentially full scan');
       await Promise.all([nextLogs(), mobile.getByRole('button', { name: 'Refresh logs' }).click()]);
       await Promise.all([nextLogs(), outcomes.selectOption('')]);
-      await Promise.all([nextLogs(), mobile.clock.runFor(31_000)]);
+      const unfilteredReads = logReads();
+      await mobile.clock.runFor(31_000);
+      assert.equal(logReads(), unfilteredReads, 'Unfiltered logs also stay idle');
       await mobile.getByRole('button', { name: 'Open navigation' }).click();
       await mobile.getByRole('button', { name: 'Dark mode' }).click();
       assert.equal(await mobile.locator('html').getAttribute('data-theme'), 'dark');

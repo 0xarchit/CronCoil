@@ -7,8 +7,8 @@
 {/if}
 <div class="skeleton-stack" role="status" aria-label={'Loading ' + title.toLowerCase()}>
   {#if layout === 'overview'}
-    <div class="stats" aria-hidden="true">
-      {#each [1, 2, 3, 4] as card (card)}
+    <div class="stats overview-stats" aria-hidden="true">
+      {#each [1, 2, 3] as card (card)}
         <div class="panel stat skeleton-stat"><span class="skeleton line short"></span><span class="skeleton number"></span><span class="skeleton line"></span></div>
       {/each}
     </div>

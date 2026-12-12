@@ -1,11 +1,11 @@
 <script lang="ts">
-  import { Activity, ArrowUpRight, CalendarClock, CheckCircle2, Clock3, Timer, TriangleAlert } from '@lucide/svelte';
+  import { Activity, ArrowUpRight, CalendarClock, CheckCircle2, Clock3, TriangleAlert } from '@lucide/svelte';
   import { onDestroy } from 'svelte';
   import { api, message, when } from './client';
   import type { Analytics, AnalyticsHistory, HistoryRange } from './model';
   import RangePicker from './RangePicker.svelte';
-  let { data, timezone, saveWriteMode, now, retention, job, compact = false }: {
-    data: Analytics; timezone: string; saveWriteMode: boolean; now?: number; retention: number; job?: string; compact?: boolean;
+  let { data, timezone, now, retention }: {
+    data: Analytics; timezone: string; now?: number; retention: number;
   } = $props();
 
   const count = new Intl.NumberFormat('en-IN').format;
@@ -45,8 +45,8 @@
     request = new AbortController();
     const signal = request.signal;
     pending = true;
-    const query = new URLSearchParams({ range: value });
-    if (job) query.set('job', job);
+    const query = new URLSearchParams({ range: value, activity: '1' });
+    if (force) query.set('refresh', 'fresh');
     try {
       const result = await api<AnalyticsHistory & { at: number }>('analytics?' + query, 'GET', undefined, signal);
       if (!signal.aborted) history[value] = result;
@@ -59,26 +59,19 @@
   }
 </script>
 
-<div class="stats" class:compact>
-  {#if !compact}
+<div class="stats overview-stats">
     <section class="panel stat"><h2><span class="metric-icon"><CalendarClock size={17}/></span> <a href="/jobs">Scheduled jobs</a></h2>
       <strong>{count(data.total)}</strong><p>{count(data.active)} active <span aria-hidden="true">·</span> {count(data.paused)} paused</p>
     </section>
-  {/if}
   <section class="panel stat"><h2><span class="metric-icon"><Activity size={17}/></span> Executions</h2>
     <strong>{snapshot ? count(total) : '—'}</strong><p>{snapshot ? count(snapshot.success) + ' succeeded · ' + count(snapshot.failures) + ' unsuccessful' : 'Waiting for range data'}</p>
   </section>
   <section class="panel stat"><h2><span class="metric-icon"><CheckCircle2 size={17}/></span> Run success rate</h2>
     <strong>{snapshot && total ? (100 * snapshot.success / total).toFixed(1) + '%' : '—'}</strong><p>{snapshot && total ? count(snapshot.success) + ' of ' + count(total) + ' runs · ' + rangeLabel : snapshot ? 'No runs yet in this period' : 'Waiting for range data'}</p>
   </section>
-  <section class="panel stat"><h2><span class="metric-icon"><Timer size={17}/></span> Recorded latency</h2>
-    <strong>{snapshot?.latency == null ? '—' : count(Math.round(snapshot.latency))}{#if snapshot?.latency != null}<span class="stat-unit">ms</span>{/if}</strong>
-    <p>{!snapshot ? 'Waiting for range data' : snapshot.latency == null ? 'No timed HTTP attempts' : saveWriteMode ? 'Average · retained attempts only' : 'Average · completed HTTP attempts'}</p>
-  </section>
 </div>
 
-<div class:overview-grid={!compact}>
-  {#if !compact}
+<div class="overview-grid">
     <section class="panel section attention-panel">
       <div class="section-heading"><div><h2>Recent failures</h2><p class="help">From the latest retained attempts</p></div><a class="subtle-link" href="/logs?outcome=unsuccessful">View logs <ArrowUpRight size={14}/></a></div>
       {#if !data.recent.length}
@@ -93,7 +86,6 @@
         {/each}</ul>
       {/if}
     </section>
-  {/if}
   <section class="panel section activity-panel">
     <div class="section-heading activity-head">
       <div><h2>Execution activity</h2><p class="help">Last {rangeLabel}{retention < (range === '30d' ? 30 : 7) && range !== '24h' ? ' · ' + retention + '-day retention' : ''}</p>
@@ -131,7 +123,6 @@
       <div class="empty chart-empty"><span class="empty-icon"><Activity size={22}/></span><p>Execution activity appears after your first run.</p></div>
     {/if}
   </section>
-{#if !compact}
   <section class="panel section upcoming-panel">
     <div class="section-heading"><div><h2>Upcoming runs</h2><p class="help">{timezone}</p></div><a href="/jobs" class="subtle-link">View jobs <ArrowUpRight size={14}/></a></div>
     {#if !data.upcoming.length}<p class="help compact-empty">No upcoming runs.</p>{/if}
@@ -142,5 +133,4 @@
           {#if now}<small>{startsIn(job.next, now)}</small>{/if}</div></li>
     {/each}</ul>
   </section>
-{/if}
 </div>
