@@ -297,24 +297,30 @@ export class Store {
     const scope = job ? ' AND job_id = ?' : '';
     const args = job ? [job] : [];
     let reads = 0;
-    const read = <T,>(query: string) => {
-      const cursor = this.storage.sql.exec(query, since, ...args);
+    const read = <T,>(query: string, ...parameters: (number | string)[]) => {
+      const cursor = this.storage.sql.exec(query, ...parameters);
       const rows = cursor.toArray() as T[];
       reads += cursor.rowsRead;
       return rows;
     };
-    const history = read<{ day: number; success: number; failures: number }>(`
-      SELECT (finished / ${width}) * ${width} AS day, SUM(state = 'success') AS success,
-        SUM(state IN ('failure','interrupted')) AS failures
-      FROM runs WHERE finished >= ?${scope} GROUP BY day`);
+    type Counts = { success: number | null; failures: number | null };
+    const countRuns = "SUM(state = 'success') AS success, SUM(state IN ('failure','interrupted')) AS failures";
+    const grouped = includeLatency ? read<Counts & { day: number }>(`
+      SELECT (finished / ${width}) * ${width} AS day, ${countRuns}
+      FROM runs WHERE finished >= ?${scope} GROUP BY day`, since, ...args) : [];
     const activity = Array.from({ length: buckets }, (_, i) => {
       const date = start + i * width;
-      const data = history.find(item => item.day === date);
+      let data: Counts | undefined = grouped.find(item => item.day === date);
+      if (!includeLatency && date + width > since) {
+        // Bounded index ranges avoid SQLite's temporary GROUP BY table for the dashboard chart.
+        [data] = read<Counts>(`SELECT ${countRuns} FROM runs WHERE finished >= ? AND finished < ?${scope}`,
+          Math.max(date, since), date + width, ...args);
+      }
       const iso = new Date(date).toISOString();
       return { day: range === '24h' ? iso : iso.slice(0, 10), success: data?.success ?? 0, failures: data?.failures ?? 0 };
     });
     const latency = includeLatency ? read<{ latency: number | null }>(
-      'SELECT AVG(duration) AS latency FROM attempts WHERE started >= ? AND status IS NOT NULL' + scope)[0].latency : null;
+      'SELECT AVG(duration) AS latency FROM attempts WHERE started >= ? AND status IS NOT NULL' + scope, since, ...args)[0].latency : null;
     return { reads, history: { latency, activity, success: activity.reduce((sum, row) => sum + row.success, 0),
       failures: activity.reduce((sum, row) => sum + row.failures, 0) } };
   }
