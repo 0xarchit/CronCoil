@@ -13,5 +13,5 @@
   "bin": { "croncoil": "./bin.mjs" },
   "exports": "./commands.mjs",
   "files": ["*.mjs", "README.md", "LICENSE"],
-  "dependencies": { "wrangler": "4.169.0" }
+  "dependencies": { "wrangler": "4.173.1" }
 }
