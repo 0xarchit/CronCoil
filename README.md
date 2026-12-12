@@ -26,14 +26,14 @@ The CLI is also mirrored as `@0xarchit/croncoil` for users who install from GitH
 2. Go to **Jobs → New job**. Enter the endpoint URL, approve its hostname in the editor, choose **One-time run**, and schedule it a few minutes ahead.
 3. Save the job and check its last result in **Jobs** after it runs. Use **Run now** on a saved job to test it immediately.
 
-Use **Monitors** to link an existing cron job to a named monitor. You can also add one under **Monitors for this job** on the job’s details page. Multiple monitors can share a job’s schedule and run results. Open the linked job and select **Show history** or **Show timing charts** to inspect its recorded runs.
+**Monitors** shows the health of existing jobs. To make a service page, set its title to the service name and choose the jobs to share. For example, a Contest Sync status page can list its main server and three Workers as individual checks. Every job keeps its existing schedule and history. Use **Add to public status** from the job’s details to preselect it.
 
 ## Incidents, external jobs, and status pages
 
 - An **incident** opens after two failed monitor runs, once each run has finished retrying. Open **Operations** to acknowledge it. The next successful run resolves it.
 - **Maintenance** lets you choose the monitors and the window in your workspace timezone. Checks keep running and alerts are muted while the window is active.
-- **Heartbeat monitors** watch jobs that run elsewhere. Create one in **Operations**, save its URL and token, and send an HTTP `POST` with the token as a Bearer credential after the external job succeeds. Configure default notification destinations in **Settings** to receive missed-deadline and recovery alerts.
-- **Public status** shares the monitors and display names you select. Use **Operations → Public status page** to enable it and copy the link. Disabling or rotating a link can take up to 30 seconds to reach visitors.
+- **Heartbeat monitors** watch jobs that run elsewhere. Create one in **Monitors → Monitor settings**, save its URL and token, and send an HTTP `POST` with the token as a Bearer credential after the external job succeeds. Configure default notification destinations in **Settings** to receive missed-deadline and recovery alerts.
+- **Public status** shows each selected job under its public display name. Use **Monitors → Monitor settings → Public status page** to enable it and copy the link. Disabling or rotating a link can take up to 30 seconds to reach visitors.
 
 Use **24h**, **7d**, or **30d** in Overview and the latency trend view. Charts show the history CronCoil retained. Save Write Mode prioritizes errors, so latency samples can be sparse. If you need a longer chart, choose a longer retention period in Settings. The Logs method filter marks older attempts without a recorded method as **Unknown method**.
 

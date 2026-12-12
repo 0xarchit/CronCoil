@@ -44,6 +44,7 @@
   const routes = /^\/jobs\/([^/]+)(\/edit)?\/?$/;
   let route = $state(path());
   let routeSearch = $state(location.search);
+  let monitorSettingsOpen = $state(new URLSearchParams(location.search).has('publish'));
   let authenticated = $state(false);
   let booting = $state(true);
   let loadingPath = $state<string>();
@@ -115,7 +116,11 @@
     try { localStorage.setItem('croncoil-sidebar', sidebarCollapsed ? 'collapsed' : 'pinned'); } catch { /* Storage can be unavailable. */ }
   }
   function changeRoute(path: string, replace = false) {
-    if (path === location.pathname + location.search) { mobileOpen = false; return; }
+    if (path === location.pathname + location.search) {
+      if (route === '/monitors' && new URLSearchParams(routeSearch).has('publish')) monitorSettingsOpen = true;
+      mobileOpen = false;
+      return;
+    }
     if (replace) history.replaceState(null, '', path); else history.pushState(null, '', path);
     syncRoute(true);
   }
@@ -123,6 +128,7 @@
     confirmation?.close();
     route = path();
     routeSearch = location.search;
+    monitorSettingsOpen = new URLSearchParams(routeSearch).has('publish');
     if (dataPage(route) === '/jobs') {
       search = filter = resultFilter = '';
     }
@@ -431,8 +437,13 @@
       {:else if route === '/operations'}
         <Operations {timezone}/>
       {:else if route === '/monitors'}
-        <header class="page-head"><h1>Monitors</h1>
-          <div class="actions"><a class="button" href="/operations">Public status settings</a></div></header>
+        {@const publishJobId = new URLSearchParams(routeSearch).get('publish')}
+        <header class="page-head"><h1>Monitors</h1></header>
+        {#key routeSearch}
+          <details class="operation-form" bind:open={monitorSettingsOpen}><summary>Monitor settings</summary>
+            {#if monitorSettingsOpen}<Operations {timezone} monitorSettings {publishJobId}/>{/if}
+          </details>
+        {/key}
         <JobMonitors {jobs} {timezone} refreshing={refreshing}/>
       {:else if route === '/jobs'}
         <header class="page-head dashboard-head"><h1>{pageLabel}</h1>
@@ -481,8 +492,8 @@
         <a class="back" href={monitor ? '/monitors' : '/jobs'}><ChevronLeft size={16}/> {monitor ? 'Monitors' : 'Jobs'}</a>
         <header class="page-head"><div><h1>{details.name}</h1><p>{details.description || details.scheduleDescription}</p></div>
           <div class="actions"><button disabled={!!jobActions[details.id]} onclick={() => action(details!, 'run')}>{#if jobActions[details.id] === 'run'}<LoaderCircle class="spin" size={16}/>{:else}<Zap size={16}/>{/if} Run now</button>
+            <a class="button" href={'/monitors?publish=' + details.id}>Add to public status</a>
             <a class="button primary" href={'/jobs/' + details.id + '/edit'}><Pencil size={16}/> Edit</a></div></header>
-        {#key details.id}<JobMonitors jobs={[details]} {timezone} single/>{/key}
         <section class="panel section">
           <div class="section-heading"><h2>Configuration</h2><span class={'badge ' + details.state}>{details.state === 'blocked' ? 'Blocked by minimum interval' : details.state}</span></div>
           <dl class="details"><div><dt>Last result</dt><dd>{#if details.last}<span class={'badge ' + details.last}>{details.last}</span>{:else}Awaiting first run{/if}</dd></div>

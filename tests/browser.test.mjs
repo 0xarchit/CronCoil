@@ -60,6 +60,10 @@ test('dashboard operations, row actions and retained ranges work on desktop and 
     await page.getByRole('table', { name: 'Scheduled jobs' }).waitFor();
     assert.ok(await page.locator('.shell').evaluate(el => el.classList.contains('compact-tables')));
     await page.getByRole('link', { name: 'Operations', exact: true }).click();
+    await page.getByRole('heading', { name: 'Incidents' }).waitFor();
+    assert.equal(await page.getByRole('heading', { name: 'Public status page' }).count(), 0);
+    await page.getByRole('link', { name: 'Monitors', exact: true }).click();
+    await page.locator('summary').filter({ hasText: 'Monitor settings' }).click();
     await page.getByText('New heartbeat monitor', { exact: true }).click();
     const heartbeatForm = page.getByRole('form', { name: 'New heartbeat monitor' });
     await heartbeatForm.getByLabel('Monitor name').fill('Nightly import');
@@ -89,6 +93,7 @@ test('dashboard operations, row actions and retained ranges work on desktop and 
     assert.equal(await page.getByRole('link', { name: 'Open public status' }).getAttribute('href'), link);
     await rotate.click();
     await rotation.getByRole('button', { name: 'Rotate link', exact: true }).click();
+    await rotation.waitFor({ state: 'hidden' });
     await eventually(async () => (await page.getByRole('link', { name: 'Open public status' }).getAttribute('href')) !== link);
     for (const width of [390, 768, 1024, 1440]) {
       await page.setViewportSize({ width, height: 900 });
@@ -103,7 +108,7 @@ test('dashboard operations, row actions and retained ranges work on desktop and 
     assert.deepEqual(errors, []);
   });
 
-test('one existing job supports multiple named monitors and publishes both from its run results',
+test('two existing jobs appear individually on one public status page',
   { skip: !executablePath, timeout: 45_000 }, async t => {
     await bundleWorker();
     const fetched = [];
@@ -141,31 +146,39 @@ test('one existing job supports multiple named monitors and publishes both from 
     const { result: [job] } = await api('jobs');
     await eventually(async () => (await api('jobs/' + job.id)).result.last === 'success');
     assert.deepEqual(fetched, [requestUrl]);
-    const form = page.getByRole('form', { name: 'Link existing job to a monitor' });
-    await form.getByLabel('Monitor name').fill('Frontend monitor');
-    await form.getByRole('button', { name: 'Add monitor' }).click();
-    await page.getByText('Frontend monitor', { exact: true }).waitFor();
-    await page.goto((await mf.ready).origin + '/monitors');
-    await form.getByLabel('Existing cron job').selectOption(job.id);
-    await form.getByLabel('Monitor name').fill('API monitor');
-    await form.getByRole('button', { name: 'Add monitor' }).click();
-    await page.getByText('API monitor', { exact: true }).waitFor();
-    const { result: jobs } = await api('jobs');
-    assert.deepEqual(jobs.map(item => [item.id, item.next, item.revision]), [[job.id, job.next, job.revision]]);
-
-    await page.getByRole('link', { name: 'Public status settings' }).click();
+    const other = await api('jobs', 'POST', {
+      name: 'Private worker name', enabled: false,
+      schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 5 } },
+      request: { url: 'https://' + receiver + '/worker' },
+    });
+    assert.equal(other.status, 201);
+    await page.getByRole('link', { name: 'Add to public status' }).click();
     const publicForm = page.getByRole('form', { name: 'Public status page settings' });
-    for (const [monitor, label] of [['Frontend monitor', 'Frontend availability'], ['API monitor', 'API availability']]) {
-      const entry = publicForm.locator('.public-choice').filter({ hasText: monitor });
-      await entry.getByRole('checkbox', { name: monitor }).check();
-      await entry.getByLabel('Public display name').fill(label);
-    }
+    await publicForm.getByLabel('Page title').fill('Contest Sync');
+    const frontend = publicForm.locator('.public-choice').filter({ hasText: 'My first check' });
+    assert.equal(await frontend.getByRole('checkbox').isChecked(), true);
+    await frontend.getByLabel('Public display name').fill('Frontend availability');
+    const worker = publicForm.locator('.public-choice').filter({ hasText: 'Private worker name' });
+    await worker.getByRole('checkbox').check();
+    await worker.getByLabel('Public display name').fill('API availability');
     await publicForm.getByRole('button', { name: 'Enable status page' }).click();
     const statusUrl = await page.getByRole('link', { name: 'Open public status' }).getAttribute('href');
     const markup = await (await page.request.get((await mf.ready).origin + statusUrl)).text();
     assert.match(markup, /Frontend availability/);
     assert.match(markup, /API availability/);
-    assert.doesNotMatch(markup, /private=fixture|My first check/);
+    assert.match(markup, /Contest Sync/);
+    assert.doesNotMatch(markup, /private=fixture|My first check|Private worker name/);
+    const { result: jobs } = await api('jobs');
+    assert.equal(jobs.length, 2);
+    const unchanged = jobs.find(item => item.id === job.id);
+    assert.deepEqual([unchanged.next, unchanged.revision], [job.next, job.revision]);
+    await worker.getByRole('checkbox').uncheck();
+    await publicForm.getByRole('button', { name: 'Save page' }).click();
+    await eventually(async () => {
+      const saved = (await api('monitoring')).result.statusPage;
+      return saved?.entries.length === 1 && saved.entries[0].id === job.id;
+    });
+    assert.equal((await api('jobs')).result.length, 2);
   });
 
 test('the visible Jobs page refreshes after a scheduled run', { skip: !executablePath, timeout: 30_000 }, async t => {
@@ -198,7 +211,7 @@ test('the visible Jobs page refreshes after a scheduled run', { skip: !executabl
   await row.waitFor();
   const readsBeforeNavigation = jobsReads;
   await page.getByRole('link', { name: 'Monitors', exact: true }).click();
-  await page.getByRole('list', { name: 'Linked job monitors' }).getByRole('link', { name: 'Refresh fixture' }).waitFor();
+  await page.getByRole('list', { name: 'Job monitors' }).getByRole('link', { name: 'Refresh fixture', exact: true }).waitFor();
   await page.getByRole('link', { name: 'Jobs', exact: true }).click();
   await row.waitFor();
   assert.equal(jobsReads, readsBeforeNavigation, 'Jobs and Monitors reuse the same fresh list');

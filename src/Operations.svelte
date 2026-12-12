@@ -13,7 +13,9 @@
   import Panel from './Panel.svelte';
   import StatusBadge from './StatusBadge.svelte';
 
-  let { timezone }: { timezone: string } = $props();
+  let { timezone, monitorSettings = false, publishJobId = null }: {
+    timezone: string; monitorSettings?: boolean; publishJobId?: string | null;
+  } = $props();
   const heartbeatLabels = { waiting: 'Awaiting first ping', healthy: 'Receiving pings', overdue: 'Deadline missed', disabled: 'Token revoked' };
   let workspace = $state<MonitoringState>();
   let jobs = $state<Job[]>([]);
@@ -43,7 +45,11 @@
     ...jobs.filter(job => monitoredJobIds.has(job.id)).map(job => ({ id: job.id, name: job.name })),
     ...(workspace?.heartbeats ?? []).map(({ id, name }) => ({ id, name })),
   ]);
-  let publicChoices = $derived([...jobMonitors, ...(workspace?.heartbeats ?? [])]);
+  let publicChoices = $derived([
+    ...jobs,
+    ...jobMonitors.filter(monitor => monitor.id !== monitor.jobId && workspace?.statusPage?.entries.some(entry => entry.id === monitor.id)),
+    ...(workspace?.heartbeats ?? []),
+  ]);
 
   function updateStatusForm(page: StatusPage | null) {
     pageTitle = page?.title ?? 'Service status';
@@ -62,7 +68,10 @@
         includeJobs ? api<JobMonitor[]>('job-monitors', 'GET', undefined, signal) : undefined,
       ]);
       if (signal.aborted) return;
-      if (!workspace) updateStatusForm(next.statusPage);
+      if (!workspace) {
+        updateStatusForm(next.statusPage);
+        if (publishJobId && list?.some(job => job.id === publishJobId) && !(publishJobId in publicNames)) publicNames[publishJobId] = '';
+      }
       workspace = next;
       if (list) jobs = list;
       if (monitors) jobMonitors = monitors;
@@ -152,15 +161,23 @@
 {/snippet}
 
 <ConfirmAction bind:this={confirmation}/>
-<PageHeading title="Operations" description="Track outages, planned downtime, external jobs, and the status you share.">
-  {#snippet actions()}<IconButton label="Refresh operations" disabled={fetching || !!pending} onclick={() => refresh(true)}><RefreshCw size={16} class={fetching ? 'spin' : ''}/></IconButton>{/snippet}
-</PageHeading>
+{#snippet refreshButton(label: string)}
+  <IconButton {label} disabled={fetching || !!pending} onclick={() => refresh(true)}><RefreshCw size={16} class={fetching ? 'spin' : ''}/></IconButton>
+{/snippet}
+{#if monitorSettings}
+  <div class="actions">{@render refreshButton('Refresh monitor settings')}</div>
+{:else}
+  <PageHeading title="Operations" description="Track outages and planned downtime.">
+    {#snippet actions()}{@render refreshButton('Refresh operations')}{/snippet}
+  </PageHeading>
+{/if}
 
 {#if feedback}<ActionNotice text={feedback} dismiss={() => feedback = ''}/>{/if}
 {#if loadIssue}<p class="error" role="alert">{loadIssue}<button type="button" onclick={() => refresh(true)}>Retry</button></p>{/if}
 {#if !workspace && fetching}<PageSkeleton title="Loading operations" layout="rows"/>{/if}
 {#if workspace}
   <div class="operations-grid">
+    {#if !monitorSettings}
     <Panel title="Incidents" description="Two consecutive failed runs open an incident. The next successful run resolves it.">
       {@render issue('incidents')}
       {#if !workspace.incidents.length}<EmptyState text="No incidents recorded."/>{:else}
@@ -201,6 +218,7 @@
       </details>
     </Panel>
 
+    {:else}
     <Panel title="Heartbeat monitors" description="Watch scheduled tasks that run outside CronCoil. Missed deadlines use your default notification settings.">
       {@render issue('heartbeat')}
       {#if credential}
@@ -234,7 +252,7 @@
       </details>
     </Panel>
 
-    <Panel title="Public status page" description="Share the results of existing cron jobs and heartbeat monitors under public display names.">
+    <Panel title="Public status page" description="Select the jobs and heartbeats this page should show, then give each a public display name.">
       {@render issue('status')}
       {#if workspace.statusPage}
         <div class="actions"><a class="button" href={'/status/' + workspace.statusPage.slug} target="_blank" rel="noopener noreferrer">Open public status</a>
@@ -249,10 +267,11 @@
             <div class="public-choice"><label class="check"><input type="checkbox" checked={choice.id in publicNames}
               onchange={event => { if (event.currentTarget.checked) publicNames[choice.id] = ''; else delete publicNames[choice.id]; }}/> {choice.name}</label>
               {#if choice.id in publicNames}<label>Public display name<input required maxlength="100" bind:value={publicNames[choice.id]}/></label>{/if}</div>
-          {:else}<p class="help"><a href="/monitors">Link an existing job</a> or create a heartbeat monitor first.</p>{/each}
+          {:else}<p class="help">Create a job or heartbeat first.</p>{/each}
         </fieldset>
         <div class="actions"><button class="primary" disabled={!!pending || !publicChoices.some(choice => choice.id in publicNames)}>{workspace.statusPage ? 'Save page' : 'Enable status page'}</button></div>
       </form>
     </Panel>
+    {/if}
   </div>
 {/if}

@@ -46,7 +46,7 @@ export class Monitoring {
     const monitor = this.db.one<{ job_id: string }>('SELECT job_id FROM job_monitors WHERE id = ?', id);
     if (monitor) return this.db.job(monitor.job_id);
     const job = this.db.job(id);
-    return job && monitorTags(this.db.config(job).tags) ? job : undefined;
+    return job;
   }
 
   state(now: number): MonitoringState {

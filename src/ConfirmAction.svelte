@@ -20,6 +20,12 @@
 
   export function close() { open = false; }
 
+  function confirm() {
+    const action = request?.run;
+    open = false;
+    action?.();
+  }
+
   function restoreFocus(event: Event) {
     event.preventDefault();
     const trigger = request?.trigger;
@@ -42,7 +48,7 @@
       <AlertDialog.Description class="confirmation-description">{request?.description}</AlertDialog.Description>
       <div class="confirmation-actions">
         <AlertDialog.Cancel bind:ref={cancelButton}>Cancel</AlertDialog.Cancel>
-        <AlertDialog.Action class="confirmation-submit" onclick={() => request?.run()}>{request?.label}</AlertDialog.Action>
+        <button type="button" class="confirmation-submit" onclick={confirm}>{request?.label}</button>
       </div>
     </AlertDialog.Content>
   </AlertDialog.Portal>
