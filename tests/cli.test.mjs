@@ -14,7 +14,6 @@ const candidate = '7f9de777-e211-49d4-a649-ea59d2c060a1';
 const release = '0.3.0', original = '0.2.0';
 const bundle = { schema: 1, version: release, compatibilityDate: '2026-11-27', module: 'export default {};',
   assets: [{ path: 'index.html', content: Buffer.from('test page').toString('base64') }] };
-const blob = JSON.stringify(bundle);
 const metadata = { schema: 1, version: release, minCli: '0.2.2', minSource: original, rollbackCompatible: true };
 const asset = (name, content) => ({ name, size: Buffer.byteLength(content), state: 'uploaded', digest: 'sha256:' + digest(content) });
 const plain = text => ({ type: 'plain_text', text });
@@ -26,6 +25,7 @@ const bindings = (version, install = uuid) => ({
 });
 
 function fixture(opts = {}) {
+  const blob = JSON.stringify({ ...bundle, statusEdgeCache: opts.statusEdgeCache });
   const writes = [], lines = [], probes = [], assetHashes = [], records = new Map(), backups = new Map();
   const workers = new Map([[account, [{ id: 'croncoil', tag: 'tag-a' }]], [other, [{ id: 'croncoil', tag: 'tag-b' }]]]);
   if (opts.empty) workers.set(account, []);
@@ -108,6 +108,8 @@ function fixture(opts = {}) {
         assert.ok(path.includes('/workers/workers/'));
         const payload = JSON.parse(init.body);
         assert.equal(payload.assets.jwt, 'asset-completion');
+        assert.deepEqual(payload.exports, opts.statusEdgeCache ?
+          { PublicStatus: { type: 'worker', cache: { enabled: true } } } : undefined);
         assert.equal(payload.modules[0].content_base64, Buffer.from(bundle.module).toString('base64'));
         assert.deepEqual(payload.bindings.find(item => item.name === 'CRONCOIL_ENCRYPTION_KEY'),
           { type: 'inherit', name: 'CRONCOIL_ENCRYPTION_KEY', version_id: 'baseline' });
@@ -217,6 +219,12 @@ test('packed update uses the sign-in credential, preserves bindings, and reconci
   await run(update, mock.dependencies);
   assert.equal(mock.writes.length, 4);
   assert.match(mock.lines.at(-2), /already on 0.3.0/);
+});
+
+test('a cache-enabled bundle configures only the public status entrypoint', async () => {
+  const mock = fixture({ statusEdgeCache: true });
+  await run(['update', '--account', account, '--worker', 'croncoil', '--expect-worker-tag', 'tag-a', '--yes'], mock.dependencies);
+  assert.equal(mock.active(), candidate);
 });
 
 test('offline CLI dry run skips workers with no bindings and refuses stale identity', async () => {

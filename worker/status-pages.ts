@@ -147,13 +147,14 @@ export class StatusPages {
     else this.db.write('INSERT INTO status_pages VALUES (?, ?, 1, ?, ?)', pageId, slug, now, config);
     this.cache.delete(slug);
     if (before) this.cache.delete(before.slug);
-    return pageId;
+    return { pageId, slugs: before && before.slug !== slug ? [before.slug, slug] : [slug] };
   }
   remove(id: string) {
     const row = this.row(id);
     this.db.write('DELETE FROM status_incidents WHERE page_id = ?', id);
     this.db.write('DELETE FROM status_pages WHERE id = ?', id);
     this.cache.delete(row.slug);
+    return row.slug;
   }
   saveIncident(pageId: string, input: Record<string, unknown>, now: number, edit: boolean) {
     const page = this.row(pageId);
@@ -180,6 +181,7 @@ export class StatusPages {
       id, pageId, startedAt, incident.resolvedAt, JSON.stringify(incident));
     this.db.write('UPDATE status_pages SET updated = ?, revision = revision + 1 WHERE id = ?', now, pageId);
     this.cache.delete(page.slug);
+    return page.slug;
   }
 
   invalidateHistory() {

@@ -14,6 +14,9 @@ export const installId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 export const assetRouting = {
   html_handling: 'none', not_found_handling: 'single-page-application', run_worker_first: ['/*', '!/assets/*'],
 };
+export const statusCacheExports = {
+  PublicStatus: { type: 'worker', cache: { enabled: true } },
+};
 
 function bindingMap(version) {
   const bindings = version?.resources?.bindings ?? version?.bindings;
@@ -116,6 +119,7 @@ export function cloudflare(token, fetcher = fetch) {
       body: {
         main_module: 'index.js', compatibility_date: bundle.compatibilityDate, compatibility_flags: baseline.flags,
         bindings, assets: { jwt, config: assetRouting },
+        ...(bundle.statusEdgeCache && { exports: statusCacheExports }),
         modules: [{ name: 'index.js', content_type: 'application/javascript+module',
           content_base64: Buffer.from(bundle.module).toString('base64') }],
         annotations: { 'workers/tag': 'croncoil-' + bundle.version },

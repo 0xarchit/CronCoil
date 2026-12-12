@@ -5,6 +5,9 @@
   "compatibility_date": "2026-11-27",
   "workers_dev": true,
   "preview_urls": false,
+  "exports": {
+    "PublicStatus": { "type": "worker", "cache": { "enabled": true } }
+  },
   "secrets": {
     "required": ["CRONCOIL_OWNER_TOKEN", "CRONCOIL_ENCRYPTION_KEY"]
   },

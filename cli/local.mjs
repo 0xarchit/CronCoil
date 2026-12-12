@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { mkdir, mkdtemp, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { assetRouting } from './cloudflare.mjs';
+import { assetRouting, statusCacheExports } from './cloudflare.mjs';
 
 const require = createRequire(import.meta.url);
 const wranglerBin = () => join(dirname(require.resolve('wrangler/package.json')), 'bin', 'wrangler.js');
@@ -69,6 +69,7 @@ export async function deployWithWrangler({ account, name, uuid, keys, bundle, to
     await writeFile(join(cwd, 'wrangler.json'), JSON.stringify({
       account_id: account, name, main: 'index.js', compatibility_date: bundle.compatibilityDate,
       workers_dev: true, preview_urls: false,
+      ...(bundle.statusEdgeCache && { exports: statusCacheExports }),
       vars: { CRONCOIL_INSTALL_ID: uuid, CRONCOIL_RELEASE: bundle.version },
       assets: { directory: './assets', binding: 'ASSETS', ...assetRouting },
       durable_objects: { bindings: [{ name: 'SCHEDULER', class_name: 'Scheduler' }] },

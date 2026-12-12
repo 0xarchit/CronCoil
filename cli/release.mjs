@@ -34,6 +34,7 @@ async function readBounded(response, limit) {
 
 export function checkBundle(bundle) {
   if (bundle?.schema !== 1 || !stableVersion(bundle.version) ||
+      (bundle.statusEdgeCache !== undefined && typeof bundle.statusEdgeCache !== 'boolean') ||
       !/^\d{4}-\d{2}-\d{2}$/.test(bundle.compatibilityDate) || typeof bundle.module !== 'string' ||
       !bundle.module || !Array.isArray(bundle.assets) || !bundle.assets.length) throw new Error('Invalid release bundle');
   const names = new Set();

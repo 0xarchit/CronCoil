@@ -2,8 +2,8 @@ import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
-import { checkBundle, checkReleaseMetadata, digest } from '../cli/release.mjs';
-import { assetRouting } from '../cli/cloudflare.mjs';
+import { checkBundle, checkReleaseMetadata, compare, digest } from '../cli/release.mjs';
+import { assetRouting, statusCacheExports } from '../cli/cloudflare.mjs';
 import { deployWithWrangler } from '../cli/local.mjs';
 
 const { values, positionals: [command] } = parseArgs({ allowPositionals: true, options: {
@@ -32,6 +32,13 @@ if (command === 'bundle') {
     schedulerHealth: true };
   checkReleaseMetadata(metadata, values.version);
   const config = JSON.parse(await readFile('wrangler.jsonc', 'utf8'));
+  const statusEdgeCache = config.exports?.PublicStatus?.cache?.enabled === true;
+  if (statusEdgeCache && (JSON.stringify(config.exports) !== JSON.stringify(statusCacheExports) || config.cache?.enabled)) {
+    throw new Error('CLI status cache configuration differs from Wrangler config');
+  }
+  if (statusEdgeCache && compare(metadata.minCli, '0.2.6') < 0) {
+    throw new Error('Public status edge caching requires CLI 0.2.6 or later');
+  }
   for (const [key, value] of Object.entries(assetRouting)) {
     if (JSON.stringify(config.assets[key]) !== JSON.stringify(value)) throw new Error('CLI asset routing differs from Wrangler config');
   }
@@ -45,6 +52,7 @@ if (command === 'bundle') {
   });
   if (result.error || result.status !== 0) throw result.error ?? new Error('Worker dry run failed');
   const bundle = checkBundle({ schema: 1, version: values.version, compatibilityDate: config.compatibility_date,
+    ...(statusEdgeCache && { statusEdgeCache }),
     module: await readFile(join(output, 'index.js'), 'utf8'), assets: await assets(config.assets.directory) });
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('CLOUDFLARE_')));
   await deployWithWrangler({ account: '0'.repeat(32), name: 'croncoil-dry-run',

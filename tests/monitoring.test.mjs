@@ -278,7 +278,9 @@ test('status pages share sources, isolate public settings and incidents, and hid
     components: [{ sourceType: 'heartbeat', sourceId: heartbeat.id, label: 'Daily task' }],
   });
   assert.equal(second.status, 201);
-  assert.equal((await publicPage('personal')).status, 404);
+  const unpublished = await publicPage('personal');
+  assert.equal(unpublished.status, 404);
+  assert.equal(unpublished.headers.get('cache-control'), 'no-store');
   assert.equal((await sessionClient(mf)('status-pages')).status, 401);
   const secondUrl = 'status-pages/' + second.result.id;
   assert.equal((await api(secondUrl, 'PUT', { ...second.result, published: true })).status, 200);
@@ -290,7 +292,11 @@ test('status pages share sources, isolate public settings and incidents, and hid
   });
   assert.equal(incident.status, 201);
   assert.equal(incident.result.health, 'Partial Outage');
-  let markup = await (await publicPage('contest')).text();
+  const publicResponse = await publicPage('contest?ignored=1');
+  assert.equal(publicResponse.headers.get('cache-control'), 'public, max-age=0, must-revalidate');
+  assert.equal(publicResponse.headers.has('cache-tag'), false);
+  assert.equal(publicResponse.headers.has('cloudflare-cdn-cache-control'), false);
+  let markup = await publicResponse.text();
   assert.match(markup, /Runner outage|Initial report/);
   const otherMarkup = await (await publicPage('personal')).text();
   assert.match(otherMarkup, /Daily task/);

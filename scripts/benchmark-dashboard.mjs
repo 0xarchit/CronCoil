@@ -15,9 +15,10 @@ const base = resolve('.wrangler/dashboard-benchmark');
 await mkdir(base, { recursive: true });
 if (!values.bundle) await bundleWorker();
 const source = await readFile(resolve(values.bundle ?? workerBundle, 'index.js'), 'utf8');
-assert.match(source, /export\s*\{\s*Scheduler,/);
+const schedulerExport = /(export\s*\{[^{}]*?\b)Scheduler(?=\s*[,}])/;
+assert.match(source, schedulerExport);
 const bundle = await mkdtemp(join(base, 'retention-worker-'));
-await writeFile(join(bundle, 'index.js'), source.replace(/export\s*\{\s*Scheduler,/, 'export { MeasuredScheduler as Scheduler,') + `
+await writeFile(join(bundle, 'index.js'), source.replace(schedulerExport, '$1MeasuredScheduler as Scheduler') + `
 class MeasuredScheduler extends Scheduler {
   constructor(ctx, env) {
     super(ctx, env);
@@ -245,6 +246,7 @@ if (!values.legacy && !values.baseline) {
     assert.ok(statusHead.readRows <= 5, `${fixture}: public HEAD read ${statusHead.readRows} rows`);
     assert.ok(statusRefresh.readRows <= 250, `${fixture}: public health refresh read ${statusRefresh.readRows} rows`);
     assert.ok(warmRange.readRows <= 15, `${fixture}: cached activity range read ${warmRange.readRows} rows`);
+    assert.ok(samples.activity.readRows <= runs + 150, `${fixture}: cold activity read ${samples.activity.readRows} rows`);
     assert.ok(idleAlarm.readRows <= 80, `${fixture}: idle alarm read ${idleAlarm.readRows} rows`);
     assert.ok(healthyAlarm.readRows <= 500, `${fixture}: three jobs read ${healthyAlarm.readRows} rows`);
     if (retryAlarm) assert.ok(retryAlarm.readRows <= 500, `${fixture}: a retry read ${retryAlarm.readRows} rows`);

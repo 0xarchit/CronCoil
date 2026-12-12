@@ -8,7 +8,7 @@ Run from the repository root with Node.js 24.
 npm ci
 npm run check
 npm test
-node scripts/cli-release.mjs bundle --version 0.2.2 --min-cli 0.2.2 --min-source 0.2.2
+node scripts/cli-release.mjs bundle --version 0.3.4 --min-cli 0.2.6 --min-source 0.3.3
 npm run check:cli-package
 ```
 
@@ -41,12 +41,15 @@ Use these checks for the canary:
 - Deploy on a fresh Cloudflare Worker with browser sign-in. Confirm credentials backup, dashboard login, and first scheduled job.
 - Update a disposable Worker running the oldest supported source release. Confirm the Worker identity, Scheduler namespace, secrets, jobs, history, and pending work survive the update. Check failure recovery and rollback when supported.
 - Exercise incidents, maintenance suppression, heartbeat pings, and public status privacy. Repeat the same healthy HTTP workload in both logging modes and compare SQLite writes. Inspect heartbeat, incident, and alarm writes independently.
+- For bundles that enable public status edge caching, verify repeat GETs hit the cache and that renaming, unpublishing, deleting, and updating incidents invalidate warmed pages. Check fresh deployments and upgrades on Cloudflare, where the edge cache is available.
 - Confirm `update --release VERSION` installs the requested version while the default path resolves GitHub Latest. For an unpublished CLI build, run `node cli/bin.mjs` with the same arguments.
 - If Version URLs are enabled and protected, set `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` for the optional dashboard-only pre-promotion check. Keep the preview probe shallow to avoid opening scheduler state there. Use the candidate CLI to verify the live scheduler after promotion.
 
 For the first GitHub-backed release with a fresh-install baseline, verify a live deploy and an already-current update check. Rehearse the first live forward upgrade when publishing the next supported release.
 
 Each supported release carries schema `1` metadata with `version`, `minCli`, `minSource`, and `rollbackCompatible`. New bundles advertise `schedulerHealth`. The candidate CLI checks the live dashboard and scheduler for those bundles. Older bundles keep their existing dashboard probe. Set the minimum CLI to a release with scheduler checks when making them mandatory for this Worker release. The CLI checks GitHub's SHA-256 digests for both assets. GitHub Releases is the approval source. Historical releases and the signed artifacts used by CLI 0.2.1 remain in the repository history.
+
+Publish CLI 0.2.6 or later before promoting a Worker release with `statusEdgeCache`. The CLI enables Workers Cache for the public status entrypoint during deployment and version upload.
 
 When rolling back to `0.2.2`, the previous code can continue HTTP scheduling against the additive schema. Operations views, maintenance alert suppression, heartbeat tracking, and public status are available again when the newer Worker returns. Heartbeat senders should expect their endpoint to be unavailable during the rollback.
 

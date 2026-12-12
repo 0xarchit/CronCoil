@@ -319,18 +319,18 @@ export class Scheduler extends DurableObject<Env> {
       if (!id && method === 'GET') return json(this.statusPages.list(now));
       if (!id && method === 'POST' || id && !action && method === 'PUT') {
         const input = await body(req);
-        const pageId = this.db.storage.transactionSync(() => this.statusPages.save(input, now, id));
-        return json(this.statusPages.detail(pageId, now), id ? 200 : 201);
+        const { pageId, slugs } = this.db.storage.transactionSync(() => this.statusPages.save(input, now, id));
+        return json(this.statusPages.detail(pageId, now), id ? 200 : 201, { 'x-croncoil-purge-status': slugs.join(',') });
       }
       if (id && !action && method === 'GET') return json(this.statusPages.detail(id, now));
       if (id && !action && method === 'DELETE') {
-        this.db.storage.transactionSync(() => this.statusPages.remove(id));
-        return json({ ok: true });
+        const slug = this.db.storage.transactionSync(() => this.statusPages.remove(id));
+        return json({ ok: true }, 200, { 'x-croncoil-purge-status': slug });
       }
       if (id && action === 'incidents' && (method === 'POST' || method === 'PUT')) {
         const input = await body(req);
-        this.db.storage.transactionSync(() => this.statusPages.saveIncident(id, input, now, method === 'PUT'));
-        return json(this.statusPages.detail(id, now), method === 'POST' ? 201 : 200);
+        const slug = this.db.storage.transactionSync(() => this.statusPages.saveIncident(id, input, now, method === 'PUT'));
+        return json(this.statusPages.detail(id, now), method === 'POST' ? 201 : 200, { 'x-croncoil-purge-status': slug });
       }
       notFound();
     }

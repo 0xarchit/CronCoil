@@ -1,8 +1,13 @@
+import { WorkerEntrypoint } from 'cloudflare:workers';
 import type { Env } from './env';
 import { validEncryptionKey, validToken } from './crypto';
 import { publicSlug } from './status-pages';
 import { renderStatus } from './status-page';
 export { Scheduler } from './scheduler';
+
+const noStore = { 'cache-control': 'no-store' };
+const purgeHeader = 'x-croncoil-purge-status';
+const statusTag = (slug: string) => 'croncoil-status-' + slug;
 
 function secured(response: Response) {
   const result = new Response(response.body, response);
@@ -12,8 +17,49 @@ function secured(response: Response) {
   result.headers.set('content-security-policy', "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
   return result;
 }
+async function publicStatus(req: Request, env: Env, cacheSlug?: string) {
+  try {
+    const scheduler = env.SCHEDULER.getByName('croncoil-installation');
+    const response = await scheduler.fetch(req);
+    if (!response.ok) return secured(new Response(null, { status: response.status, headers: noStore }));
+    const html = req.method === 'HEAD' ? null : renderStatus(await response.json<Parameters<typeof renderStatus>[0]>());
+    const result = secured(new Response(html, {
+      headers: {
+        'content-type': 'text/html; charset=utf-8',
+        'cache-control': 'public, max-age=0, must-revalidate',
+        ...(cacheSlug && {
+          'cloudflare-cdn-cache-control': 'public, max-age=15, must-revalidate',
+          'cache-tag': statusTag(cacheSlug),
+        }),
+      },
+    }));
+    result.headers.set('content-security-policy', "default-src 'none'; img-src 'self' https:; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'");
+    return result;
+  } catch {
+    return secured(new Response('Status temporarily unavailable', { status: 503, headers: noStore }));
+  }
+}
+
+export class PublicStatus extends WorkerEntrypoint<Env> {
+  async fetch(req: Request) {
+    const path = new URL(req.url).pathname;
+    if (req.method === 'POST' && path === '/status-cache/purge') {
+      const slugs = (await req.text()).split(',');
+      if (slugs.length > 2 || !slugs.every(slug => publicSlug.test(slug))) return new Response(null, { status: 400, headers: noStore });
+      const cache = this.ctx.cache;
+      const purged = !cache || (await cache.purge({
+        tags: slugs.map(statusTag), pathPrefixes: slugs.map(slug => '/status/' + slug),
+      })).success;
+      return new Response(null, { status: purged ? 204 : 503, headers: noStore });
+    }
+    const slug = /^\/status\/([^/]+)$/.exec(path)?.[1];
+    if (req.method !== 'GET' || !slug || !publicSlug.test(slug)) return new Response(null, { status: 404, headers: noStore });
+    return publicStatus(req, this.env, slug);
+  }
+}
+
 export default {
-  async fetch(req, env) {
+  async fetch(req, env, ctx) {
     const url = new URL(req.url);
     if (url.pathname === '/.well-known/croncoil') {
       if (req.method !== 'GET') return new Response(null, { status: 405, headers: { allow: 'GET' } });
@@ -34,30 +80,39 @@ export default {
         product: 'croncoil', version: env.CRONCOIL_RELEASE, ready, ...(checkScheduler && { schedulerReady }),
       }, { status: ready ? 200 : 503, headers: { 'cache-control': 'no-store' } }));
     }
-    const scheduler = env.SCHEDULER.getByName('croncoil-installation');
     const status = /^\/status\/([^/]+)$/.exec(url.pathname);
     if (status) {
-      const headers = { 'cache-control': 'no-store' };
-      if (!publicSlug.test(status[1])) return secured(new Response('Not found', { status: 404, headers }));
-      if (req.method !== 'GET' && req.method !== 'HEAD') return secured(new Response(null, { status: 405, headers: { ...headers, allow: 'GET, HEAD' } }));
+      if (!publicSlug.test(status[1])) return secured(new Response('Not found', { status: 404, headers: noStore }));
+      if (req.method !== 'GET' && req.method !== 'HEAD') return secured(new Response(null, { status: 405, headers: { ...noStore, allow: 'GET, HEAD' } }));
+      const request = new Request(url.origin + url.pathname, { method: req.method });
+      if (req.method === 'HEAD') return publicStatus(request, env);
       try {
-        const response = await scheduler.fetch(new Request(url.origin + url.pathname, { method: req.method }));
-        if (!response.ok) return secured(new Response(null, { status: response.status, headers }));
-        const html = req.method === 'HEAD' ? null : renderStatus(await response.json<Parameters<typeof renderStatus>[0]>());
-        const result = secured(new Response(html, {
-          headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=0, must-revalidate' },
-        }));
-        result.headers.set('content-security-policy', "default-src 'none'; img-src 'self' https:; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'");
+        const response = await ctx.exports.PublicStatus.fetch(request);
+        const result = new Response(response.body, response);
+        result.headers.delete('cache-tag');
+        result.headers.delete('cloudflare-cdn-cache-control');
         return result;
-      } catch { return secured(new Response('Status temporarily unavailable', { status: 503, headers })); }
+      } catch { return publicStatus(request, env); }
     }
+    const scheduler = env.SCHEDULER.getByName('croncoil-installation');
     if (url.pathname.startsWith('/api/')) {
       if (!url.pathname.startsWith('/api/v1/')) return secured(new Response('Not found', { status: 404 }));
       const internal = new Request(req);
       internal.headers.delete('x-croncoil-client');
       const client = req.headers.get('cf-connecting-ip');
       if (client) internal.headers.set('x-croncoil-client', client);
-      try { return secured(await scheduler.fetch(internal)); }
+      try {
+        const result = secured(await scheduler.fetch(internal));
+        const slugs = result.headers.get(purgeHeader);
+        result.headers.delete(purgeHeader);
+        if (result.ok && slugs) {
+          const purge = await ctx.exports.PublicStatus.fetch(url.origin + '/status-cache/purge', {
+            method: 'POST', body: slugs,
+          }).catch(() => null);
+          if (!purge?.ok) console.warn('Status page edge cache purge failed. Cached pages will expire.');
+        }
+        return result;
+      }
       catch { return secured(Response.json({ code: 'unavailable', message: 'Scheduler is temporarily unavailable' },
         { status: 503, headers: { 'cache-control': 'no-store' } })); }
     }
