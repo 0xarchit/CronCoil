@@ -133,6 +133,60 @@ test('a public page distinguishes manual-only results from blocked scheduling', 
   assert.match(await render(), /No recent scheduled results/);
 });
 
+test('public status reflects a manual recovery while retaining scheduled uptime history', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'status-recovery-'));
+  let mf = await runtime({ persist });
+  t.after(() => mf?.dispose());
+  let api = await login(mf);
+  const { result: settings } = await api('settings');
+  assert.equal((await api('settings', 'PUT', { ...settings, allowlist: [receiver] })).status, 200);
+  const created = await api('jobs', 'POST', {
+    name: 'Fixture job',
+    schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 5 } },
+    request: { url: 'https://' + receiver },
+  });
+  assert.equal(created.status, 201);
+  const job = created.result;
+  const { result: page, status } = await api('status-pages', 'POST', {
+    published: true, title: 'Service health',
+    components: [
+      { sourceType: 'job', sourceId: job.id, label: 'Default recovery' },
+      { sourceType: 'job', sourceId: job.id, label: 'Confirmed recovery', recoveryThreshold: 2 },
+    ],
+  });
+  assert.equal(status, 201);
+  await mf.dispose();
+  mf = undefined;
+
+  const dbDir = resolve(persist, 'do', '-Scheduler');
+  const sqlite = (await readdir(dbDir)).find(file => /^[a-f0-9]{64}\.sqlite$/.test(file));
+  const db = new DatabaseSync(resolve(dbDir, sqlite));
+  const failedAt = Date.now() - 5_000;
+  try {
+    db.prepare("UPDATE jobs SET last = 'failure', failures = 1 WHERE id = ?").run(job.id);
+    db.prepare(`INSERT INTO runs (id, job_id, job_name, revision, source, scheduled, state, finished)
+      VALUES (?, ?, ?, ?, 'scheduled', ?, 'failure', ?)`).run(crypto.randomUUID(), job.id, job.name, job.revision, failedAt, failedAt);
+  } finally { db.close(); }
+
+  mf = await runtime({ persist, onFetch: () => new Response(null, { status: 204 }) });
+  api = await login(mf);
+  const pagePath = 'status-pages/' + page.id;
+  const jobPath = 'jobs/' + job.id;
+  assert.equal((await api(pagePath)).result.health, 'Degraded Performance');
+  assert.equal((await api(jobPath + '/run', 'POST')).status, 202);
+  await eventually(async () => (await api(jobPath)).result.last === 'success');
+  assert.equal((await api('logs')).result.rows.length, 0, 'Successful attempt details are omitted in Save Write Mode');
+  const url = origin + '/status/' + page.slug;
+  const recovered = await (await mf.dispatchFetch(url)).text();
+  assert.match(recovered, /Default recovery<\/h3><span class="good">Operational/);
+  assert.match(recovered, /Awaiting recovery checks/);
+  assert.match(recovered, /0\.00% of sampled checks passed/);
+
+  assert.equal((await api(jobPath + '/run', 'POST')).status, 202);
+  await eventually(async () => (await api(jobPath + '/runs')).result.rows.filter(run => run.state === 'success').length === 2);
+  assert.equal((await api(pagePath)).result.health, 'Operational');
+});
+
 test('heartbeat deadlines survive restart and duplicate or revoked pings do not advance them', async t => {
   const persist = await mkdtemp(resolve('.wrangler', 'heartbeat-'));
   const alerts = [];

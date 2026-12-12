@@ -39,7 +39,7 @@ Status Pages can show results from several jobs and heartbeat monitors. Attachin
 
 ### How public health is calculated
 
-Job components use recent completed scheduled checks. Consecutive failures can signal an outage, and configured success, response time, or recovery thresholds can signal degradation. Missing, stale, paused or blocked monitoring appears as **Unknown** with an explanation. Heartbeats use their configured deadline and grace period. Maintenance and active public incidents are reflected on the page.
+Job components use recent scheduled checks for uptime, response time, and freshness. Once scheduled monitoring has results, completed manual runs also count toward consecutive failures and recovery. Configured thresholds can still show degradation after a successful check. Missing, stale, paused or blocked monitoring appears as **Unknown** with an explanation. Heartbeats use their configured deadline and grace period. Maintenance and active public incidents are reflected on the page.
 
 Daily bars and success percentages represent recorded checks, with at most 512 recent outcomes per source. Days without samples remain blank. Response-time percentiles use up to 100 retained scheduled attempt timings and only appear when timings exist. The public view refreshes from cached data, so health changes can take up to about a minute to reach visitors.
 

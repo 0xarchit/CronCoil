@@ -12,7 +12,7 @@ type PageConfig = Omit<ManagedStatusPage, 'id' | 'slug' | 'revision' | 'updatedA
 type PageRow = { id: string; slug: string; revision: number; updated: number; config: string };
 type Sample = { at: number; state: string };
 type Latency = { duration: number };
-type HistoryEvidence = Map<string, { samples: Sample[]; latency: Latency[] }>;
+type HistoryEvidence = Map<string, { samples: Sample[]; manual: Sample[]; latency: Latency[] }>;
 type Evidence = { state: PublicHealth; reason?: string; uptime: number | null; latency: number | null; bars: { day: number; total: number; success: number }[] };
 export type PublicStatusView = {
   title: string; description: string; logo: string; theme: StatusPageSettings['theme']; layout: StatusPageSettings['layout']; timezone: string;
@@ -229,18 +229,23 @@ export class StatusPages {
       const horizon = now - Math.max(7, days) * DAY;
       const samples = this.db.rows<Sample>(`SELECT finished AS at, state FROM runs
         WHERE job_id = ? AND source = 'scheduled' AND finished >= ?
-        ORDER BY finished DESC LIMIT ?`, job.id, horizon, sampleLimit)
-        .filter(sample => sample.state === 'success' || sample.state === 'failure');
+          AND state IN ('success', 'failure')
+        ORDER BY finished DESC LIMIT ?`, job.id, horizon, sampleLimit);
+      // Manual runs are serialized per job and indexed by enqueue time within a revision.
+      const manual = samples.length && samples[0].at >= now - 7 * DAY ? this.db.rows<Sample>(`SELECT finished AS at, state FROM runs
+        WHERE job_id = ? AND revision = ? AND source = 'manual' AND finished >= ?
+          AND state IN ('success', 'failure')
+        ORDER BY scheduled DESC LIMIT 20`, job.id, job.execution_revision, now - 7 * DAY) : [];
       const latency = withLatency ? this.db.rows<{ duration: number | null }>(`SELECT response_ms AS duration FROM runs
         WHERE job_id = ? AND source = 'scheduled' AND finished >= ?
         ORDER BY finished DESC LIMIT 100`, job.id, now - 7 * DAY).filter((row): row is Latency => row.duration !== null) : [];
       if (withLatency && !latency.length) latency.push(...this.db.rows<{ duration: number | null; source: string; status: number | null }>(
         'SELECT duration, source, status FROM attempts WHERE job_id = ? AND started >= ? ORDER BY started DESC LIMIT 100', job.id, now - 7 * DAY)
         .filter((row): row is Latency & typeof row => row.source === 'scheduled' && row.status !== null && row.duration !== null));
-      data = { samples, latency };
+      data = { samples, manual, latency };
       evidence.set(evidenceKey, data);
     }
-    const { samples, latency } = data;
+    const { samples, manual, latency } = data;
     const recent = samples.filter(sample => sample.at >= now - 7 * DAY);
     const displayed = days ? samples.filter(sample => sample.at >= (Math.floor(now / DAY) - days + 1) * DAY) : [];
     const observedSuccess = (results: Sample[]) => results.length
@@ -263,9 +268,10 @@ export class StatusPages {
     if (item.staleMinutes != null && (!recent[0] || now - recent[0].at > item.staleMinutes * 60_000) ||
         job.next !== null && now - job.next > 15 * 60_000) return { ...report, reason: 'Scheduled results are stale' };
     if (!recent.length) return { ...report, reason: 'No recent scheduled results' };
-    const firstSuccess = recent.findIndex(sample => sample.state === 'success');
-    if (recent[0].state === 'failure') return { ...report, state: (firstSuccess < 0 ? recent.length : firstSuccess) >= item.failureThreshold ? 'Major Outage' : 'Degraded Performance' };
-    const firstFailure = recent.findIndex(sample => sample.state === 'failure');
+    const checks = manual.length ? [...recent.slice(0, 20), ...manual].sort((a, b) => b.at - a.at) : recent;
+    const firstSuccess = checks.findIndex(sample => sample.state === 'success');
+    if (checks[0].state === 'failure') return { ...report, state: (firstSuccess < 0 ? checks.length : firstSuccess) >= item.failureThreshold ? 'Major Outage' : 'Degraded Performance' };
+    const firstFailure = checks.findIndex(sample => sample.state === 'failure');
     if (firstFailure > 0 && firstFailure < item.recoveryThreshold) return { ...report, state: 'Degraded Performance', reason: 'Awaiting recovery checks' };
     if (item.successThreshold !== null && recentSuccess !== null && recentSuccess < item.successThreshold) return { ...report, state: 'Degraded Performance', reason: 'Success rate below threshold' };
     if (item.latencyThreshold !== null && metric !== null && metric > item.latencyThreshold) return { ...report, state: 'Degraded Performance', reason: 'Latency above threshold' };
