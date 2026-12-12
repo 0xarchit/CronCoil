@@ -54,7 +54,7 @@ When rolling back to `0.2.2`, the previous code can continue HTTP scheduling aga
 
 1. Update the version in `cli/package.json` and `cli/package-lock.json` for a new CLI release.
 2. Run [Stage CronCoil CLI on npm](workflows/publish-npm.yml) on `main`. The workflow checks the tarball against the current Latest Worker release and stages it using the repository's `NPM_TOKEN` secret.
-3. A successful staging run triggers [Mirror CronCoil to GitHub Packages](workflows/mirror-github-package.yml). It publishes the same build as `@0xarchit/croncoil` using the staged tarball. To retry, dispatch the mirror with the successful staging run ID.
+3. After staging succeeds, the same run verifies the staged tarball's checksum and publishes that build as `@0xarchit/croncoil` to GitHub Packages. To retry the mirror, re-run failed jobs in the staging workflow.
 4. Review the staged `croncoil` version on npmjs.com under **Staged Packages**. The package owner completes the 2FA approval to publish. [npm staged publishing](https://docs.npmjs.com/staged-publishing/)
 
 Legacy Git-connected installs stay on their existing deployment flow. Keep their Worker name, SQLite Scheduler identity, and encryption key when redeploying. Keep CLI-managed Workers separate from Git deployments.
