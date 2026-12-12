@@ -23,11 +23,13 @@ async function publicStatus(req: Request, env: Env, cacheSlug?: string) {
     const response = await scheduler.fetch(req);
     if (!response.ok) return secured(new Response(null, { status: response.status, headers: noStore }));
     const html = req.method === 'HEAD' ? null : renderStatus(await response.json<Parameters<typeof renderStatus>[0]>());
+    // An older Scheduler can still serve requests while a new Worker version rolls out.
+    const cacheable = cacheSlug && response.headers.get('x-croncoil-status-cache') === 'ready';
     const result = secured(new Response(html, {
       headers: {
         'content-type': 'text/html; charset=utf-8',
-        'cache-control': 'public, max-age=0, must-revalidate',
-        ...(cacheSlug && {
+        'cache-control': cacheSlug && !cacheable ? 'no-store' : 'public, max-age=0, must-revalidate',
+        ...(cacheable && {
           'cloudflare-cdn-cache-control': 'public, max-age=15, must-revalidate',
           'cache-tag': statusTag(cacheSlug),
         }),

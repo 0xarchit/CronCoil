@@ -294,7 +294,7 @@ export class Scheduler extends DurableObject<Env> {
       }
       const slug = statusRoute[1];
       const page = this.statusPages.publicView(slug, now) ?? notFound();
-      return json(page);
+      return json(page, 200, { 'x-croncoil-status-cache': 'ready' });
     }
     const pingRoute = /^\/api\/v1\/heartbeat\/([^/]+)$/.exec(url.pathname);
     if (pingRoute && objectId.test(pingRoute[1]) && method === 'POST') {

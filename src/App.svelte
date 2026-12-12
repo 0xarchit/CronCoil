@@ -229,7 +229,9 @@
         page === '/settings' || isEditor ? get<{ targets: Notification[]; deliveries: Delivery[]; defaults: NotificationPolicy }>('notifications') : undefined,
       ]);
       if (controller.signal.aborted) return;
-      const loadedSettings = preferences ?? stats?.settings;
+      const loadedSettings = preferences ?? stats?.settings ??
+        (analyticsQuery.has('settings') ? await get<Settings>('settings') : undefined);
+      if (controller.signal.aborted) return;
       if (loadedSettings) { settings = loadedSettings; settingsLoaded = true; }
       if (list) jobs = list;
       if (stats) analyticsByPage[page] = stats;
