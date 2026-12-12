@@ -290,7 +290,11 @@ export class StatusPages {
     if (inactive) return { ...report, state: inactiveReport.state, reason: inactiveReport.reason };
     let current = evidence.get(job.id);
     if (!current) {
-      const scheduled = this.scheduledSamples(job.id, since, 20);
+      // A history sample loaded by this projection already contains the latest checks.
+      const cached = this.samples.get(job.id);
+      const scheduled = cached?.at === now
+        ? cached.rows.slice(0, 20).filter(sample => sample.at >= since)
+        : this.scheduledSamples(job.id, since, 20);
       const manual = scheduled.length ? this.db.rows<Sample>(`SELECT finished AS at, state FROM runs
         WHERE job_id = ? AND revision = ? AND source = 'manual' AND finished >= ?
           AND state IN ('success', 'failure')
