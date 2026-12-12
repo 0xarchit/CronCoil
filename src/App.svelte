@@ -218,17 +218,19 @@
     const id = match && page !== '/jobs/new' ? match[1] : undefined;
     const isEditor = page === '/jobs/new' || !!match?.[2];
     const analyticsQuery = new URLSearchParams({ dashboard: '1', activity: '1' });
+    if (page === '/' && !settingsLoaded) analyticsQuery.set('settings', '1');
     if (force) analyticsQuery.set('refresh', 'fresh');
     try {
       const [preferences, list, stats, job, channels] = await Promise.all([
-        page === '/settings' || !settingsLoaded ? get<Settings>('settings') : undefined,
+        page === '/settings' || (page !== '/' && !settingsLoaded) ? get<Settings>('settings') : undefined,
         cacheKey === '/jobs' ? get<Job[]>('jobs') : undefined,
-        page === '/' ? get<Analytics>('analytics?' + analyticsQuery) : undefined,
+        page === '/' ? get<Analytics & { settings?: Settings }>('analytics?' + analyticsQuery) : undefined,
         id ? get<Job>('jobs/' + id) : undefined,
         page === '/settings' || isEditor ? get<{ targets: Notification[]; deliveries: Delivery[]; defaults: NotificationPolicy }>('notifications') : undefined,
       ]);
       if (controller.signal.aborted) return;
-      if (preferences) { settings = preferences; settingsLoaded = true; }
+      const loadedSettings = preferences ?? stats?.settings;
+      if (loadedSettings) { settings = loadedSettings; settingsLoaded = true; }
       if (list) jobs = list;
       if (stats) analyticsByPage[page] = stats;
       if (job) jobDetails[job.id] = job;

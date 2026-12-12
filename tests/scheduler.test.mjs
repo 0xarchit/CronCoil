@@ -110,6 +110,8 @@ test('dashboard history can reuse a snapshot while current failures update and m
   const first = (await api(path)).result;
   assert.ok(first.historyAt);
   assert.equal(first.failures, 0);
+  assert.equal(first.settings, undefined);
+  assert.deepEqual((await api(path + '&settings=1')).result.settings, settings);
 
   const config = configuration('Live failure', Date.now() + 60_000);
   const { result: job } = await api('jobs', 'POST', config);

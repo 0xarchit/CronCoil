@@ -454,7 +454,8 @@ export class Scheduler extends DurableObject<Env> {
       }
       if (url.searchParams.get('dashboard') === '1') {
         const { history, at } = this.historySnapshot(now, job, refresh, '7d', activityOnly);
-        return json({ ...this.db.analyticsCurrent(job, true), ...history, historyAt: at } satisfies Analytics);
+        const stats = { ...this.db.analyticsCurrent(job, true), ...history, historyAt: at } satisfies Analytics;
+        return json(url.searchParams.get('settings') === '1' ? { ...stats, settings: this.db.settings() } : stats);
       }
       return json(this.db.analytics(now, job));
     }
