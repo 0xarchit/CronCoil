@@ -1,6 +1,6 @@
 {
   "name": "croncoil",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "description": "Deploy and update a self-hosted CronCoil Worker",
   "license": "AGPL-3.0-only",
   "repository": {
