@@ -1,5 +1,6 @@
 import { acceptsBody, defaultRequest, defaultSettings, effectiveRetryWrites, methods, requestBodyLimit, wakeDefaults, type Assertion, type JobInput, type NotificationPolicy, type RequestConfig, type Schedule, type Settings } from '../src/model';
 import { scheduleInfo } from './engine';
+import { headerPolicyError, MAX_CONFIG_HEADERS } from './headers';
 import { destination, hostname } from './outbound';
 
 export function meetsMinimumInterval(schedule: Schedule, minimum: number, now = Date.now()) {
@@ -82,7 +83,6 @@ export function readSchedule(value: unknown, now: number, min = 1, old?: Schedul
   return schedule;
 }
 
-const prohibited = /^(?:host|proxy-.*|connection|content-length|transfer-encoding|upgrade|te|trailer|keep-alive|forwarded|x-forwarded-.*|cf-.*|cookie|authorization|idempotency-key)$/i;
 export function statusRanges(value: string): [number, number][] {
   return value.split(',').map(part => {
     const match = /^([1-5]\d\d)(?:-([1-5]\d\d))?$/.exec(part.trim());
@@ -125,13 +125,12 @@ export function readRequest(input: unknown, current: RequestConfig | undefined, 
   }
   const proxy = value.proxy == null ? null : string(value.proxy, 'Proxy name', 64, 1);
   if (proxy !== null && !/^[a-z0-9][a-z0-9_-]*$/.test(proxy)) invalid('Use lowercase letters, digits, underscores or hyphens for the proxy name');
-  const headers = list(value.headers, 24).map(item => {
+  const headers = list(value.headers, MAX_CONFIG_HEADERS).map(item => {
     const [rawKey, rawValue] = list(item, 2);
     const key = string(rawKey, 'Header name', 100, 1);
     const val = string(rawValue, 'Header value', 2048);
-    if (!/^[!#$%&'*+.^_\x60|~\w-]+$/.test(key) || prohibited.test(key) || /[^\x20-\x7e\t]/.test(val)) {
-      invalid('Invalid or reserved request header');
-    }
+    const error = headerPolicyError(key, val, true);
+    if (error) invalid(error);
     return [key, val] as [string, string];
   });
   const query = list(value.query, 24).map(item => {

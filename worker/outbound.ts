@@ -1,5 +1,32 @@
 import ipaddr from 'ipaddr.js';
 
+// Protocol between the Worker and the HTTP proxy relay.
+export const RELAY_RESULT_HEADER = 'x-croncoil-proxy-result';
+export const RELAY_RESULT_VALUE = 'upstream-v1';
+export const RELAY_ERROR_HEADER = 'x-croncoil-proxy-error';
+export const RELAY_ERRORS = {
+  invalidRequest: 'invalid_request',
+  unauthorized: 'unauthorized',
+  destinationDenied: 'destination_denied',
+  proxyNotFound: 'proxy_not_found',
+  resolverUnavailable: 'resolver_unavailable',
+  busy: 'busy',
+  upstreamTimeout: 'upstream_timeout',
+  upstreamError: 'upstream_error',
+  responseTooLarge: 'response_too_large',
+} as const;
+export type RelayError = typeof RELAY_ERRORS[keyof typeof RELAY_ERRORS];
+
+export const RELAY_LIMITS = {
+  requestBytes: 256 * 1024,
+  responseBytes: 1024 * 1024,
+  maxHeaders: 32,
+  concurrency: 8,
+  timeoutMs: 30_000,
+  headersTimeoutMs: 10_000,
+  requestTimeoutMs: 35_000,
+} as const;
+
 export class DestinationError extends Error {}
 export class DnsUnavailable extends Error {}
 
@@ -72,6 +99,28 @@ async function verifyDns(host: string, signal: AbortSignal) {
   if (!addresses) throw new DestinationError('Destination has no public address');
 }
 
+function relayFailure(category: string, status: number): Error {
+  switch (category) {
+    case RELAY_ERRORS.destinationDenied: return new DestinationError('HTTP proxy relay rejected the destination');
+    case RELAY_ERRORS.invalidRequest: return new DestinationError('HTTP proxy relay rejected the request configuration');
+    case RELAY_ERRORS.unauthorized: return new DestinationError('HTTP proxy relay rejected the configured relay token');
+    case RELAY_ERRORS.proxyNotFound: return new DestinationError('HTTP proxy relay does not know the configured proxy name');
+    case RELAY_ERRORS.responseTooLarge: return new DestinationError('HTTP proxy response exceeded the relay size limit');
+    case RELAY_ERRORS.resolverUnavailable: return new Error('HTTP proxy relay resolver is temporarily unavailable');
+    case RELAY_ERRORS.busy: return new Error('HTTP proxy relay is busy');
+    case RELAY_ERRORS.upstreamTimeout: return new Error('HTTP proxy relay timed out');
+    case RELAY_ERRORS.upstreamError: return new Error('HTTP proxy relay could not reach the destination');
+    default:
+      return [400, 401, 403, 404].includes(status)
+        ? new DestinationError('HTTP proxy relay refused the request')
+        : new Error('HTTP proxy relay could not reach the destination');
+  }
+}
+
+// Direct requests validate the destination URL and its public DNS answers before the runtime
+// fetch. DNS verification and connection setup are separate operations, so this does not pin
+// the address the runtime connects to. Route jobs through the HTTP proxy relay when
+// connection-level egress control is required.
 export async function approvedFetch(
   input: string | URL, init: RequestInit & { signal: AbortSignal }, follow: boolean,
   hosts: string[], own: string,
@@ -87,8 +136,11 @@ export async function approvedFetch(
       body: JSON.stringify({ proxy: proxy.name, url: url.href, method: init.method,
         headers: [...new Headers(init.headers)], body: init.body }),
     }) : await fetch(url.href, { ...init, redirect: 'manual' });
-    if (proxy && response.headers.get('x-croncoil-proxy-result') !== 'upstream-v1') {
+    if (proxy && response.headers.get(RELAY_RESULT_HEADER) !== RELAY_RESULT_VALUE) {
+      const category = response.headers.get(RELAY_ERROR_HEADER);
       await response.body?.cancel().catch(() => {});
+      if (category) throw relayFailure(category, response.status);
+      // Relays predating the error category header only return status codes.
       if ([400, 401, 403, 404].includes(response.status)) throw new DestinationError('HTTP proxy relay refused the request');
       throw new Error('HTTP proxy relay could not reach the destination');
     }
