@@ -3,7 +3,7 @@ import { mkdtemp, readdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { before, test } from 'node:test';
-import { bundleWorker, eventually, owner, receiver, runtime, sessionClient } from './runtime.mjs';
+import { bundleWorker, eventually, owner, receiver, runtime, sessionClient, putSettings } from './runtime.mjs';
 
 before(bundleWorker);
 const origin = 'https://croncoil.example.com';
@@ -16,7 +16,7 @@ async function login(mf) {
 const operationState = async api => (await api('monitoring')).result;
 async function configureAlerts(api) {
   const { result: prefs } = await api('settings');
-  const changed = await api('settings', 'PUT', { ...prefs, allowlist: [receiver] });
+  const changed = await putSettings(api, { ...prefs, allowlist: [receiver] });
   assert.equal(changed.status, 200);
   const { status, result } = await api('notifications', 'POST', { type: 'webhook', name: 'Fixture', url: 'https://' + receiver + '/notify' });
   assert.equal(status, 201);
@@ -39,7 +39,7 @@ test('confirmed incidents follow final runs, preserve acknowledgement, and respe
   const input = {
     name: 'Private payments', tags: ['MONITOR'], enabled: false,
     schedule: { timezone: 'Asia/Kolkata', kind: { type: 'interval', minutes: 5 } },
-    request: { url: 'https://' + receiver + '/internal?private=server', method: 'POST', retries: 1, delay: 1000 },
+    request: { url: 'https://' + receiver + '/internal?private=server', method: 'POST', retries: 1, delay: 1000, retryWrites: true },
   };
   const created = await api('jobs', 'POST', input);
   assert.equal(created.status, 201);
@@ -107,7 +107,7 @@ test('a public page distinguishes manual-only results from blocked scheduling', 
   const api = await login(mf);
   const { result: settings } = await api('settings');
   const preferences = { ...settings, allowlist: [receiver] };
-  assert.equal((await api('settings', 'PUT', preferences)).status, 200);
+  assert.equal((await putSettings(api, preferences)).status, 200);
   const { status, result: monitor } = await api('jobs', 'POST', {
     name: 'HTTP monitor', tags: ['monitor'],
     schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 5 } },
@@ -123,12 +123,12 @@ test('a public page distinguishes manual-only results from blocked scheduling', 
   assert.equal(page.status, 201);
   const render = async () => (await mf.dispatchFetch(origin + '/status/' + page.result.slug)).text();
   assert.match(await render(), /No recent scheduled results/);
-  assert.equal((await api('settings', 'PUT', { ...preferences, minInterval: 10 })).status, 200);
+  assert.equal((await putSettings(api, { ...preferences, minInterval: 10 })).status, 200);
   assert.equal((await api(path)).result.state, 'blocked');
   await api('status-pages/' + page.result.id, 'PUT', page.result);
   assert.match(await render(), /Schedule blocked/);
   assert.doesNotMatch(await render(), /Operational/);
-  assert.equal((await api('settings', 'PUT', preferences)).status, 200);
+  assert.equal((await putSettings(api, preferences)).status, 200);
   const current = (await api('status-pages/' + page.result.id)).result;
   await api('status-pages/' + page.result.id, 'PUT', current);
   assert.match(await render(), /No recent scheduled results/);
@@ -140,7 +140,7 @@ test('public status reflects a manual recovery while retaining scheduled uptime 
   t.after(() => mf?.dispose());
   let api = await login(mf);
   const { result: settings } = await api('settings');
-  assert.equal((await api('settings', 'PUT', { ...settings, allowlist: [receiver] })).status, 200);
+  assert.equal((await putSettings(api, { ...settings, allowlist: [receiver] })).status, 200);
   const created = await api('jobs', 'POST', {
     name: 'Fixture job',
     schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 5 } },

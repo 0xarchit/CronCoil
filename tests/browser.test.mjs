@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { access } from 'node:fs/promises';
 import { test } from 'node:test';
 import { chromium } from 'playwright-core';
-import { bundleWorker, eventually, owner, receiver, runtime, sessionClient } from './runtime.mjs';
+import { bundleWorker, eventually, owner, putSettings, receiver, runtime, sessionClient } from './runtime.mjs';
 
 const executablePath = process.env.CRONCOIL_CHROME;
 
@@ -450,3 +450,146 @@ test('production dashboard schedules an India-time job that executes with the br
       assert.deepEqual(errors, []);
     } finally { await browser.close(); }
   });
+
+test('request mode defaults, destination confirmation, and stale cached editors behave safely', { skip: !executablePath, timeout: 60_000 }, async t => {
+  await bundleWorker();
+  const other = 'other.example.com';
+  const mf = await runtime({ onFetch: () => new Response(null, { status: 204 }) });
+  t.after(() => mf.dispose());
+  const api = sessionClient(mf);
+  await api('login', 'POST', { token: owner });
+  assert.equal((await putSettings(api, { ...(await api('settings')).result, allowlist: [receiver, other] })).status, 200);
+  const editable = job => ({
+    name: job.name, description: job.description, tags: job.tags, enabled: job.enabled,
+    schedule: job.schedule, missed: job.missed, notificationMode: job.notificationMode,
+    notificationIds: job.notificationIds, events: job.events, threshold: job.threshold, revision: job.revision,
+  });
+  const create = async (name, request = {}, enabled = false) => {
+    const response = await api('jobs', 'POST', {
+      name, enabled, schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 5 } },
+      request: { url: 'https://' + receiver + '/' + name.toLowerCase().replaceAll(' ', '-'), ...request },
+    });
+    assert.equal(response.status, 201, JSON.stringify(response.result));
+    return response.result;
+  };
+  const cleanJob = await create('Clean cache');
+  const dirtyJob = await create('Dirty cache');
+  const browser = await chromium.launch({ executablePath, headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' });
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const origin = (await mf.ready).origin;
+  async function openTimings() {
+    const summary = page.getByText(/^(Timeout, retries and assertions|Timeout and cold-start retries)$/);
+    const details = summary.locator('xpath=..');
+    if (await details.getAttribute('open') === null) await summary.click();
+  }
+  await page.goto(origin + '/login');
+  await page.getByLabel('Owner token', { exact: true }).fill(owner);
+  await page.getByRole('button', { name: 'Sign in' }).click();
+
+  await page.getByRole('link', { name: 'New job', exact: true }).click();
+  await page.getByLabel('Name', { exact: true }).fill('Mode check');
+  await page.getByLabel('Request URL').fill('https://' + receiver + '/mode-check');
+  await page.getByLabel('Method', { exact: true }).selectOption('POST');
+  assert.equal(await page.getByLabel('Retry count').inputValue(), '0');
+  await page.getByLabel('Request mode').selectOption('text');
+  assert.equal(await page.getByLabel('Retry count').inputValue(), '3');
+  await page.getByLabel('Request mode').selectOption('');
+  assert.equal(await page.getByLabel('Retry count').inputValue(), '0');
+  assert.equal(await page.getByLabel('Method', { exact: true }).inputValue(), 'POST');
+  await openTimings();
+  await page.getByLabel('Retry count').fill('2');
+  await page.getByLabel('Request mode').selectOption('text');
+  assert.equal(await page.getByLabel('Retry count').inputValue(), '3');
+  await page.getByLabel('Retry count').fill('1');
+  await page.getByLabel('Request mode').selectOption('');
+  assert.equal(await page.getByLabel('Retry count').inputValue(), '2');
+  await openTimings();
+  await page.getByLabel('Retry count').fill('0');
+  const retryWrites = page.getByRole('checkbox', { name: 'Retry write requests on transient failures' });
+  assert.equal(await retryWrites.isChecked(), false);
+  await page.getByRole('button', { name: 'Save job' }).click();
+  await page.getByRole('heading', { name: 'Mode check', exact: true }).waitFor();
+  const modeJob = (await api('jobs')).result.find(job => job.name === 'Mode check');
+  const modeDetail = (await api('jobs/' + modeJob.id)).result;
+  assert.equal(modeDetail.request.method, 'POST');
+  assert.equal(modeDetail.request.retries, 0);
+  assert.equal(modeDetail.request.retryWrites, false);
+
+  await page.goto(origin + '/jobs/' + cleanJob.id);
+  await page.getByRole('heading', { name: 'Clean cache', exact: true }).waitFor();
+  const updatedClean = (await api('jobs/' + cleanJob.id, 'PUT', {
+    ...editable((await api('jobs/' + cleanJob.id)).result), description: 'Remote clean description',
+  }));
+  assert.equal(updatedClean.status, 200, JSON.stringify(updatedClean.result));
+  let releaseClean;
+  const cleanGate = new Promise(done => { releaseClean = done; });
+  const cleanPattern = '**/api/v1/jobs/' + cleanJob.id;
+  await page.route(cleanPattern, async route => {
+    if (route.request().method() === 'GET') await cleanGate;
+    await route.continue();
+  });
+  await page.getByRole('link', { name: 'Edit', exact: true }).click();
+  const cleanResponse = page.waitForResponse(response => response.request().method() === 'GET' &&
+    new URL(response.url()).pathname === '/api/v1/jobs/' + cleanJob.id);
+  releaseClean();
+  await cleanResponse;
+  const cleanDescription = page.getByLabel('Description', { exact: true });
+  await eventually(async () => await cleanDescription.inputValue() === 'Remote clean description');
+  await page.unroute(cleanPattern);
+  await page.getByLabel('Name', { exact: true }).fill('Clean saved');
+  await page.getByRole('button', { name: 'Save job' }).click();
+  await page.getByRole('heading', { name: 'Clean saved', exact: true }).waitFor();
+  assert.equal((await api('jobs/' + cleanJob.id)).result.name, 'Clean saved');
+
+  await page.goto(origin + '/jobs/' + dirtyJob.id + '/edit');
+  const nameField = page.getByLabel('Name', { exact: true });
+  await nameField.waitFor();
+  assert.equal(await nameField.inputValue(), 'Dirty cache');
+  const updatedDirty = await api('jobs/' + dirtyJob.id, 'PUT', {
+    ...editable((await api('jobs/' + dirtyJob.id)).result), description: 'Remote dirty description',
+  });
+  assert.equal(updatedDirty.status, 200, JSON.stringify(updatedDirty.result));
+  await page.getByRole('link', { name: 'Jobs', exact: true }).click();
+  await page.getByRole('heading', { name: 'Jobs', exact: true }).waitFor();
+  await page.goBack();
+  await page.getByRole('heading', { name: 'Edit job', exact: true }).waitFor();
+  await nameField.waitFor();
+  assert.equal(await nameField.inputValue(), 'Dirty cache', 'The cached editor keeps its original draft');
+  await nameField.fill('Local stale edit');
+  await page.getByRole('button', { name: 'Save job' }).click();
+  await page.getByRole('alert').filter({ hasText: 'Job changed. Reload before saving.' }).waitFor();
+  const afterConflict = (await api('jobs/' + dirtyJob.id)).result;
+  assert.equal(afterConflict.description, 'Remote dirty description');
+  assert.equal(afterConflict.name, 'Dirty cache');
+
+  const secretJob = await create('Destination change', {
+    method: 'POST', auth: { type: 'bearer', token: 'synthetic-browser-secret' },
+    headers: [['x-api-key', 'synthetic-browser-header']], body: { type: 'json', value: '{"check":true}' },
+  });
+  await page.goto(origin + '/jobs/' + secretJob.id + '/edit');
+  await page.getByLabel('Edit request', { exact: true }).check();
+  await page.getByLabel('Request URL').fill('https://' + other + '/moved');
+  const carry = page.getByRole('checkbox', { name: 'Keep saved request details for the new destination' });
+  await carry.waitFor();
+  assert.equal(await carry.isChecked(), false);
+  await page.getByRole('button', { name: 'Save job' }).click();
+  await page.getByText(other, { exact: false }).first().waitFor();
+  const moved = (await api('jobs/' + secretJob.id)).result;
+  assert.equal(moved.request.origin, 'https://' + other);
+  assert.equal(moved.request.hasAuth, false, 'Hidden saved request fields are dropped without confirmation');
+
+  const keptJob = await create('Confirmed change', {
+    method: 'POST', auth: { type: 'bearer', token: 'synthetic-browser-secret' },
+  });
+  await page.goto(origin + '/jobs/' + keptJob.id + '/edit');
+  await page.getByLabel('Edit request', { exact: true }).check();
+  await page.getByLabel('Request URL').fill('https://' + other + '/kept');
+  await page.getByRole('checkbox', { name: 'Keep saved request details for the new destination' }).check();
+  await page.getByRole('button', { name: 'Save job' }).click();
+  await eventually(async () => (await api('jobs/' + keptJob.id)).result.request.origin === 'https://' + other);
+  assert.equal((await api('jobs/' + keptJob.id)).result.request.hasAuth, true, 'Confirmed destination changes keep saved fields');
+  assert.deepEqual(errors, []);
+});

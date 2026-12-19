@@ -86,6 +86,11 @@ export async function runtime({ persist, token = owner, encryptionKey = key, onF
   return mf;
 }
 
+export async function putSettings(api, input) {
+  const { result } = await api('settings');
+  return api('settings', 'PUT', { ...input, revision: result.revision });
+}
+
 export function sessionClient(mf) {
   let cookie;
   let csrf;

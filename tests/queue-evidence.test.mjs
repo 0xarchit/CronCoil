@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { before, test } from 'node:test';
-import { bundleWorker, eventually, openDatabase, owner, receiver, runtime, sessionClient } from './runtime.mjs';
+import { bundleWorker, eventually, openDatabase, owner, receiver, runtime, sessionClient, putSettings } from './runtime.mjs';
 
 before(bundleWorker);
 
@@ -16,8 +16,9 @@ async function configure(mf, preferences = {}) {
   const api = sessionClient(mf);
   assert.equal((await api('login', 'POST', { token: owner })).status, 200);
   const settings = { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver], ...preferences };
-  assert.equal((await api('settings', 'PUT', settings)).status, 200);
-  return { api, settings };
+  const saved = await putSettings(api, settings);
+  assert.equal(saved.status, 200);
+  return { api, settings: saved.result };
 }
 
 test('Q06 run now reports an exhausted attempt budget and recovers after UTC rollover', async t => {
@@ -66,7 +67,7 @@ test('Q06 run now reports an exhausted attempt budget and recovers after UTC rol
   } finally { db.close(); }
   mf = await runtime({ persist, onFetch });
   ({ api } = await configure(mf, { dailyAttempts: 1 }));
-  assert.equal((await api('settings', 'PUT', settings)).status, 200);
+  assert.equal((await putSettings(api, settings)).status, 200);
   await eventually(() => calls.includes('/second-run'), 5000);
   const done = await eventually(async () => {
     const { result } = await api('jobs/' + second.id);
@@ -95,7 +96,7 @@ test('Q06 retry backoff and budget deferral are distinguished while accounting a
   assert.equal(retrying.queue.budget.attemptsToday, 1);
   assert.ok(retrying.queue.budget.remaining > 0);
 
-  assert.equal((await api('settings', 'PUT', { ...settings, dailyAttempts: 1 })).status, 200);
+  assert.equal((await putSettings(api, { ...settings, dailyAttempts: 1 })).status, 200);
   const budgetWait = (await api('jobs/' + id)).result;
   assert.equal(budgetWait.queue.state, 'budget_wait');
   assert.equal(budgetWait.queue.deferReason, 'daily_attempts');
@@ -103,7 +104,7 @@ test('Q06 retry backoff and budget deferral are distinguished while accounting a
   await new Promise(done => setTimeout(done, 1800));
   assert.equal(calls, 1, 'The retry waits for the next UTC budget day');
 
-  assert.equal((await api('settings', 'PUT', { ...settings, dailyAttempts: 2 })).status, 200);
+  assert.equal((await putSettings(api, { ...settings, dailyAttempts: 2 })).status, 200);
   await eventually(() => calls === 2, 5000);
   const finished = await eventually(async () => {
     const { result } = await api('jobs/' + id);

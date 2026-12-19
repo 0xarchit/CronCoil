@@ -4,7 +4,7 @@ import { appendFile, cp, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { before, test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { bundleWorker, eventually, owner, receiver, runtime, sessionClient, workerBundle } from './runtime.mjs';
+import { bundleWorker, eventually, owner, receiver, runtime, sessionClient, putSettings, workerBundle } from './runtime.mjs';
 
 before(bundleWorker);
 test('CLI health reports a managed release without opening the scheduler', async t => {
@@ -57,8 +57,9 @@ async function setup(t, options, preferences = {}) {
   const api = sessionClient(mf);
   assert.equal((await api('login', 'POST', { token: owner })).status, 200);
   const settings = { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver], ...preferences };
-  assert.equal((await api('settings', 'PUT', settings)).status, 200);
-  return { api, settings, mf };
+  const saved = await putSettings(api, settings);
+  assert.equal(saved.status, 200);
+  return { api, settings: saved.result, mf };
 }
 
 test('approving a hostname preserves preferences and merges overlapping requests', async t => {
@@ -72,7 +73,7 @@ test('approving a hostname preserves preferences and merges overlapping requests
   const records = await Promise.all(['first.example.com', 'second.example.com', 'FIRST.EXAMPLE.COM'].map(host => api(route, 'POST', { host })));
   assert.ok(records.every(response => response.status === 200));
   const { result: updated } = await api('settings');
-  assert.deepEqual(updated, { ...settings, allowlist: updated.allowlist });
+  assert.deepEqual(updated, { ...settings, allowlist: updated.allowlist, revision: settings.revision + 2 });
   assert.deepEqual([...updated.allowlist].sort(), ['first.example.com', receiver, 'second.example.com']);
 });
 
@@ -83,7 +84,7 @@ test('Save Write Mode defaults on, logs failed attempts and keeps run counts', a
   await api('login', 'POST', { token: owner });
   const settings = (await api('settings')).result;
   assert.equal(settings.saveWriteMode, true);
-  await api('settings', 'PUT', { ...settings, allowlist: [receiver] });
+  await putSettings(api, { ...settings, allowlist: [receiver] });
   const at = Date.now() + 60_000;
   const good = (await api('jobs', 'POST', configuration('Good', at))).result;
   const bad = (await api('jobs', 'POST', configuration('Bad', at, { url: `https://${receiver}/fail` }))).result;
@@ -97,9 +98,9 @@ test('Save Write Mode defaults on, logs failed attempts and keeps run counts', a
   assert.equal(analytics.failures, 1);
 
   const full = { ...(await api('settings')).result, saveWriteMode: false };
-  await api('settings', 'PUT', full);
+  await putSettings(api, full);
   delete full.saveWriteMode; // Older clients omit the flag.
-  assert.equal((await api('settings', 'PUT', full)).result.saveWriteMode, false);
+  assert.equal((await putSettings(api, full)).result.saveWriteMode, false);
   await api(`jobs/${good.id}/run`, 'POST');
   await eventually(async () => (await api('logs')).result.rows.some(row => row.outcome === 'success'));
 });
@@ -131,7 +132,7 @@ test('dashboard history can reuse a snapshot while current failures update and m
   assert.equal(legacy.historyAt, undefined);
   assert.deepEqual(legacy.upcoming, [{ id: job.id, name: job.name, next: job.next }]);
 
-  assert.equal((await api('settings', 'PUT', { ...settings, retention: 1 })).status, 200);
+  assert.equal((await putSettings(api, { ...settings, retention: 1 })).status, 200);
   assert.ok((await api(path)).result.historyAt > manual.historyAt);
 });
 
@@ -171,7 +172,7 @@ test('run history keeps successful outcomes, paginates tied finish times, and sc
   t.after(() => mf?.dispose());
   const api = sessionClient(mf);
   await api('login', 'POST', { token: owner });
-  await api('settings', 'PUT', { ...(await api('settings')).result, allowlist: [receiver] });
+  await putSettings(api, { ...(await api('settings')).result, allowlist: [receiver] });
   const at = Date.now() + 120_000;
   const { result: job } = await api('jobs', 'POST', configuration('Run history fixture', at));
   const { result: other } = await api('jobs', 'POST', configuration('Other job', at));
@@ -364,10 +365,10 @@ test('lowering the minimum restores an enabled interval schedule', async t => {
   const { api, settings } = await setup(t);
   const schedule = { timezone: zone, kind: { type: 'interval', minutes: 1 }, start: Date.now() + 800 };
   const { result: job } = await api('jobs', 'POST', { ...configuration('Interval', 0), schedule });
-  await api('settings', 'PUT', { ...settings, minInterval: 2 });
+  await putSettings(api, { ...settings, minInterval: 2 });
   const readJob = async () => (await api('jobs/' + job.id)).result;
   const blocked = await eventually(async () => { const job = await readJob(); return job.next === null && job; });
-  await api('settings', 'PUT', settings);
+  await putSettings(api, settings);
   const restored = await readJob();
   assert.ok(restored.next > Date.now());
   assert.equal(blocked.state, 'blocked');
@@ -389,7 +390,7 @@ test('a retry that expires while waiting still finalizes its failed run', async 
   const { result: job } = await api('jobs', 'POST', { ...input, notificationIds: [target.id], events: ['failure'] });
   await eventually(async () => (await api('logs')).result.rows.some(row => row.outcome === 'failure'));
   await new Promise(resolve => setTimeout(resolve, Math.max(0, input.schedule.end + 50 - Date.now())));
-  await api('settings', 'PUT', { ...settings, dailyAttempts: 2 });
+  await putSettings(api, { ...settings, dailyAttempts: 2 });
   const final = await eventually(async () => {
     const { result } = await api('jobs/' + job.id);
     return result.state !== 'active' && result;
@@ -488,7 +489,7 @@ test('retention expires attempts and unlogged runs even with no enabled jobs', a
   t.after(() => mf?.dispose());
   const api = sessionClient(mf);
   await api('login', 'POST', { token: owner });
-  await api('settings', 'PUT', { ...(await api('settings')).result, retention: 1, saveWriteMode: false, allowlist: [receiver] });
+  await putSettings(api, { ...(await api('settings')).result, retention: 1, saveWriteMode: false, allowlist: [receiver] });
   const { result: job } = await api('jobs', 'POST', { ...configuration('Paused', Date.now() + 60_000), enabled: false });
   await api('jobs/' + job.id + '/run', 'POST');
   await eventually(async () => (await api('logs')).result.rows.some(row => row.outcome === 'success'));
@@ -571,7 +572,7 @@ test('durable alarms execute simultaneous jobs, persist attempts, and stop pause
   const api = sessionClient(mf);
   const apiCookie = await api('login', 'POST', { token: owner });
   const settings = (await api('settings')).result;
-  assert.equal((await api('settings', 'PUT', { ...settings, saveWriteMode: false, allowlist: [receiver] })).status, 200);
+  assert.equal((await putSettings(api, { ...settings, saveWriteMode: false, allowlist: [receiver] })).status, 200);
   const at = Date.now() + 4000;
   const first = await api('jobs', 'POST', configuration('first', at, {
     url: 'https://' + receiver + '/first', preview: true, assertions: [{ type: 'equals', pointer: '/ok', value: true }],
@@ -627,7 +628,7 @@ test('resuming a one-time job during its scheduled request leaves the active run
   t.after(async () => { finish(); await mf.dispose(); });
   const api = sessionClient(mf);
   await api('login', 'POST', { token: owner });
-  await api('settings', 'PUT', { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver] });
+  await putSettings(api, { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver] });
   const created = await api('jobs', 'POST', configuration('One-time job', Date.now() + 1500));
   assert.equal(created.status, 201);
   const { id, revision } = created.result;
@@ -658,7 +659,7 @@ test('replacing the Worker bundle preserves jobs, execution history, and encrypt
   mf = await runtime({ persist, onFetch });
   const api = sessionClient(mf);
   assert.equal((await api('login', 'POST', { token: owner })).status, 200);
-  assert.equal((await api('settings', 'PUT', { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver] })).status, 200);
+  assert.equal((await putSettings(api, { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver] })).status, 200);
   const job = await api('jobs', 'POST', configuration('Authenticated job', Date.now() + 60_000, { auth: { type: 'bearer', token } }));
   assert.equal(job.status, 201);
   const path = `jobs/${job.result.id}`;
@@ -694,7 +695,7 @@ test('runtime blocks private DNS and redirects, redacts credentials, and retries
   t.after(() => mf.dispose());
   const api = sessionClient(mf);
   await api('login', 'POST', { token: owner });
-  await api('settings', 'PUT', { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver, 'blocked.example.com'] });
+  await putSettings(api, { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver, 'blocked.example.com'] });
   const at = Date.now() + 60000;
   assert.equal((await api('jobs', 'POST', configuration('private literal', at, { url: 'https://127.0.0.1/' }))).status, 400);
   const blocked = (await api('jobs', 'POST', configuration('private DNS', at, { url: 'https://blocked.example.com/' }))).result;
@@ -726,7 +727,7 @@ test('migrates an expired claim with encrypted credentials, resumes its retry an
   t.after(() => mf?.dispose());
   const api = sessionClient(mf);
   await api('login', 'POST', { token: owner });
-  await api('settings', 'PUT', { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver] });
+  await putSettings(api, { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver] });
   const at = Date.now() + 60000;
   const secret = 'migration-test-credential';
   const input = configuration('interrupted', at, { retries: 1, delay: 1000, auth: { type: 'bearer', token: secret } });
@@ -804,7 +805,7 @@ test('timeouts, webhook delivery, recovery events and daily attempt budgets', as
   const api = sessionClient(mf);
   await api('login', 'POST', { token: owner });
   const preferences = { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver], dailyAttempts: 2 };
-  await api('settings', 'PUT', preferences);
+  await putSettings(api, preferences);
   const target = (await api('notifications', 'POST', { type: 'webhook', name: 'Test webhook', url: 'https://' + receiver + '/notify' })).result;
   const job = (await api('jobs', 'POST', { ...configuration('timeout fixture', Date.now() + 60000, { timeout: 150 }),
     notificationIds: [target.id], events: ['failure', 'recovery'] })).result;
@@ -845,7 +846,7 @@ test('Wake & Verify retries loading responses and records time to readiness', as
   t.after(() => mf.dispose());
   const api = sessionClient(mf);
   await api('login', 'POST', { token: owner });
-  await api('settings', 'PUT', { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver] });
+  await putSettings(api, { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver] });
   const at = Date.now() + 60000;
   const wake = { readyText: marker };
   assert.equal((await api('jobs', 'POST', configuration('Invalid method', at, { method: 'POST', wake }))).status, 400);
@@ -893,7 +894,7 @@ test('Telegram sends to the regular chat, a saved topic, then the regular chat a
   t.after(() => mf.dispose());
   const api = sessionClient(mf);
   await api('login', 'POST', { token: owner });
-  await api('settings', 'PUT', { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver, 'api.telegram.org'] });
+  await putSettings(api, { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver, 'api.telegram.org'] });
   const saved = await api('notifications', 'POST', { type: 'telegram', name: 'Telegram alerts', token, chat });
   assert.equal(saved.status, 201);
   const { id } = saved.result;
@@ -924,7 +925,7 @@ test('random intervals persist each sampled slot and draw again after a schedule
   t.after(() => mf.dispose());
   const api = sessionClient(mf);
   await api('login', 'POST', { token: owner });
-  await api('settings', 'PUT', { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver] });
+  await putSettings(api, { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver] });
   const schedule = { timezone: zone, start: null, end: null, kind: { type: 'random', minMinutes: 7, maxMinutes: 10 } };
   assert.equal((await api('preview', 'POST', { ...schedule, kind: { ...schedule.kind, maxMinutes: 6 } })).status, 400);
   const start = Date.now();
@@ -974,7 +975,7 @@ test('jobs use default notifications, override them, or turn delivery off', asyn
   t.after(() => mf.dispose());
   const api = sessionClient(mf);
   await api('login', 'POST', { token: owner });
-  await api('settings', 'PUT', { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver] });
+  await putSettings(api, { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver] });
   const at = Date.now() + 60000;
   const fallback = (await api('notifications', 'POST', {
     type: 'webhook', name: 'Default alerts', url: 'https://' + receiver + '/defaults',

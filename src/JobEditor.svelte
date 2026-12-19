@@ -1,49 +1,64 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { CalendarClock, ChevronLeft, LoaderCircle, Save } from '@lucide/svelte';
   import { api, localTime, message, parseLocal, when } from './client';
   import DestinationApproval from './DestinationApproval.svelte';
   import NotificationFields from './NotificationFields.svelte';
   import RequestBodyEditor from './RequestBodyEditor.svelte';
-  import { acceptsBody, defaultRequest, methods, requestBodyLimit, wakeDefaults, type Assertion, type Job, type JobInput, type Notification, type NotificationPolicy, type RequestConfig, type Schedule, type Settings } from './model';
+  import { acceptsBody, defaultRequest, methods, requestBodyLimit, wakeDefaults, writeRequestMethod, type Assertion, type Job, type JobInput, type Notification, type NotificationPolicy, type RequestConfig, type Schedule, type Settings } from './model';
 
   let { job, settings, targets, defaults, saved, approveHost, back }: {
     job?: Job; settings: Settings; targets: Notification[]; saved: (job: Job) => void; back: string;
     defaults: NotificationPolicy; approveHost: (host: string) => Promise<void>;
   } = $props();
 
-  function initial() {
-    const zone = job?.schedule.timezone ?? settings.timezone;
-    const kind = job?.schedule.kind;
+  function initialFor(source: Job | undefined) {
+    const zone = source?.schedule.timezone ?? settings.timezone;
+    const kind = source?.schedule.kind;
     const minimum = Math.max(7, settings.minInterval);
     const policy: NotificationPolicy = {
-      notificationIds: [...job?.notificationIds ?? []],
-      events: job && (job.notificationMode === 'custom' || job.events.length) ? [...job.events] : ['failure'],
-      threshold: job?.threshold ?? 3,
+      notificationIds: [...source?.notificationIds ?? []],
+      events: source && (source.notificationMode === 'custom' || source.events.length) ? [...source.events] : ['failure'],
+      threshold: source?.threshold ?? 3,
     };
-    return { zone, kind: kind?.type ?? 'interval', name: job?.name ?? '', description: job?.description ?? '',
-      tags: job?.tags.join(', ') ?? '',
+    return { zone, kind: kind?.type ?? 'interval', name: source?.name ?? '', description: source?.description ?? '',
+      tags: source?.tags.join(', ') ?? '',
       interval: kind?.type === 'interval' ? kind.minutes : Math.max(5, settings.minInterval),
       minMinutes: kind?.type === 'random' ? kind.minMinutes : minimum,
       maxMinutes: kind?.type === 'random' ? kind.maxMinutes : Math.max(10, minimum),
-      cron: kind?.type === 'cron' ? kind.expression : '0 9 * * *', start: localTime(job?.schedule.start ?? null, zone),
-      end: localTime(job?.schedule.end ?? null, zone), once: localTime(kind?.type === 'once' ? kind.at : null, zone),
-      enabled: job?.enabled ?? true, missed: job?.missed ?? 'skip',
-      notificationMode: job?.notificationMode ?? 'default', policy };
+      cron: kind?.type === 'cron' ? kind.expression : '0 9 * * *', start: localTime(source?.schedule.start ?? null, zone),
+      end: localTime(source?.schedule.end ?? null, zone), once: localTime(kind?.type === 'once' ? kind.at : null, zone),
+      enabled: source?.enabled ?? true, missed: source?.missed ?? 'skip',
+      notificationMode: source?.notificationMode ?? 'default', policy };
   }
-  let form = $state(initial());
-  function initialRequest(): RequestConfig {
-    if (!job) return structuredClone(defaultRequest);
-    const { method, timeout, follow, expected, retries, delay, exponential, idempotency, preview } = job.request;
+  let draftJob = $state<Job | undefined>(untrack(() => job));
+  let form = $state(untrack(() => initialFor(job)));
+  function initialRequestFor(source: Job | undefined): RequestConfig {
+    if (!source) return structuredClone(defaultRequest);
+    const { method, timeout, follow, expected, retries, delay, exponential, idempotency, preview, retryWrites } = source.request;
     return { ...structuredClone(defaultRequest), method, timeout: timeout ?? 10000, follow: follow ?? false,
       expected: expected ?? defaultRequest.expected, retries: retries ?? 0, delay: delay ?? 30000,
-      exponential: exponential ?? true, idempotency: idempotency ?? false, preview: preview ?? false };
+      exponential: exponential ?? true, idempotency: idempotency ?? false, preview: preview ?? false,
+      retryWrites: retryWrites ?? false };
   }
-  let request = $state(initialRequest());
-  function savedProxy() { return job?.request.proxy ?? ''; }
-  let proxy = $state(savedProxy());
-  function savedCheck() { return job?.request.wakeCheck ?? ''; }
-  let wakeCheck = $state<'' | 'text' | 'status'>(savedCheck());
+  let request = $state(untrack(() => initialRequestFor(job)));
+  function savedProxy() { return draftJob?.request.proxy ?? ''; }
+  let proxy = $state(untrack(() => job?.request.proxy ?? ''));
+  function savedCheck() { return draftJob?.request.wakeCheck ?? ''; }
+  let wakeCheck = $state<'' | 'text' | 'status'>(untrack(() => job?.request.wakeCheck ?? ''));
+  type TimingFields = Pick<RequestConfig, 'timeout' | 'retries' | 'delay' | 'exponential'>;
+  function timingFields(source: TimingFields): TimingFields {
+    return { timeout: source.timeout, retries: source.retries, delay: source.delay, exponential: source.exponential };
+  }
+  function initialTimings(source: Job | undefined) {
+    if (source && source.request.wakeCheck) {
+      return { ordinary: timingFields(defaultRequest), wake: timingFields(initialRequestFor(source)) };
+    }
+    return { ordinary: timingFields(initialRequestFor(source)), wake: timingFields(wakeDefaults) };
+  }
+  const startTimings = untrack(() => initialTimings(job));
+  let ordinaryTimings = $state<TimingFields>(startTimings.ordinary);
+  let wakeTimings = $state<TimingFields>(startTimings.wake);
   let readyText = $state('');
   let savedReadyText = $state<string | null>(null);
   let loadingReadyText = $state(false);
@@ -60,19 +75,33 @@
   let replaceRules = $state(false);
   let editingRequest = $state(false);
   let approvingHost = $state(false);
+  let carryDestination = $state(false);
   let issue = $state('');
   let previewIssue = $state('');
   type SchedulePreview = { next: number[]; description: string; anchor?: number };
   let preview = $state<(SchedulePreview & { zone: string; random: boolean })>();
-  let minDelayFloor = $derived(job?.schedule.kind.type === 'random' && form.minMinutes === job.schedule.kind.minMinutes
+  let minDelayFloor = $derived(draftJob?.schedule.kind.type === 'random' && form.minMinutes === draftJob.schedule.kind.minMinutes
     ? 1 : settings.minInterval);
   let draftAnchor = $state<{ key: string; value: number }>();
   let waiting = $state(false);
   let previewing = $state(false);
   let formReady = $state(false);
+  let destinationChanged = $derived.by(() => {
+    if (!draftJob || !editingRequest) return false;
+    const value = url.trim();
+    if (!value) return false;
+    try { return new URL(value).origin !== draftJob.request.origin; } catch { return false; }
+  });
+  function stateSnapshot() {
+    return JSON.stringify({ form, request, url, headers, params, rules, unit, proxy, wakeCheck, readyText,
+      replaceHeaders, replaceQuery, replaceBody, replaceAuth, replaceRules, editingRequest, carryDestination,
+      ordinaryTimings, wakeTimings });
+  }
+  let baseRevision = $state(untrack(() => job?.revision));
+  let baseline = stateSnapshot();
   let bodyAllowed = $derived(!wakeCheck && acceptsBody(request.method));
   let bodyIssue = $derived.by(() => {
-    if (!bodyAllowed || (job && !replaceBody) || request.body.type === 'none') return '';
+    if (!bodyAllowed || (draftJob && !replaceBody) || request.body.type === 'none') return '';
     if (request.body.value.length > requestBodyLimit) return 'Shorten the request body to fit the limit.';
     if (request.body.type === 'json') {
       try { JSON.parse(request.body.value); }
@@ -85,19 +114,19 @@
     const zone = form.zone.trim();
     function date(value: string, old: number | null | undefined) {
       const parsed = parseLocal(value, zone);
-      if (parsed != null && old != null && job?.schedule.timezone === zone &&
+      if (parsed != null && old != null && draftJob?.schedule.timezone === zone &&
           localTime(parsed, zone) === localTime(old, zone)) return old;
       return parsed;
     }
-    const schedule: Schedule = { timezone: zone, start: date(form.start, job?.schedule.start), end: date(form.end, job?.schedule.end),
+    const schedule: Schedule = { timezone: zone, start: date(form.start, draftJob?.schedule.start), end: date(form.end, draftJob?.schedule.end),
       kind: form.kind === 'interval' ? { type: 'interval', minutes: form.interval * unit, anchor: 0 } :
         form.kind === 'random' ? { type: 'random', minMinutes: form.minMinutes, maxMinutes: form.maxMinutes } :
         form.kind === 'cron' ? { type: 'cron', expression: form.cron } :
-        { type: 'once', at: date(form.once, job?.schedule.kind.type === 'once' ? job.schedule.kind.at : null)
+        { type: 'once', at: date(form.once, draftJob?.schedule.kind.type === 'once' ? draftJob.schedule.kind.at : null)
           ?? (() => { throw new Error('Set the one-time execution date'); })() } };
     if (schedule.kind.type === 'interval' && schedule.kind.anchor === 0 && draftAnchor?.key === anchorKey(schedule)) {
-      const unchanged = job?.schedule.kind.type === 'interval' && job.schedule.kind.minutes === schedule.kind.minutes &&
-        job.schedule.timezone === schedule.timezone && job.schedule.start === schedule.start;
+      const unchanged = draftJob?.schedule.kind.type === 'interval' && draftJob.schedule.kind.minutes === schedule.kind.minutes &&
+        draftJob.schedule.timezone === schedule.timezone && draftJob.schedule.start === schedule.start;
       if (!unchanged) schedule.kind.anchor = draftAnchor.value;
     }
     return schedule;
@@ -113,6 +142,52 @@
     mounted = true;
     return () => { mounted = false; };
   });
+  function resetFrom(source: Job | undefined) {
+    draftJob = source;
+    baseRevision = source?.revision;
+    form = initialFor(source);
+    request = initialRequestFor(source);
+    const timings = initialTimings(source);
+    ordinaryTimings = timings.ordinary;
+    wakeTimings = timings.wake;
+    proxy = savedProxy();
+    wakeCheck = savedCheck();
+    readyText = '';
+    savedReadyText = null;
+    loadingReadyText = false;
+    url = '';
+    headers = '';
+    params = '';
+    rules = '';
+    unit = 1;
+    replaceHeaders = false;
+    replaceQuery = false;
+    replaceBody = false;
+    bodySubmitted = false;
+    replaceAuth = false;
+    replaceRules = false;
+    editingRequest = false;
+    carryDestination = false;
+    preview = undefined;
+    previewIssue = '';
+    draftAnchor = undefined;
+    issue = '';
+    baseline = stateSnapshot();
+  }
+  let trackedJob = untrack(() => job);
+  $effect(() => {
+    const current = job;
+    untrack(() => {
+      if (current === trackedJob) return;
+      const previous = trackedJob;
+      trackedJob = current;
+      if (!current || !previous || current.id !== previous.id) {
+        resetFrom(current);
+        return;
+      }
+      if (stateSnapshot() === baseline) resetFrom(current);
+    });
+  });
   $effect(() => {
     if (!formReady || !previewKey) return;
     const request = new AbortController();
@@ -124,7 +199,7 @@
   async function showPreview(signal: AbortSignal) {
     try {
       const schedule = readSchedule();
-      const data = await api<SchedulePreview>('preview', 'POST', { ...schedule, job: job?.id }, signal);
+      const data = await api<SchedulePreview>('preview', 'POST', { ...schedule, job: draftJob?.id }, signal);
       if (!signal.aborted) {
         preview = { ...data, zone: schedule.timezone, random: schedule.kind.type === 'random' };
         if (schedule.kind.type === 'interval' && typeof data.anchor === 'number') {
@@ -144,7 +219,10 @@
   }
   function selectCheck(event: Event) {
     const selected = (event.currentTarget as HTMLSelectElement).value as typeof wakeCheck;
-    if (!wakeCheck && selected) Object.assign(request, wakeDefaults);
+    if (selected === wakeCheck) return;
+    if (wakeCheck) wakeTimings = timingFields(request);
+    else ordinaryTimings = timingFields(request);
+    Object.assign(request, selected ? wakeTimings : ordinaryTimings);
     wakeCheck = selected;
   }
   function goToSection(id: string) {
@@ -157,18 +235,18 @@
       savedReadyText = null;
       return;
     }
-    if (!job) return;
+    if (!draftJob) return;
     loadingReadyText = true;
     issue = '';
     try {
-      savedReadyText = (await api<{ readyText: string }>('jobs/' + job.id + '/ready-text', 'POST')).readyText;
+      savedReadyText = (await api<{ readyText: string }>('jobs/' + draftJob.id + '/ready-text', 'POST')).readyText;
     } catch (error) { issue = message(error); }
     finally { loadingReadyText = false; }
   }
   async function save(event: SubmitEvent) {
     event.preventDefault();
     if (waiting || approvingHost) return;
-    if ((!job || editingRequest) && bodyIssue) {
+    if ((!draftJob || editingRequest) && bodyIssue) {
       bodySubmitted = true;
       document.getElementById('request-body')?.focus();
       return;
@@ -177,11 +255,13 @@
     issue = '';
     try {
       const draft: JobInput = { name: form.name, description: form.description, tags: form.tags.split(',').map(tag => tag.trim()).filter(Boolean),
-        enabled: form.enabled, schedule: readSchedule(), missed: form.missed, revision: job?.revision,
+        enabled: form.enabled, schedule: readSchedule(), missed: form.missed, revision: draftJob ? baseRevision : undefined,
         notificationMode: form.notificationMode, ...$state.snapshot(form.policy) };
-      if (!job || editingRequest) {
-        const { method, timeout, follow, expected, retries, delay, exponential, idempotency, preview } = request;
-        draft.request = { method, timeout, follow, expected, retries, delay, exponential, idempotency, preview, proxy: proxy.trim() || null };
+      if (!draftJob || editingRequest) {
+        const { method, timeout, follow, expected, retries, delay, exponential, idempotency, preview, retryWrites } = request;
+        draft.request = { method, timeout, follow, expected, retries, delay, exponential, idempotency, preview,
+          retryWrites: retryWrites ?? false, proxy: proxy.trim() || null };
+        if (destinationChanged && carryDestination) draft.request.confirmDestinationChange = true;
         if (wakeCheck) {
           draft.request.method = 'GET';
           draft.request.body = { type: 'none', value: '' };
@@ -190,25 +270,25 @@
           else if (savedCheck() !== 'text') throw new Error('Enter the text that signals readiness');
         } else {
           draft.request.wake = null;
-          if (!job || replaceBody) {
+          if (!draftJob || replaceBody) {
             draft.request.body = bodyAllowed && request.body.type !== 'none' ? $state.snapshot(request.body) : { type: 'none', value: '' };
           }
-          if (!job || replaceRules) draft.request.assertions = rules.trim() ? JSON.parse(rules) as Assertion[] : [];
+          if (!draftJob || replaceRules) draft.request.assertions = rules.trim() ? JSON.parse(rules) as Assertion[] : [];
         }
-        if (!job || url.trim()) draft.request.url = url.trim();
-        if (!job || replaceHeaders) draft.request.headers = pairs(headers, ':', 'Header');
-        if (!job || replaceQuery) draft.request.query = pairs(params, '=', 'Query parameter');
-        if (!job || replaceAuth) draft.request.auth = $state.snapshot(request.auth);
+        if (!draftJob || url.trim()) draft.request.url = url.trim();
+        if (!draftJob || replaceHeaders) draft.request.headers = pairs(headers, ':', 'Header');
+        if (!draftJob || replaceQuery) draft.request.query = pairs(params, '=', 'Query parameter');
+        if (!draftJob || replaceAuth) draft.request.auth = $state.snapshot(request.auth);
       }
-      const result = await api<Job>(job ? 'jobs/' + job.id : 'jobs', job ? 'PUT' : 'POST', draft);
+      const result = await api<Job>(draftJob ? 'jobs/' + draftJob.id : 'jobs', draftJob ? 'PUT' : 'POST', draft);
       if (mounted) saved(result);
     } catch (error) { issue = message(error); }
     finally { waiting = false; }
   }
 </script>
 
-<a class="back" href={back}><ChevronLeft size={16}/> {job ? 'Job details' : 'Jobs'}</a>
-<header class="page-head"><h1>{job ? 'Edit job' : 'Create job'}</h1></header>
+<a class="back" href={back}><ChevronLeft size={16}/> {draftJob ? 'Job details' : 'Jobs'}</a>
+<header class="page-head"><h1>{draftJob ? 'Edit job' : 'Create job'}</h1></header>
 <nav class="editor-nav" aria-label="Job editor sections">
   <button type="button" onclick={() => goToSection('job-basics')}>Details</button>
   <button type="button" onclick={() => goToSection('job-request')}>Request</button>
@@ -229,11 +309,11 @@
 
   <section id="job-request" class="panel section editor-section" tabindex="-1">
     <div class="section-heading"><h2>HTTP request</h2>
-      {#if job}<label class="check"><input type="checkbox" disabled={approvingHost} bind:checked={editingRequest}/> Edit request</label>{/if}
+      {#if draftJob}<label class="check"><input type="checkbox" disabled={approvingHost} bind:checked={editingRequest}/> Edit request</label>{/if}
     </div>
-    {#if job && !editingRequest}
-      <p class="mono">{job.request.method} · {job.request.origin}{job.request.wakeCheck ? ' · Wake & Verify' : ''}</p>
-      {#if job.request.wakeCheck === 'text'}<p class="help">Saved ready-text check is active.</p>{/if}
+    {#if draftJob && !editingRequest}
+      <p class="mono">{draftJob.request.method} · {draftJob.request.origin}{draftJob.request.wakeCheck ? ' · Wake & Verify' : ''}</p>
+      {#if draftJob.request.wakeCheck === 'text'}<p class="help">Saved ready-text check is active.</p>{/if}
     {:else}
       <label>Request mode<select value={wakeCheck} onchange={selectCheck}>
         <option value="">HTTP request</option><option value="text">Wake &amp; Verify — ready text</option>
@@ -245,7 +325,7 @@
           {#if wakeCheck}<input id="request-method" value="GET" readonly/>
           {:else}<select id="request-method" bind:value={request.method}>{#each methods as method}<option>{method}</option>{/each}</select>{/if}
         </div>
-        <label>Request URL<input type="url" bind:value={url} required={!job} placeholder={job ? job.request.origin + ' (keep saved URL)' : 'https://api.example.com/task'}/></label>
+        <label>Request URL<input type="url" bind:value={url} required={!draftJob} placeholder={draftJob ? draftJob.request.origin + ' (keep saved URL)' : 'https://api.example.com/task'}/></label>
       </div>
       {#if wakeCheck === 'text'}
         <label>Ready text<input bind:value={readyText} maxlength="1024" required={savedCheck() !== 'text'}
@@ -264,11 +344,17 @@
       {:else if wakeCheck === 'status'}
         <p class="help">Use a health URL that returns a 2xx status only when the app is ready.</p>
       {/if}
-      <DestinationApproval {url} allowlist={settings.allowlist} bind:busy={approvingHost} {approveHost} editing={!!job}/>
+      <DestinationApproval {url} allowlist={settings.allowlist} bind:busy={approvingHost} {approveHost} editing={!!draftJob}/>
+      {#if destinationChanged}
+        <div class="destination-approval">
+          <p class="help" role="status">Changing the destination clears saved headers, query parameters, body, authentication, assertions and Wake ready text unless you confirm.</p>
+          <label class="check"><input type="checkbox" bind:checked={carryDestination}/> Keep saved request details for the new destination</label>
+        </div>
+      {/if}
       {#if bodyAllowed}
-        {#if job}<label class="check"><input bind:checked={replaceBody} type="checkbox"/> Replace or clear saved body</label>{/if}
-        {#if !job || replaceBody}<RequestBodyEditor bind:body={request.body} validation={bodyIssue} submitted={bodySubmitted}/>{/if}
-      {:else if !wakeCheck && job && acceptsBody(job.request.method)}
+        {#if draftJob}<label class="check"><input bind:checked={replaceBody} type="checkbox"/> Replace or clear saved body</label>{/if}
+        {#if !draftJob || replaceBody}<RequestBodyEditor bind:body={request.body} validation={bodyIssue} submitted={bodySubmitted}/>{/if}
+      {:else if !wakeCheck && draftJob && acceptsBody(draftJob.request.method)}
         <label class="check"><input bind:checked={replaceBody} type="checkbox"/> Remove any saved request body</label>
         <p class="help">GET and HEAD cannot send a body. Remove it if this job has one saved.</p>
       {/if}
@@ -277,15 +363,15 @@
         <label>HTTP proxy name (optional)<input bind:value={proxy} maxlength="64" placeholder="Leave blank for a direct request"/>
           <small>Use a proxy name configured on your installation’s HTTP proxy relay.</small></label>
         <div class="fields">
-          {#if job}<label class="check"><input bind:checked={replaceHeaders} type="checkbox"/> Replace headers</label><label class="check"><input bind:checked={replaceQuery} type="checkbox"/> Replace query parameters</label>{/if}
-          {#if !job || replaceHeaders}<label>Headers<textarea bind:value={headers} rows="3" placeholder="Accept: application/json"></textarea><small>One name: value per line</small></label>{/if}
-          {#if !job || replaceQuery}<label>Query parameters<textarea bind:value={params} rows="3" placeholder="limit=20"></textarea><small>One name=value per line</small></label>{/if}
+          {#if draftJob}<label class="check"><input bind:checked={replaceHeaders} type="checkbox"/> Replace headers</label><label class="check"><input bind:checked={replaceQuery} type="checkbox"/> Replace query parameters</label>{/if}
+          {#if !draftJob || replaceHeaders}<label>Headers<textarea bind:value={headers} rows="3" placeholder="Accept: application/json"></textarea><small>One name: value per line</small></label>{/if}
+          {#if !draftJob || replaceQuery}<label>Query parameters<textarea bind:value={params} rows="3" placeholder="limit=20"></textarea><small>One name=value per line</small></label>{/if}
         </div>
       </details>
       <details>
         <summary>Authentication</summary>
-        {#if job}<label class="check"><input bind:checked={replaceAuth} type="checkbox"/> {job.request.hasAuth ? 'Replace or clear saved authentication' : 'Add authentication'}</label>{/if}
-        {#if !job || replaceAuth}
+        {#if draftJob}<label class="check"><input bind:checked={replaceAuth} type="checkbox"/> {draftJob.request.hasAuth ? 'Replace or clear saved authentication' : 'Add authentication'}</label>{/if}
+        {#if !draftJob || replaceAuth}
           <div class="fields">
             <label>Authentication type<select bind:value={request.auth.type}><option value="none">None</option><option value="bearer">Bearer token</option><option value="basic">Basic authentication</option></select></label>
             {#if request.auth.type === 'bearer'}<label>Bearer token<input type="password" autocomplete="off" bind:value={request.auth.token} required/></label>{/if}
@@ -308,8 +394,12 @@
         <label class="check"><input type="checkbox" bind:checked={request.follow}/> Follow same-origin redirects</label>
         <label class="check"><input type="checkbox" bind:checked={request.idempotency}/> Send Idempotency-Key</label>
         <label class="check"><input type="checkbox" bind:checked={request.preview}/> Store a redacted response preview for credential-free requests</label>
-        {#if !wakeCheck && job}<label class="check"><input bind:checked={replaceRules} type="checkbox"/> Replace assertions</label>{/if}
-        {#if !wakeCheck && (!job || replaceRules)}
+        {#if !wakeCheck && writeRequestMethod(request.method)}
+          <label class="check"><input type="checkbox" bind:checked={request.retryWrites}/> Retry write requests on transient failures</label>
+          <small>Off by default so a delayed or repeated write is never sent without consent.</small>
+        {/if}
+        {#if !wakeCheck && draftJob}<label class="check"><input bind:checked={replaceRules} type="checkbox"/> Replace assertions</label>{/if}
+        {#if !wakeCheck && (!draftJob || replaceRules)}
           <label>Assertions (JSON)<textarea rows="3" bind:value={rules} placeholder={'[{"type":"equals","pointer":"/ok","value":true}]'}></textarea><small>Use contains with text, exists with pointer, or equals with pointer and value.</small></label>
         {/if}
       </details>

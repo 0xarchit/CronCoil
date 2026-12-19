@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { before, test } from 'node:test';
-import { bundleWorker, eventually, openDatabase, owner, receiver, runtime, sessionClient } from './runtime.mjs';
+import { bundleWorker, eventually, openDatabase, owner, receiver, runtime, sessionClient, putSettings } from './runtime.mjs';
 
 before(bundleWorker);
 
@@ -16,8 +16,9 @@ async function setup(t, options = {}, preferences = {}) {
   const api = sessionClient(mf);
   assert.equal((await api('login', 'POST', { token: owner })).status, 200);
   const settings = { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver], ...preferences };
-  assert.equal((await api('settings', 'PUT', settings)).status, 200);
-  return { api, settings, mf };
+  const saved = await putSettings(api, settings);
+  assert.equal(saved.status, 200);
+  return { api, settings: saved.result, mf };
 }
 
 async function restart(persist, mutate, options = {}) {
@@ -43,13 +44,13 @@ test('Q01 a fixed interval restores its next anchored slot after live work settl
   const id = created.result.id;
   try {
     await eventually(() => started, 5000);
-    assert.equal((await api('settings', 'PUT', { ...settings, minInterval: 2 })).status, 200);
+    assert.equal((await putSettings(api, { ...settings, minInterval: 2 })).status, 200);
     const blocked = await eventually(async () => {
       const { result } = await api('jobs/' + id);
       return result.next === null && result;
     });
     assert.equal(blocked.state, 'blocked');
-    assert.equal((await api('settings', 'PUT', settings)).status, 200);
+    assert.equal((await putSettings(api, settings)).status, 200);
     const live = (await api('jobs/' + id)).result;
     assert.equal(live.next, null, 'Reconciliation leaves the live occurrence to settle');
   } finally { release(); }
@@ -70,7 +71,7 @@ test('Q02 the newest timely occurrence runs when the stored slot is stale', asyn
   let api = sessionClient(mf);
   await api('login', 'POST', { token: owner });
   const settings = { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver] };
-  await api('settings', 'PUT', settings);
+  await putSettings(api, settings);
   const { result: job } = await api('jobs', 'POST', {
     name: 'Every minute',
     schedule: { timezone: 'UTC', kind: { type: 'cron', expression: '* * * * *' } },
@@ -84,7 +85,7 @@ test('Q02 the newest timely occurrence runs when the stored slot is stale', asyn
   mf = await runtime({ persist, onFetch });
   api = sessionClient(mf);
   await api('login', 'POST', { token: owner });
-  assert.equal((await api('settings', 'PUT', settings)).status, 200);
+  assert.equal((await putSettings(api, settings)).status, 200);
   await eventually(() => fetches >= 1, 5000);
   const settled = await eventually(async () => {
     const { result } = await api('jobs/' + job.id);
@@ -105,7 +106,7 @@ test('Q03 a missed one-time occurrence is recorded as Missed without dispatch', 
   let api = sessionClient(mf);
   await api('login', 'POST', { token: owner });
   const settings = { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver] };
-  await api('settings', 'PUT', settings);
+  await putSettings(api, settings);
   const { result: job } = await api('jobs', 'POST', once('Late once', Date.now() + 120_000));
   await mf.dispose();
   mf = undefined;
@@ -120,7 +121,7 @@ test('Q03 a missed one-time occurrence is recorded as Missed without dispatch', 
   mf = await runtime({ persist, onFetch });
   api = sessionClient(mf);
   await api('login', 'POST', { token: owner });
-  assert.equal((await api('settings', 'PUT', settings)).status, 200);
+  assert.equal((await putSettings(api, settings)).status, 200);
   const missed = await eventually(async () => {
     const { result } = await api('jobs/' + job.id);
     return result.state === 'missed' && result;
@@ -144,7 +145,7 @@ test('Q03 the latest missed policy still runs the latest one-time occurrence', a
   let api = sessionClient(mf);
   await api('login', 'POST', { token: owner });
   const settings = { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver] };
-  await api('settings', 'PUT', settings);
+  await putSettings(api, settings);
   const { result: job } = await api('jobs', 'POST', { ...once('Catch up once', Date.now() + 120_000), missed: 'latest' });
   await mf.dispose();
   mf = undefined;
@@ -158,7 +159,7 @@ test('Q03 the latest missed policy still runs the latest one-time occurrence', a
   mf = await runtime({ persist, onFetch });
   api = sessionClient(mf);
   await api('login', 'POST', { token: owner });
-  assert.equal((await api('settings', 'PUT', settings)).status, 200);
+  assert.equal((await putSettings(api, settings)).status, 200);
   await eventually(() => fetches === 1, 5000);
   const done = await eventually(async () => {
     const { result } = await api('jobs/' + job.id);
@@ -210,7 +211,7 @@ test('Q05 the minimum interval also applies to cron spacing and legacy jobs stay
   const legacy = await api('jobs', 'POST', cronJob('Every minute', '* * * * *'));
   assert.equal(legacy.status, 201, JSON.stringify(legacy.result));
   const id = legacy.result.id;
-  assert.equal((await api('settings', 'PUT', { ...settings, minInterval: 5 })).status, 200);
+  assert.equal((await putSettings(api, { ...settings, minInterval: 5 })).status, 200);
   const blocked = await eventually(async () => {
     const { result } = await api('jobs/' + id);
     return result.state === 'blocked' && result;
@@ -236,12 +237,12 @@ test('Q05 the minimum interval also applies to cron spacing and legacy jobs stay
   const resume = await api('jobs/' + id + '/resume', 'POST');
   assert.equal(resume.status, 400);
   assert.match(resume.result.message, /minimum/i);
-  assert.equal((await api('settings', 'PUT', settings)).status, 200);
+  assert.equal((await putSettings(api, settings)).status, 200);
   const resumed = await api('jobs/' + id + '/resume', 'POST');
   assert.equal(resumed.status, 200, JSON.stringify(resumed.result));
   assert.equal(resumed.result.state, 'active');
 
-  assert.equal((await api('settings', 'PUT', { ...settings, minInterval: 1440 })).status, 200);
+  assert.equal((await putSettings(api, { ...settings, minInterval: 1440 })).status, 200);
   assert.equal((await api('jobs', 'POST', cronJob('Daily', '0 9 * * *'))).status, 201);
 });
 
@@ -329,7 +330,7 @@ test('D07 blocked random intervals still allow metadata-only edits', async t => 
   });
   assert.equal(created.status, 201, JSON.stringify(created.result));
   const id = created.result.id;
-  assert.equal((await api('settings', 'PUT', { ...settings, minInterval: 15 })).status, 200);
+  assert.equal((await putSettings(api, { ...settings, minInterval: 15 })).status, 200);
   const blocked = await eventually(async () => {
     const { result } = await api('jobs/' + id);
     return result.state === 'blocked' && result;

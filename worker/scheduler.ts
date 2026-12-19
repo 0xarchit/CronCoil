@@ -1,5 +1,5 @@
 import { DurableObject } from 'cloudflare:workers';
-import { historyRanges, type Analytics, type AnalyticsHistory, type HistoryRange, type Job, type Notification, type RequestConfig } from '../src/model';
+import { historyRanges, effectiveRetryWrites, type Analytics, type AnalyticsHistory, type HistoryRange, type Job, type Notification, type RequestConfig } from '../src/model';
 import { Auth, cookie, sameOrigin } from './auth';
 import { decrypt, encrypt, hash, randomToken } from './crypto';
 import { nextSchedule, scheduleInfo } from './engine';
@@ -88,8 +88,9 @@ export class Scheduler extends DurableObject<Env> {
   private async detail(id: string, now: number) {
     const job = this.view(this.required(id), now);
     const saved = await this.savedRequest(id);
-    const { timeout, follow, expected, retries, delay, exponential, idempotency, preview, wake } = saved;
-    return { ...job, request: { ...job.request, timeout, follow, expected, retries, delay, exponential, idempotency, preview, proxy: saved.proxy,
+    const { timeout, follow, expected, retries, delay, exponential, idempotency, preview, wake, } = saved;
+    return { ...job, request: { ...job.request, timeout, follow, expected, retries, delay, exponential, idempotency, preview,
+      retryWrites: effectiveRetryWrites(saved), proxy: saved.proxy,
       wakeCheck: wake ? (wake.readyText === null ? 'status' : 'text') : undefined } };
   }
   private capacity() {
@@ -417,7 +418,7 @@ export class Scheduler extends DurableObject<Env> {
         const current = this.db.settings();
         if (current.allowlist.includes(host)) return current;
         if (current.allowlist.length >= 100) invalid('Remove an approved host in Settings before adding another');
-        const updated = { ...current, allowlist: [...current.allowlist, host] };
+        const updated = { ...current, allowlist: [...current.allowlist, host], revision: (current.revision ?? 0) + 1 };
         this.db.set('preferences', updated);
         return updated;
       });
@@ -429,7 +430,14 @@ export class Scheduler extends DurableObject<Env> {
         const input = await body(req);
         const { settings, retentionChanged } = await this.queue.change(() => {
           const previous = this.db.settings();
-          const settings = readSettings(input, previous.saveWriteMode);
+          if ('revision' in input && input.revision !== undefined) {
+            if (typeof input.revision !== 'number' || !Number.isSafeInteger(input.revision) || input.revision < 0) {
+              invalid('Invalid settings revision');
+            }
+            if (input.revision !== previous.revision) conflict('Settings changed. Reload before saving.');
+          }
+          const parsed = readSettings(input, previous.saveWriteMode);
+          const settings = { ...parsed, revision: (previous.revision ?? 0) + 1 };
           const retentionChanged = previous.retention !== settings.retention;
           if (retentionChanged) this.db.set('cleanupAt', 0);
           this.db.set('preferences', settings);

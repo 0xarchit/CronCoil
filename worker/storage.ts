@@ -148,7 +148,12 @@ export class Store {
     this.write('INSERT INTO settings VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', key, JSON.stringify(value));
     if (key === 'cleanupAt') this.invalidateCleanup();
   }
-  settings(): Settings { return { ...defaultSettings, ...this.get('preferences', defaultSettings) }; }
+  settings(): Settings {
+    const stored = this.get<Partial<Settings>>('preferences', defaultSettings);
+    const revision = typeof stored.revision === 'number' && Number.isSafeInteger(stored.revision) && stored.revision >= 0
+      ? stored.revision : 0;
+    return { ...defaultSettings, ...stored, revision };
+  }
   notificationDefaults() { return this.get('notificationDefaults', emptyNotificationDefaults); }
   job(id: string) { return this.one<JobRow>('SELECT * FROM jobs WHERE id = ? AND deleted = 0', id); }
   jobState(job: JobRow, schedule: Schedule, minimum: number, now: number): Job['state'] {

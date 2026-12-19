@@ -34,19 +34,33 @@ export interface RequestConfig {
   exponential: boolean;
   idempotency: boolean;
   preview: boolean;
+  retryWrites: boolean;
+  /** Accepted on updates to explicitly allow carrying hidden request fields to a new destination. */
+  confirmDestinationChange?: boolean;
 }
 export const defaultRequest: RequestConfig = {
   method: 'GET', url: '', headers: [], query: [], body: { type: 'none', value: '' },
   auth: { type: 'none', token: '', username: '', password: '' }, timeout: 10000,
   follow: false, expected: '200-299', assertions: [], retries: 0, delay: 30000,
-  exponential: true, idempotency: false, preview: false,
+  exponential: true, idempotency: false, preview: false, retryWrites: false,
 };
 export const wakeDefaults = { retries: 3, delay: 20000, timeout: 20000, exponential: false };
+export function writeRequestMethod(method: RequestConfig['method']) {
+  return method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
+}
+export function effectiveRetryWrites(config: Pick<RequestConfig, 'method' | 'retries' | 'retryWrites'>): boolean {
+  // Legacy configurations with explicit write retries keep their existing behavior; new ones are opt-in.
+  return config.retryWrites ?? (writeRequestMethod(config.method) && config.retries > 0);
+}
 export const defaultSettings = {
   timezone: 'Asia/Kolkata', allowlist: [] as string[], retention: 7, maxJobs: 100,
   concurrency: 5, dailyAttempts: 4000, minInterval: 1, saveWriteMode: true,
 };
-export type Settings = typeof defaultSettings;
+export interface Settings {
+  timezone: string; allowlist: string[]; retention: number; maxJobs: number;
+  concurrency: number; dailyAttempts: number; minInterval: number; saveWriteMode: boolean;
+  revision?: number;
+}
 export interface Notification {
   id: string;
   name: string;

@@ -1,8 +1,15 @@
-import type { Notification, RequestConfig } from '../src/model';
+import { effectiveRetryWrites, writeRequestMethod, type Notification, type RequestConfig } from '../src/model';
 import { assertions } from './engine';
 import { approvedFetch, boundedBody, DestinationError, DnsUnavailable } from './outbound';
 import { statusRanges } from './validation';
 import { base64 } from './crypto';
+
+const PREVIEW_LIMIT = 1024;
+const PREVIEW_READ_LIMIT = 4096;
+const CREDENTIAL_KEY = /^(?:proxy-authorization|authorization|set-cookie|cookie|x-api-key|x-auth-token|api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|id[-_ ]?token|auth[-_ ]?token|(?:client[-_ ]?)?token|pass(?:word|wd|phrase)?|secret|credential|session(?:id)?|signature|private[-_ ]?key)$/i;
+function transientStatus(status: number) {
+  return status >= 500 || status === 408 || status === 425 || status === 429;
+}
 
 export interface Result {
   status: number | null;
@@ -15,10 +22,75 @@ export function failed(error: string, retryable: boolean, outcome: Result['outco
   return { status: null, outcome, error, preview: null, retryable };
 }
 
+function addSecret(found: Set<string>, value: string | null | undefined) {
+  if (typeof value === 'string' && value.length >= 4) found.add(value);
+}
+function jsonSecrets(value: unknown, found: Set<string>) {
+  if (Array.isArray(value)) { for (const item of value) jsonSecrets(item, found); return; }
+  if (!value || typeof value !== 'object') return;
+  for (const [key, item] of Object.entries(value)) {
+    if (CREDENTIAL_KEY.test(key.trim()) && (typeof item === 'string' || typeof item === 'number')) addSecret(found, String(item));
+    else jsonSecrets(item, found);
+  }
+}
+function secretValues(config: RequestConfig, url: URL): string[] {
+  const found = new Set<string>();
+  if (config.auth.type === 'bearer') addSecret(found, config.auth.token);
+  if (config.auth.type === 'basic') {
+    addSecret(found, config.auth.username);
+    addSecret(found, config.auth.password);
+    if (config.auth.username && config.auth.password) {
+      addSecret(found, base64(new TextEncoder().encode(config.auth.username + ':' + config.auth.password)));
+    }
+  }
+  for (const [key, value] of config.headers) if (CREDENTIAL_KEY.test(key.trim())) addSecret(found, value);
+  for (const [key, value] of url.searchParams) if (CREDENTIAL_KEY.test(key.trim())) addSecret(found, value);
+  for (const [key, value] of config.query) if (CREDENTIAL_KEY.test(key.trim())) addSecret(found, value);
+  if (config.body.type === 'json') {
+    try { jsonSecrets(JSON.parse(config.body.value), found); } catch { /* Invalid bodies are rejected while saving. */ }
+  }
+  if (config.body.type === 'form') {
+    try {
+      for (const [key, value] of new URLSearchParams(config.body.value)) if (CREDENTIAL_KEY.test(key.trim())) addSecret(found, value);
+    } catch { /* Invalid forms are rejected while saving. */ }
+  }
+  // Path segments can carry credentials on webhook-style destinations.
+  for (const raw of url.pathname.split('/')) {
+    if (!raw) continue;
+    addSecret(found, raw);
+    try { addSecret(found, decodeURIComponent(raw)); } catch { /* Keep the raw segment. */ }
+  }
+  return [...found].sort((left, right) => right.length - left.length);
+}
+function redactPreview(body: string, url: URL, config: RequestConfig) {
+  let sanitized = body;
+  const variants = new Set<string>();
+  for (const secret of secretValues(config, url)) {
+    variants.add(secret);
+    variants.add(encodeURIComponent(secret));
+    variants.add(new URLSearchParams([['value', secret]]).toString().slice('value='.length));
+    variants.add(JSON.stringify(secret).slice(1, -1));
+  }
+  for (const variant of [...variants].filter(value => value.length >= 4).sort((left, right) => right.length - left.length)) {
+    sanitized = sanitized.split(variant).join('[redacted]');
+  }
+  sanitized = sanitized
+    .replace(/\b(?:Basic|Bearer)\s+[A-Za-z0-9._~+/=-]+/gi, '[redacted]')
+    .replace(/(["']?(?:proxy-authorization|authorization|set-cookie|cookie|x-api-key|x-auth-token|api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|id[-_ ]?token|auth[-_ ]?token|(?:client[-_ ]?)?token|pass(?:word|wd|phrase)?|secret|credential|session(?:id)?|signature|private[-_ ]?key)["']?\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\[redacted\]|[^\s&,;}\]\r\n]+)/gi, '$1[redacted]')
+    .replace(/https?:\/\/[^\s"'<>]+/gi, '[url]');
+  for (const value of new Set([url.pathname, (() => { try { return decodeURIComponent(url.pathname); } catch { return url.pathname; } })()])) {
+    if (value.length > 1) sanitized = sanitized.split(value).join('[path]');
+  }
+  return new TextDecoder().decode(new TextEncoder().encode(sanitized).subarray(0, PREVIEW_LIMIT));
+}
+
 export async function executeHttp(config: RequestConfig, run: string, hosts: string[], own: string,
   relay?: { endpoint: string; token: string }): Promise<Result> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), config.timeout);
+  const write = writeRequestMethod(config.method);
+  const writeRetry = effectiveRetryWrites(config);
+  const allowed = (retryable: boolean) => retryable && (!write || writeRetry);
   let status: number | null = null;
   try {
     const url = new URL(config.url);
@@ -39,13 +111,13 @@ export async function executeHttp(config: RequestConfig, run: string, hosts: str
       ...(config.wake ? { cache: 'no-store' as const } : {}) },
       config.follow, hosts, own, config.proxy && relay ? { ...relay, name: config.proxy } : undefined);
     status = response.status;
-    let error: string | null = statusRanges(config.expected).some(([low, high]) => status! >= low && status! <= high)
-      ? null : 'Unexpected HTTP status';
+    const accepted = statusRanges(config.expected).some(([low, high]) => status! >= low && status! <= high);
+    let error: string | null = accepted ? null : 'Unexpected HTTP status';
     const previewEnabled = config.preview && credentialFree && !redirected;
     const marker = config.wake?.readyText;
     let preview: string | null = null;
     if (marker || config.assertions.length || previewEnabled) {
-      const body = await boundedBody(response, marker || config.assertions.length ? 64 * 1024 : 3900);
+      const body = await boundedBody(response, marker || config.assertions.length ? 64 * 1024 : PREVIEW_READ_LIMIT);
       if (!error && marker && assertions(body.text, [{ type: 'contains', text: marker }])) {
         error = body.truncated ? 'Ready text not found within the first 64 KiB' : 'Ready text not found in the response';
       }
@@ -54,24 +126,31 @@ export async function executeHttp(config: RequestConfig, run: string, hosts: str
         if (body.truncated) error = 'Response exceeded the assertion size limit';
         else if (rule) error = 'Response assertion ' + rule + ' failed';
       }
-      if (previewEnabled) preview = redactPreview(body.text, url);
+      if (previewEnabled) preview = redactPreview(body.text, url, config);
     } else await response.body?.cancel().catch(() => {});
-    const retryable = !!error && (!config.wake || response.ok || status >= 500 || [408, 425, 429].includes(status));
+    let retryable = false;
+    if (error) {
+      if (config.wake) {
+        // Readiness probes are GET requests; retry cold-start responses and transient statuses.
+        retryable = status !== null && (response.ok || transientStatus(status));
+      } else if (status === null) {
+        retryable = true;
+      } else if (accepted) {
+        // Failed assertions are deterministic for ordinary requests.
+        retryable = false;
+      } else {
+        retryable = transientStatus(status);
+      }
+      retryable = allowed(retryable);
+    }
     return { status, error, preview, outcome: error ? 'failure' : 'success', retryable };
   } catch (error) {
     const blocked = error instanceof DestinationError;
+    const retryable = allowed(!blocked);
     return { ...failed(blocked || error instanceof DnsUnavailable ? error.message :
-      controller.signal.aborted ? 'Request timed out' : 'HTTP request failed', !blocked),
+      controller.signal.aborted ? 'Request timed out' : 'HTTP request failed', retryable),
       status };
   } finally { clearTimeout(timer); }
-}
-function redactPreview(body: string, url: URL) {
-  const sanitized = body
-    .replace(/(api[-_ ]?key|authorization|access[-_ ]?token|password|secret|cookie|token)["']?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n,}\s]+)/gi, '$1=[redacted]')
-    .replace(/\b(?:Basic|Bearer)\s+[A-Za-z0-9._~+/=-]+/gi, '[redacted]')
-    .replace(/https?:\/\/[^\s"'<>]+/gi, '[url]');
-  const path = url.pathname.length > 1 ? sanitized.split(url.pathname).join('[path]') : sanitized;
-  return new TextDecoder().decode(new TextEncoder().encode(path).subarray(0, 4000));
 }
 
 export async function notify(config: Notification, message: string, hosts: string[], own: string) {

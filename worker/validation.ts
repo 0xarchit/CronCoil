@@ -1,4 +1,4 @@
-import { acceptsBody, defaultRequest, defaultSettings, methods, requestBodyLimit, wakeDefaults, type Assertion, type JobInput, type NotificationPolicy, type RequestConfig, type Schedule, type Settings } from '../src/model';
+import { acceptsBody, defaultRequest, defaultSettings, effectiveRetryWrites, methods, requestBodyLimit, wakeDefaults, type Assertion, type JobInput, type NotificationPolicy, type RequestConfig, type Schedule, type Settings } from '../src/model';
 import { scheduleInfo } from './engine';
 import { destination, hostname } from './outbound';
 
@@ -93,18 +93,36 @@ export function statusRanges(value: string): [number, number][] {
 
 export function readRequest(input: unknown, current: RequestConfig | undefined, hosts: string[], own: string): RequestConfig {
   const fields = object(input);
-  const wakeInput = 'wake' in fields ? fields.wake : current?.wake;
+  if ('confirmDestinationChange' in fields && typeof fields.confirmDestinationChange !== 'boolean') {
+    invalid('Invalid destination confirmation');
+  }
+  const merged = { ...defaultRequest, ...current, ...fields };
+  const url = string(merged.url, 'Request URL', 2048, 1);
+  try { destination(url, hosts, own); } catch { invalid('Use an approved public HTTPS host on port 443'); }
+  // Hidden saved request material stays with the destination it was configured for.
+  let destinationChanged = false;
+  if (current?.url) {
+    try { destinationChanged = new URL(url).origin !== new URL(current.url).origin; }
+    catch { destinationChanged = true; }
+  }
+  const carry = !destinationChanged || fields.confirmDestinationChange === true;
+  const wakeInput = 'wake' in fields ? fields.wake : carry ? current?.wake : null;
   let wake: RequestConfig['wake'] = null;
   if (wakeInput != null) {
     const check = object(wakeInput);
-    const marker = 'readyText' in check ? check.readyText : current?.wake?.readyText;
+    const marker = 'readyText' in check ? check.readyText : carry ? current?.wake?.readyText : undefined;
     const readyText = marker === null ? null : string(marker, 'Ready text', 1024, 1).trim();
     if (readyText === '') invalid('Enter the text that signals readiness');
     wake = { readyText };
   }
-  const value = { ...defaultRequest, ...current, ...(wake && !current?.wake ? wakeDefaults : {}), ...fields };
-  const url = string(value.url, 'Request URL', 2048, 1);
-  try { destination(url, hosts, own); } catch { invalid('Use an approved public HTTPS host on port 443'); }
+  const value = { ...defaultRequest, ...current, ...(wake && !current?.wake ? wakeDefaults : {}), ...fields, wake };
+  if (!carry) {
+    if (!('headers' in fields)) value.headers = [];
+    if (!('query' in fields)) value.query = [];
+    if (!('body' in fields)) value.body = { ...defaultRequest.body };
+    if (!('auth' in fields)) value.auth = { ...defaultRequest.auth };
+    if (!('assertions' in fields)) value.assertions = [];
+  }
   const proxy = value.proxy == null ? null : string(value.proxy, 'Proxy name', 64, 1);
   if (proxy !== null && !/^[a-z0-9][a-z0-9_-]*$/.test(proxy)) invalid('Use lowercase letters, digits, underscores or hyphens for the proxy name');
   const headers = list(value.headers, 24).map(item => {
@@ -122,6 +140,11 @@ export function readRequest(input: unknown, current: RequestConfig | undefined, 
   });
   const method = choice(value.method, methods, 'HTTP method');
   if (wake && method !== 'GET') invalid('Wake & Verify uses GET');
+  if ('retryWrites' in fields && typeof fields.retryWrites !== 'boolean') {
+    invalid('Retry write requests must be true or false');
+  }
+  const retryWrites = typeof fields.retryWrites === 'boolean' ? fields.retryWrites :
+    current ? effectiveRetryWrites(current) : false;
   const bodyInput = object(value.body);
   const body = { type: choice(bodyInput.type, ['none', 'json', 'text', 'form'], 'Body type'),
     value: string(bodyInput.value, 'Body', requestBodyLimit) };
@@ -157,7 +180,7 @@ export function readRequest(input: unknown, current: RequestConfig | undefined, 
     timeout: integer(value.timeout, 'Timeout in milliseconds', 100, 30000),
     follow: value.follow === true, retries: integer(value.retries, 'Retry count', 0, 3),
     delay: integer(value.delay, 'Retry delay', 1000, 3600000), exponential: value.exponential === true,
-    idempotency: value.idempotency === true, preview: value.preview === true };
+    idempotency: value.idempotency === true, preview: value.preview === true, retryWrites };
 }
 export function readNotificationPolicy(input: Record<string, unknown>): NotificationPolicy {
   return {
@@ -168,6 +191,7 @@ export function readNotificationPolicy(input: Record<string, unknown>): Notifica
 }
 export function readJob(input: Record<string, unknown>, settings: Settings, now: number, old?: Schedule): Omit<JobInput, 'request'> {
   const policy = readNotificationPolicy(input);
+  if ('enabled' in input && typeof input.enabled !== 'boolean') invalid('Select a valid enabled value');
   return {
     name: string(input.name, 'Name', 100, 1).trim() || invalid('Enter a job name'),
     description: string(input.description ?? '', 'Description', 1000),
