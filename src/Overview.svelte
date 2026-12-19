@@ -125,6 +125,9 @@
   </section>
   <section class="panel section upcoming-panel">
     <div class="section-heading"><div><h2>Upcoming runs</h2><p class="help">{timezone}</p></div><a href="/jobs" class="subtle-link">View jobs <ArrowUpRight size={14}/></a></div>
+    {#if data.queue}
+      <p class="help" role="status">Daily attempts used: {data.queue.budget.attemptsToday} of {data.queue.budget.dailyAttempts}{#if data.queue.queued} · {data.queue.queued} queued{/if}{#if data.queue.deferred} · {data.queue.deferred} deferred until {when(data.queue.nextEligibleAt, timezone)}{/if}.</p>
+    {/if}
     {#if !data.upcoming.length}<p class="help compact-empty">No upcoming runs.</p>{/if}
     <ul class="plain-list run-list">{#each data.upcoming as job (job.id)}
       <li><div class="run-summary"><a class="run-title" href={'/jobs/' + job.id}><Clock3 size={15}/><span>{job.name}</span></a>

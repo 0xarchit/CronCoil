@@ -201,7 +201,11 @@ test('run history keeps successful outcomes, paginates tied finish times, and sc
     const response = await after(path + '?run=' + manual.id);
     return response.status === 200 && response.result;
   });
-  assert.deepEqual(details, { attempts: [], deliveries: [] });
+  assert.equal(details.attempts.length, 0);
+  assert.equal(details.deliveries.length, 0);
+  assert.equal(details.run.state, 'success');
+  assert.ok(details.run.responseMs >= 0);
+  assert.equal(details.run.attempts, 1);
   const mixed = (await after(path)).result;
   assert.equal(mixed.rows[0].id, manual.id);
   assert.equal(mixed.rows[1].id, 'scheduled-29');
@@ -737,7 +741,8 @@ test('migrates an expired claim with encrypted credentials, resumes its retry an
   try {
     db.exec(`DROP TABLE status_incidents; DROP TABLE status_pages; DROP INDEX IF EXISTS status_runs_source;
       DROP INDEX runs_job_source_finished; DROP INDEX runs_manual_scheduled; ALTER TABLE runs DROP COLUMN response_ms;
-      ALTER TABLE runs DROP COLUMN reason; DROP TABLE job_monitors`);
+      ALTER TABLE runs DROP COLUMN reason; ALTER TABLE runs DROP COLUMN attempts; ALTER TABLE runs DROP COLUMN readiness;
+      DROP TABLE job_monitors`);
     db.exec('DROP INDEX deliveries_run');
     db.exec('ALTER TABLE jobs DROP COLUMN execution_revision');
     db.exec('DROP TABLE login_failures');

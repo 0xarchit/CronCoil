@@ -21,6 +21,8 @@
   let trendRequest: AbortController | undefined;
   let sampleCount = $derived(trend?.buckets.reduce((sum, bucket) => sum + bucket.samples, 0) ?? 0);
   let maximum = $derived(Math.max(1, ...(trend?.buckets.map(bucket => bucket.average ?? 0) ?? [])));
+  let runSampleCount = $derived(trend?.runs?.reduce((sum, bucket) => sum + bucket.samples, 0) ?? 0);
+  let runMaximum = $derived(Math.max(1, ...(trend?.runs?.map(bucket => bucket.average ?? 0) ?? [])));
   onDestroy(() => { request?.abort(); trendRequest?.abort(); });
 
   async function load() {
@@ -97,8 +99,28 @@
                 <li><span>{when(bucket.at, 'UTC')}</span><strong>{bucket.average === null ? 'No samples' : Math.round(bucket.average) + ' ms · ' + bucket.samples + ' samples'}</strong></li>
               {/each}
             </ul></details>
-          {:else}<p class="help">No retained HTTP latency samples in this range.</p>{/if}
-        {:else if !trendLoading && !trendIssue}<p class="help">Choose a range to load average latency from retained attempts.</p>{/if}
+          {:else}<p class="help">No retained HTTP attempt latency samples in this range.</p>{/if}
+        {/if}
+        {#if trend?.runs}
+          <h4>Run response latency</h4>
+          <p class="help">{runSampleCount} retained finished {runSampleCount === 1 ? 'run' : 'runs'} with response latency · separate from attempt duration</p>
+          {#if runSampleCount}
+            <div class="trend-bars" role="list" aria-label="Average run response duration by period">
+              {#each trend.runs as bucket (bucket.at)}
+                {@const label = when(bucket.at, 'UTC') + (bucket.average === null ? ' · No runs' : ' · ' + Math.round(bucket.average) + ' ms · ' + bucket.samples + ' runs')}
+                <div role="listitem" aria-label={label} title={label} class="trend-slot">
+                  {#if bucket.average !== null}<div class="trend-bar" style:height={100 * bucket.average / runMaximum + '%'}></div>{/if}
+                </div>
+              {/each}
+            </div>
+            <details><summary>View run latency values</summary><ul class="trend-values">
+              {#each trend.runs as bucket (bucket.at)}
+                <li><span>{when(bucket.at, 'UTC')}</span><strong>{bucket.average === null ? 'No runs' : Math.round(bucket.average) + ' ms · ' + bucket.samples + ' runs'}</strong></li>
+              {/each}
+            </ul></details>
+          {:else}<p class="help">No retained run response latency in this range.</p>{/if}
+        {/if}
+        {#if !trend && !trendLoading && !trendIssue}<p class="help">Choose a range to load average latency from retained attempts and runs.</p>{/if}
       </div>
     {/if}
   </div>

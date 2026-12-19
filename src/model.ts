@@ -71,6 +71,24 @@ export interface Delivery {
   finished: number | null;
   error: string | null;
 }
+export interface QueueBudget {
+  dailyAttempts: number;
+  attemptsToday: number;
+  remaining: number;
+  resetsAt: number;
+}
+export interface QueueStatus {
+  state: 'idle' | 'queued' | 'running' | 'retry_wait' | 'budget_wait';
+  deferReason: 'daily_attempts' | 'retry_backoff' | null;
+  nextEligibleAt: number | null;
+  budget: QueueBudget;
+}
+export interface QueueSummary {
+  budget: QueueBudget;
+  queued: number;
+  deferred: number;
+  nextEligibleAt: number | null;
+}
 export interface JobInput extends NotificationPolicy {
   name: string;
   description: string;
@@ -93,6 +111,7 @@ export interface Job extends Omit<JobInput, 'request' | 'revision'> {
   };
   scheduleDescription: string;
   last: string | null;
+  queue?: QueueStatus;
 }
 export interface Attempt {
   method?: RequestConfig['method'] | null;
@@ -113,6 +132,7 @@ export interface Attempt {
   error: string | null;
   readiness: 'ready' | 'retrying' | 'not_ready' | null;
   ready_elapsed: number | null;
+  run_state?: 'queued' | 'success' | 'failure' | 'interrupted' | 'cancelled' | 'missed' | null;
 }
 export interface RunOutcome {
   id: string;
@@ -121,16 +141,28 @@ export interface RunOutcome {
   finished: number;
   state: 'success' | 'failure' | 'interrupted' | 'cancelled' | 'missed';
   reason?: string | null;
+  responseMs?: number | null;
+  attempts?: number | null;
+  readiness?: 'ready' | 'retrying' | 'not_ready' | null;
 }
 export interface RunHistoryPage { rows: RunOutcome[]; next: string | null }
 export interface RunEvidence {
-  attempts: Pick<Attempt, 'id' | 'started' | 'attempt' | 'status' | 'outcome' | 'duration' | 'drift' | 'error'>[];
+  attempts: Pick<Attempt, 'id' | 'started' | 'attempt' | 'status' | 'outcome' | 'duration' | 'drift' | 'error' | 'readiness'>[];
   deliveries: Delivery[];
+  run?: {
+    state: RunOutcome['state'];
+    finished: number;
+    responseMs: number | null;
+    attempts: number | null;
+    readiness: 'ready' | 'retrying' | 'not_ready' | null;
+  };
 }
 export type TimingSample = Pick<Attempt, 'id' | 'started' | 'source' | 'attempt' | 'outcome' | 'duration' | 'drift'>;
+export interface TimingBucket { at: number; samples: number; average: number | null }
 export interface TimingTrend {
   since: number;
-  buckets: { at: number; samples: number; average: number | null }[];
+  buckets: TimingBucket[];
+  runs?: TimingBucket[];
 }
 export interface Incident {
   id: string;
@@ -200,5 +232,6 @@ export interface Analytics {
   upcoming: { id: string; name: string; next: number; kind?: ScheduleKind['type'] | 'monitor' }[];
   recent: Attempt[];
   historyAt?: number;
+  queue?: QueueSummary;
 }
 export type AnalyticsHistory = Pick<Analytics, 'success' | 'failures' | 'latency' | 'activity'>;

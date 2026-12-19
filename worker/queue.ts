@@ -1,4 +1,4 @@
-import type { Notification, RequestConfig, Settings } from '../src/model';
+import type { Notification, QueueBudget, QueueStatus, QueueSummary, RequestConfig, Settings } from '../src/model';
 import { decrypt } from './crypto';
 import { backoff, nextSchedule, scheduleInfo } from './engine';
 import type { Env } from './env';
@@ -28,6 +28,47 @@ export class Queue {
 
   constructor(private db: Store, private env: Env, private monitoring: Monitoring) {}
 
+  budget(now: number): QueueBudget {
+    const settings = this.db.settings();
+    const attemptsToday = this.db.attemptsToday(now).attempts;
+    return {
+      dailyAttempts: settings.dailyAttempts, attemptsToday,
+      remaining: Math.max(0, settings.dailyAttempts - attemptsToday), resetsAt: utcDay(now) + DAY,
+    };
+  }
+  status(job: Pick<JobRow, 'id' | 'next'>, now: number): QueueStatus {
+    const budget = this.budget(now);
+    const pending = this.db.one<{ due: number; attempt: number; lease: string | null }>(
+      `SELECT p.due, p.attempt, p.lease FROM pending p JOIN runs r ON r.id = p.run_id
+        WHERE r.job_id = ? AND r.finished IS NULL ORDER BY p.due LIMIT 1`, job.id);
+    if (!pending) return { state: 'idle', deferReason: null, nextEligibleAt: job.next, budget };
+    if (pending.lease) return { state: 'running', deferReason: null, nextEligibleAt: pending.due, budget };
+    const due = Math.max(pending.due, now);
+    if (budget.remaining === 0) {
+      return { state: 'budget_wait', deferReason: 'daily_attempts', nextEligibleAt: Math.max(pending.due, budget.resetsAt), budget };
+    }
+    if (pending.due > now) {
+      return { state: pending.attempt > 1 ? 'retry_wait' : 'queued',
+        deferReason: pending.attempt > 1 ? 'retry_backoff' : null, nextEligibleAt: pending.due, budget };
+    }
+    return { state: 'queued', deferReason: null, nextEligibleAt: due, budget };
+  }
+  summary(now: number): QueueSummary {
+    const budget = this.budget(now);
+    const pending = this.db.rows<{ due: number; attempt: number; lease: string | null; lease_until: number | null }>(
+      `SELECT p.due, p.attempt, p.lease, p.lease_until FROM pending p JOIN runs r ON r.id = p.run_id
+        WHERE r.finished IS NULL ORDER BY p.due LIMIT 200`);
+    let deferred = 0;
+    let nextEligibleAt: number | null = null;
+    const include = (at: number) => { nextEligibleAt = nextEligibleAt === null ? at : Math.min(nextEligibleAt, at); };
+    for (const item of pending) {
+      if (item.lease) { include(Math.max(now, item.lease_until ?? now)); continue; }
+      const at = budget.remaining === 0 ? Math.max(item.due, budget.resetsAt) : Math.max(item.due, item.attempt > 1 ? item.due : now);
+      if (at > now) deferred++;
+      include(at);
+    }
+    return { budget, queued: pending.length, deferred, nextEligibleAt };
+  }
   private remaining(settings: Settings, now: number) {
     const attempts = this.db.attemptsToday(now);
     return Math.max(0, settings.dailyAttempts - attempts.attempts);
@@ -209,6 +250,8 @@ export class Queue {
       : failed('Run expired', false, 'cancelled'), now);
     this.db.write("UPDATE attempts SET readiness = 'not_ready' WHERE run_id = ? AND attempt = ? AND readiness = 'retrying'",
       run.id, run.attempt - 1);
+    this.db.write(`UPDATE runs SET readiness = 'not_ready' WHERE id = ? AND EXISTS (
+      SELECT 1 FROM attempts WHERE run_id = ? AND readiness = 'not_ready')`, run.id, run.id);
   }
   private finishRun(run: RunRow, result: Result, now: number, config?: RequestConfig, responseMs: number | null = null) {
     const job = this.db.job(run.job_id);
@@ -222,7 +265,8 @@ export class Queue {
       }
     }
     this.db.write('DELETE FROM pending WHERE run_id = ?', run.id);
-    this.db.write('UPDATE runs SET state = ?, finished = ?, response_ms = ? WHERE id = ?', result.outcome, now, responseMs, run.id);
+    this.db.write('UPDATE runs SET state = ?, finished = ?, response_ms = ?, attempts = ? WHERE id = ?',
+      result.outcome, now, responseMs, run.attempt, run.id);
     // Ending a run can make its earlier attempts eligible for retention.
     this.db.invalidateCleanup(run.attempt > 1 ? run.scheduled : now);
     if (!current || !jobConfig || result.outcome === 'cancelled') return false;
@@ -273,11 +317,12 @@ export class Queue {
     const saved = claimed?.recorded ?? !!stored;
     const started = claimed?.started ?? stored?.started ?? pending.lease_until - LEASE_MS;
     const retrying = this.finishRun(run, result, now, config, result.status === null ? null : Math.max(0, now - started));
+    const readiness = !config?.wake ? null : result.outcome === 'success' ? 'ready' : retrying ? 'retrying' : 'not_ready';
+    if (!retrying && readiness) this.db.write('UPDATE runs SET readiness = ? WHERE id = ?', readiness, run.id);
     if (this.db.settings().saveWriteMode && (result.outcome === 'success' || result.outcome === 'cancelled')) {
       if (saved) this.db.write('DELETE FROM attempts WHERE run_id = ? AND attempt = ?', run.id, run.attempt);
       return;
     }
-    const readiness = !config?.wake ? null : result.outcome === 'success' ? 'ready' : retrying ? 'retrying' : 'not_ready';
     const first = readiness === 'ready' ? this.db.one<{ started: number | null }>(
       'SELECT MIN(started) AS started FROM attempts WHERE run_id = ?', run.id)?.started : null;
     const elapsed = readiness === 'ready' ? now - (first ?? started) : null;

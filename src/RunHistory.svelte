@@ -139,6 +139,14 @@
   <section class="run-evidence" aria-labelledby="selected-run-title">
     <div class="section-heading"><h3 id="selected-run-title" tabindex="-1">Selected run</h3><span class={'badge ' + selected.state}>{outcomeText[selected.state]}</span></div>
     <p class="help">Scheduled for {when(selected.scheduled, timezone)} · Finished {when(selected.finished, timezone)}</p>
+    {#if evidence?.run}
+      <h3>Run result</h3>
+      <p class="help"><span class={'badge ' + evidence.run.state}>{outcomeText[evidence.run.state]}</span>
+        {#if evidence.run.responseMs != null} · run response {evidence.run.responseMs} ms{/if}
+        {#if evidence.run.attempts != null} · {evidence.run.attempts} {evidence.run.attempts === 1 ? 'attempt' : 'attempts'}{/if}
+        {#if evidence.run.readiness} · readiness {evidence.run.readiness === 'ready' ? 'ready' : evidence.run.readiness === 'retrying' ? 'waiting to retry' : 'not ready'}{/if}
+      </p>
+    {/if}
     {#if loadingEvidence}<p class="inline-progress" role="status"><LoaderCircle size={15} class="spin"/> Loading run details…</p>
     {:else if evidenceIssue}<p class="error" role="alert">{evidenceIssue}<button type="button" onclick={() => selected && loadEvidence(selected.id)}>Retry</button></p>
     {:else if evidence}
@@ -149,6 +157,7 @@
             <li><div><strong>Attempt {attempt.attempt} · {attempt.outcome}</strong>
               <small>{when(attempt.started, timezone)}{#if attempt.status != null} · HTTP {attempt.status}{/if}
                 {#if attempt.duration != null} · {attempt.duration} ms{/if}
+                {#if attempt.readiness} · readiness {attempt.readiness === 'ready' ? 'ready' : attempt.readiness === 'retrying' ? 'waiting to retry' : 'not ready'}{/if}
                 {#if selected.source === 'scheduled'} · Start delay {attempt.drift} ms{/if}</small>
               {#if attempt.error}<small>{attempt.error}</small>{/if}</div></li>
           {/each}

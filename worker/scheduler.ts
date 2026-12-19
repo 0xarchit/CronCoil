@@ -78,6 +78,7 @@ export class Scheduler extends DurableObject<Env> {
     return { ...config, id: job.id, enabled: !!job.enabled, revision: job.revision, next: job.next, last: job.last,
       failures: job.failures, scheduleDescription: scheduleInfo(config.schedule, now, 0).description,
       state: this.db.jobState(job, config.schedule, minInterval, now),
+      queue: this.queue.status(job, now),
       request: { method: job.method as RequestConfig['method'], origin: job.origin, hasAuth: !!job.has_auth } };
   }
   private required(id: string) { return this.db.job(id) ?? notFound(); }
@@ -461,10 +462,11 @@ export class Scheduler extends DurableObject<Env> {
       }
       if (url.searchParams.get('dashboard') === '1') {
         const { history, at } = this.historySnapshot(now, job, refresh, '7d', activityOnly);
-        const stats = { ...this.db.analyticsCurrent(job, true), ...history, historyAt: at } satisfies Analytics;
+        const stats = { ...this.db.analyticsCurrent(job, true), ...history, historyAt: at,
+          ...(job ? {} : { queue: this.queue.summary(now) }) } satisfies Analytics;
         return json(url.searchParams.get('settings') === '1' ? { ...stats, settings: this.db.settings() } : stats);
       }
-      return json(this.db.analytics(now, job));
+      return json({ ...this.db.analytics(now, job), ...(job ? {} : { queue: this.queue.summary(now) }) });
     }
     if (resource === 'notifications') {
       if (!action) return this.notifications(req, id, now, url.hostname);
@@ -513,7 +515,7 @@ export class Scheduler extends DurableObject<Env> {
         }
         return this.queue.enqueue(job, 'manual', now, now);
       });
-      return json({ id: run }, 202);
+      return json({ id: run, queue: this.queue.status(this.required(id), Date.now()) }, 202);
     }
     notFound();
   }

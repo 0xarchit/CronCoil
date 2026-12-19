@@ -1,4 +1,4 @@
-import { defaultSettings, emptyNotificationDefaults, methods, type Analytics, type AnalyticsHistory, type Attempt, type HistoryRange, type Job, type JobInput, type RequestConfig, type RunEvidence, type RunHistoryPage, type RunOutcome, type Schedule, type Settings, type TimingSample, type TimingTrend } from '../src/model';
+import { defaultSettings, emptyNotificationDefaults, methods, type Analytics, type AnalyticsHistory, type Attempt, type HistoryRange, type Job, type JobInput, type RequestConfig, type RunEvidence, type RunHistoryPage, type RunOutcome, type Schedule, type Settings, type TimingBucket, type TimingSample, type TimingTrend } from '../src/model';
 import { meetsMinimumInterval } from './validation';
 
 const migrations = [
@@ -91,6 +91,8 @@ const migrations = [
    CREATE INDEX runs_manual_scheduled ON runs(scheduled) WHERE source = 'manual';
    DROP INDEX status_runs_source;`,
   'ALTER TABLE runs ADD COLUMN reason TEXT',
+  `ALTER TABLE runs ADD COLUMN attempts INTEGER;
+   ALTER TABLE runs ADD COLUMN readiness TEXT`,
 ];
 export type JobRow = {
   id: string; name: string; config: string; method: string; origin: string; has_auth: number;
@@ -253,19 +255,20 @@ export class Store {
     const search = (filters.get('q') ?? '').slice(0, 100).toLowerCase();
     const where: string[] = [];
     const values: SqlStorageValue[] = [];
-    if (job) { where.push('job_id = ?'); values.push(job); }
-    if (outcome === 'unsuccessful') where.push("outcome IN ('failure', 'interrupted')");
-    else if (outcome) { where.push('outcome = ?'); values.push(outcome); }
-    if (method === 'unknown') where.push('method IS NULL');
-    else if (methods.includes(method as RequestConfig['method'])) { where.push('method = ?'); values.push(method); }
-    if (range === '24h' || range === '7d') { where.push('started >= ?'); values.push(now - (range === '24h' ? DAY : 7 * DAY)); }
-    if (search) { where.push("instr(lower(job_name || ' ' || coalesce(error, '')), ?) > 0"); values.push(search); }
+    if (job) { where.push('a.job_id = ?'); values.push(job); }
+    if (outcome === 'unsuccessful') where.push("a.outcome IN ('failure', 'interrupted')");
+    else if (outcome) { where.push('a.outcome = ?'); values.push(outcome); }
+    if (method === 'unknown') where.push('a.method IS NULL');
+    else if (methods.includes(method as RequestConfig['method'])) { where.push('a.method = ?'); values.push(method); }
+    if (range === '24h' || range === '7d') { where.push('a.started >= ?'); values.push(now - (range === '24h' ? DAY : 7 * DAY)); }
+    if (search) { where.push("instr(lower(a.job_name || ' ' || coalesce(a.error, '')), ?) > 0"); values.push(search); }
     if (Number.isSafeInteger(cursorStarted) && cursorId && cursorId.length <= 64) {
-      where.push('(started, id) < (?, ?)');
+      where.push('(a.started, a.id) < (?, ?)');
       values.push(cursorStarted, cursorId);
     }
-    const rows = this.rows<Attempt>(`SELECT * FROM attempts ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
-      ORDER BY started DESC, id DESC LIMIT 26`, ...values);
+    const rows = this.rows<Attempt>(`SELECT a.*, r.state AS run_state FROM attempts a LEFT JOIN runs r ON r.id = a.run_id
+      ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+      ORDER BY a.started DESC, a.id DESC LIMIT 26`, ...values);
     const page = rows.slice(0, 25);
     const last = page.at(-1);
     return { rows: page, next: rows.length > 25 && last ? `${last.started}.${last.id}` : null };
@@ -276,7 +279,7 @@ export class Store {
     const previous = Number(finished);
     const scoped = source === 'scheduled' || source === 'manual';
     const paged = !!id && id.length <= 64 && Number.isSafeInteger(previous);
-    const query = `SELECT id, source, scheduled, finished, state, reason FROM runs
+    const query = `SELECT id, source, scheduled, finished, state, reason, response_ms AS responseMs, attempts, readiness FROM runs
       WHERE job_id = ? AND source = ? AND finished >= ?${paged ? ' AND (finished, id) < (?, ?)' : ''}
       ORDER BY finished DESC, id DESC LIMIT 26`;
     const args = (kind: string) => [job, kind, since, ...(paged ? [previous, id] : [])];
@@ -288,12 +291,16 @@ export class Store {
     return { rows: page, next: rows.length > 25 && last ? `${last.finished}.${last.id}` : null };
   }
   runEvidence(job: string, run: string, since: number): RunEvidence | undefined {
-    if (!this.one('SELECT 1 FROM runs WHERE id = ? AND job_id = ? AND finished >= ?', run, job, since)) return;
+    const summary = this.one<{ state: RunOutcome['state']; finished: number; response_ms: number | null; attempts: number | null; readiness: 'ready' | 'retrying' | 'not_ready' | null }>(
+      'SELECT state, finished, response_ms, attempts, readiness FROM runs WHERE id = ? AND job_id = ? AND finished >= ?', run, job, since);
+    if (!summary) return;
     return {
-      attempts: this.rows(`SELECT id, started, attempt, status, outcome, duration, drift, error
+      attempts: this.rows(`SELECT id, started, attempt, status, outcome, duration, drift, error, readiness
         FROM attempts WHERE run_id = ? ORDER BY attempt ASC`, run),
       deliveries: this.rows(`SELECT d.id, n.name, d.event, d.tries, d.finished, d.error
         FROM deliveries d LEFT JOIN notifications n ON d.target = n.id WHERE d.run_id = ? ORDER BY d.id`, run),
+      run: { state: summary.state, finished: summary.finished, responseMs: summary.response_ms,
+        attempts: summary.attempts ?? null, readiness: summary.readiness ?? null },
     };
   }
   timings(job: string, since: number) {
@@ -307,10 +314,17 @@ export class Store {
       SELECT (started / ${width}) * ${width} AS at, COUNT(*) AS samples, AVG(duration) AS average
       FROM attempts WHERE job_id = ? AND started >= ? AND duration IS NOT NULL AND status IS NOT NULL GROUP BY at`, job, since);
     const byTime = new Map(rows.map(row => [row.at, row]));
-    return { since, buckets: Array.from({ length: buckets }, (_, i) => {
-      const at = start + i * width;
-      return byTime.get(at) ?? { at, samples: 0, average: null };
-    }) };
+    // Run-level HTTP latency is retained for every finished run, including successful Save Write Mode runs.
+    const runRows = this.rows<{ at: number; samples: number; average: number }>(`
+      SELECT (finished / ${width}) * ${width} AS at, COUNT(*) AS samples, AVG(response_ms) AS average
+      FROM runs WHERE job_id = ? AND finished >= ? AND finished IS NOT NULL AND response_ms IS NOT NULL GROUP BY at`, job, since);
+    const runsByTime = new Map(runRows.map(row => [row.at, row]));
+    const rangeBuckets = (map: Map<number, { at: number; samples: number; average: number }>): TimingBucket[] =>
+      Array.from({ length: buckets }, (_, i) => {
+        const at = start + i * width;
+        return map.get(at) ?? { at, samples: 0, average: null };
+      });
+    return { since, buckets: rangeBuckets(byTime), runs: rangeBuckets(runsByTime) };
   }
   analyticsHistory(now: number, job?: string, range: HistoryRange = '7d', retention?: number, includeLatency = true): { history: AnalyticsHistory; reads: number } {
     const { start, width, buckets } = historyWindow(now, range);

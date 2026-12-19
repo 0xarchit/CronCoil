@@ -136,9 +136,11 @@
               <small>{row.method ?? 'Unknown method'} · {row.source} · attempt {row.attempt}</small></td>
             <td class="log-start" role="cell"><span class="mobile-label" aria-hidden="true">Started</span>{when(row.started, timezone)}</td>
             <td class="log-outcome" role="cell">
-              <span class={'badge ' + (row.readiness === 'retrying' ? 'running' : row.outcome)}>
-                {row.readiness === 'ready' ? (row.attempt > 1 ? 'Ready after retries' : 'Ready') :
-                  row.readiness === 'retrying' ? 'Retry queued' : row.readiness === 'not_ready' ? 'Not ready' : row.outcome}
+              <span class={'badge ' + (row.readiness === 'retrying' && (!row.run_state || row.run_state === 'queued') ? 'running' : row.outcome)}>
+                {#if row.readiness === 'ready'}Ready{row.attempt > 1 ? ' after retries' : ''}
+                {:else if row.readiness === 'retrying'}
+                  {['success', 'failure', 'interrupted', 'cancelled', 'missed'].includes(row.run_state ?? '') ? 'Retried · run ' + row.run_state : 'Retry queued'}
+                {:else if row.readiness === 'not_ready'}Not ready{:else}{row.outcome}{/if}
               </span>
             </td>
             <td class="log-http mono" role="cell"><span class="mobile-label" aria-hidden="true">HTTP</span>{row.status ?? '—'}</td>

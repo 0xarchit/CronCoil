@@ -2,7 +2,7 @@
   import { onMount, tick } from 'svelte';
   import { ArrowRight, ArrowUpRight, CalendarClock, ChevronLeft, ChevronRight, CircleHelp, Copy, Eye, EyeOff, LoaderCircle, PanelLeftClose, PanelLeftOpen, Pause, Pencil, Play, Plus, RefreshCw, Search, Shield, Trash2, Zap } from '@lucide/svelte';
   import { api, ApiFailure, message, onSessionExpired, setCsrf, when } from './client';
-  import { defaultSettings, emptyNotificationDefaults, type Analytics, type Delivery, type Job, type Notification, type NotificationPolicy, type Settings } from './model';
+  import { defaultSettings, emptyNotificationDefaults, type Analytics, type Delivery, type Job, type Notification, type NotificationPolicy, type QueueStatus, type Settings } from './model';
   import HeartbeatMonitors from './HeartbeatMonitors.svelte';
   import StatusPages from './StatusPages.svelte';
   import JobEditor from './JobEditor.svelte';
@@ -333,6 +333,21 @@
     jobActions[job.id] = command;
     issue = ''; info = '';
     try {
+      if (command === 'run') {
+        const result = await api<{ id: string; queue?: QueueStatus }>('jobs/' + job.id + '/run', 'POST');
+        if (generation !== sessionGeneration) return;
+        invalidateJob(job);
+        if (page === route) {
+          const queue = result.queue;
+          info = queue?.deferReason === 'daily_attempts'
+            ? 'Run queued until the daily attempt limit resets (' + when(queue.nextEligibleAt, timezone) + ').'
+            : queue?.deferReason === 'retry_backoff'
+              ? 'Run queued for retry (' + when(queue.nextEligibleAt, timezone) + ').'
+              : 'Run queued.';
+          logsVersion++;
+        }
+        return;
+      }
       const result = await api<Job>('jobs/' + job.id + (command === 'delete' ? '' : '/' + command), command === 'delete' ? 'DELETE' : 'POST');
       if (generation !== sessionGeneration) return;
       if (command === 'duplicate') {
@@ -347,14 +362,10 @@
         else if (page === route) info = 'Job deleted.';
       } else {
         invalidateJob(job);
-        if (command === 'run') {
-          if (page === route) { info = 'Run queued.'; logsVersion++; }
-        } else {
-          updateJob(result);
-          const previous = jobDetails[job.id];
-          if (previous) jobDetails[job.id] = { ...result, request: { ...previous.request, ...result.request } };
-          if (page === route) info = command === 'pause' ? 'Job paused.' : 'Job resumed.';
-        }
+        updateJob(result);
+        const previous = jobDetails[job.id];
+        if (previous) jobDetails[job.id] = { ...result, request: { ...previous.request, ...result.request } };
+        if (page === route) info = command === 'pause' ? 'Job paused.' : 'Job resumed.';
       }
     } catch (error) { if (generation === sessionGeneration && page === route) issue = message(error); }
     finally { if (generation === sessionGeneration) delete jobActions[job.id]; }
@@ -456,7 +467,12 @@
                   <td class="job-identity" role="cell"><a class="row-link" href={'/jobs/' + job.id}>{job.name}</a>
                     <small class="job-summary"><span class="method">{job.request.method}</span><span title={job.scheduleDescription}>{job.scheduleDescription}</span></small>
                   </td>
-                  <td class="job-state" role="cell"><StatusBadge tone={job.state} title={job.state === 'blocked' ? 'Blocked by the minimum interval setting' : undefined} label={scheduleStates[job.state]}/></td>
+                  <td class="job-state" role="cell"><StatusBadge tone={job.state} title={job.state === 'blocked' ? 'Blocked by the minimum interval setting' : undefined} label={scheduleStates[job.state]}/>
+                    {#if job.queue && job.queue.deferReason}
+                      <small class="queue-note">{job.queue.deferReason === 'daily_attempts' ? 'Deferred: daily attempt limit' : 'Waiting to retry'}
+                        · eligible {when(job.queue.nextEligibleAt, timezone)}</small>
+                    {:else if job.queue?.state === 'running'}<small class="queue-note">Running now</small>{/if}
+                  </td>
                   <td class="job-next" role="cell"><span class="mobile-label" aria-hidden="true">Next run</span>{when(job.next, timezone)}</td>
                   <td class="job-result" role="cell"><span class="mobile-label" aria-hidden="true">Last result</span>
                     {#if job.last}<span class={'badge ' + job.last}>{job.last}</span>{:else}<small>Awaiting first run</small>{/if}
@@ -484,6 +500,15 @@
             <div><dt>Notifications</dt><dd>{details.notificationMode === 'custom' ? 'Custom policy' : details.notificationMode === 'off' ? 'Off' : 'Uses defaults'}</dd></div>
             <div><dt>Schedule</dt><dd>{details.scheduleDescription}<small>{details.schedule.timezone}</small></dd></div>
             <div><dt>Consecutive failures</dt><dd>{details.failures}</dd></div>
+            {#if details.queue}
+              <div><dt>Queue</dt><dd>
+                {#if details.queue.state === 'running'}Running now
+                {:else if details.queue.deferReason === 'daily_attempts'}Deferred by daily attempt limit · eligible {when(details.queue.nextEligibleAt, timezone)}
+                {:else if details.queue.deferReason === 'retry_backoff'}Waiting to retry · eligible {when(details.queue.nextEligibleAt, timezone)}
+                {:else if details.queue.state === 'queued'}Queued · eligible {when(details.queue.nextEligibleAt, timezone)}
+                {:else}Idle{/if}
+                <small>Daily attempts used: {details.queue.budget.attemptsToday} of {details.queue.budget.dailyAttempts}</small></dd></div>
+            {/if}
             {#if details.tags.length}<div><dt>Tags</dt><dd>{details.tags.join(', ')}</dd></div>{/if}</dl>
           {#key details.id}<UpcomingRuns job={details}/>{/key}
           <div class="actions">

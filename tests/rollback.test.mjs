@@ -35,7 +35,8 @@ test('legacy job JSON defaults and additive migrations remain readable and execu
     for (const key of ['notificationMode', 'notificationIds', 'events', 'threshold', 'description', 'tags']) delete legacy[key];
     db.prepare('UPDATE jobs SET config = ? WHERE id = ?').run(JSON.stringify(legacy), created.result.id);
     // Simulate the previous release: the newest additive migration has not run yet.
-    db.exec('ALTER TABLE runs DROP COLUMN reason; DELETE FROM migrations WHERE version = 17');
+    db.exec(`ALTER TABLE runs DROP COLUMN reason; ALTER TABLE runs DROP COLUMN attempts; ALTER TABLE runs DROP COLUMN readiness;
+      DELETE FROM migrations WHERE version >= 17`);
   } finally { db.close(); }
 
   mf = await runtime({ persist, onFetch });
@@ -63,6 +64,7 @@ test('legacy job JSON defaults and additive migrations remain readable and execu
   try {
     const columns = migrated.prepare('PRAGMA table_info(runs)').all().map(column => column.name);
     assert.ok(columns.includes('reason'), 'Additive migration recreated the reason column');
-    assert.equal(migrated.prepare('SELECT COUNT(*) AS count FROM migrations WHERE version = 17').get().count, 1);
+    assert.ok(columns.includes('attempts') && columns.includes('readiness'));
+    assert.equal(migrated.prepare('SELECT COUNT(*) AS count FROM migrations WHERE version = 18').get().count, 1);
   } finally { migrated.close(); }
 });
