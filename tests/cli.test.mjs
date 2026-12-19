@@ -1,11 +1,16 @@
 import assert from 'node:assert/strict';
-import { resolve } from 'node:path';
+import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { access, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { hostname, tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 
 const directory = process.env.CRONCOIL_TEST_CLI_DIR ?? new URL('../cli/', import.meta.url);
 const moduleUrl = name => typeof directory === 'string' ? pathToFileURL(resolve(directory, name)) : new URL(name, directory);
 const { run } = await import(moduleUrl('commands.mjs'));
+const { cleanupCliResources, installSignalHandlers, localState, runProcess, withTemp } = await import(moduleUrl('local.mjs'));
 const { digest } = await import(moduleUrl('release.mjs'));
 const { stageOutput } = await import(moduleUrl('terminal.mjs'));
 const account = 'a'.repeat(32), other = 'b'.repeat(32);
@@ -26,7 +31,7 @@ const bindings = (version, install = uuid) => ({
 
 function fixture(opts = {}) {
   const blob = JSON.stringify({ ...bundle, statusEdgeCache: opts.statusEdgeCache });
-  const writes = [], lines = [], probes = [], assetHashes = [], records = new Map(), backups = new Map();
+  const writes = [], lines = [], probes = [], assetHashes = [], records = new Map(), backups = new Map(), quarantined = [];
   const workers = new Map([[account, [{ id: 'croncoil', tag: 'tag-a' }]], [other, [{ id: 'croncoil', tag: 'tag-b' }]]]);
   if (opts.empty) workers.set(account, []);
   if (opts.multi) workers.get(account).push({ id: 'croncoil-test', tag: 'tag-test' });
@@ -36,6 +41,7 @@ function fixture(opts = {}) {
   let uuidOnWorker = uuid;
   let stageCounter = 0;
   let lostReply = opts.lostReply;
+  let externallySuperseded = false;
   const yes = value => Response.json({ success: true, result: value });
   const error = status => Response.json({ success: false, errors: [{ code: 1000 }] }, { status });
   const staged = new Map();
@@ -43,7 +49,18 @@ function fixture(opts = {}) {
     readRecord: async (id, name) => records.get(id + name),
     lock: async (id, name, scope) => scope({
       backup: 'local-backup.json', readRecord: async () => records.get(id + name),
-      readBackup: async () => backups.get(id + name), saveBackup: async value => backups.set(id + name, value),
+      readBackup: async () => {
+        const value = backups.get(id + name);
+        if (value === 'unreadable') throw new Error('EACCES');
+        return value;
+      },
+      saveBackup: async value => backups.set(id + name, value),
+      quarantineBackup: async () => {
+        const value = backups.get(id + name);
+        backups.delete(id + name);
+        quarantined.push(value);
+        return 'local-backup.invalid';
+      },
       saveRecord: async value => records.set(id + name, value),
     }),
   };
@@ -75,7 +92,25 @@ function fixture(opts = {}) {
       }
       if (url.hostname.endsWith('.workers.dev')) {
         const pending = [...staged.keys()].some(version => url.hostname.startsWith(version.slice(0, 8) + '-'));
+        if (!pending && opts.protectedLive &&
+            (init.headers?.['CF-Access-Client-Id'] !== 'fixture' ||
+             init.headers?.['CF-Access-Client-Secret'] !== 'fixture')) {
+          return new Response('<html>Cloudflare Access login</html>', {
+            status: 200, headers: { 'content-type': 'text/html' },
+          });
+        }
         const newVersion = pending || staged.has(current) || current === 'first';
+        if (!pending && newVersion && opts.externalOnLiveProbe && !externallySuperseded) {
+          externallySuperseded = true;
+          current = 'external';
+          deployment = 'external-deployment';
+          return Response.json({ product: 'croncoil', ready: false, version: release }, { status: 503 });
+        }
+        if (!pending && newVersion && opts.crashLive) {
+          return new Response('<html>Internal Server Error</html>', {
+            status: 500, headers: { 'content-type': 'text/html' },
+          });
+        }
         const deep = url.searchParams.get('check') === 'scheduler';
         probes.push({ pending, deep });
         const failed = pending ? opts.previewFails : newVersion && (opts.healthFails || deep && opts.schedulerFails);
@@ -152,7 +187,8 @@ function fixture(opts = {}) {
       if (dependencies.failFirstDeploy) throw new Error('Deploy response lost');
     },
   };
-  return { dependencies, writes, lines, probes, records, backups, active: () => current };
+  return { dependencies, writes, lines, probes, records, backups, quarantined,
+    active: () => current, setActive: (version, id = deployment) => { current = version; deployment = id; } };
 }
 
 const byAccount = ['--account', account, '--worker', 'croncoil'];
@@ -370,4 +406,350 @@ test('a pinned Worker update uses its exact GitHub release regardless of Latest'
   const mock = fixture();
   await assert.rejects(run([...update, '--release', '9.9.9'], mock.dependencies), /v9\.9\.9 was not found/);
   assert.deepEqual(mock.writes, []);
+});
+const fileExists = path => access(path).then(() => true, () => false);
+const tempRoot = async t => {
+  const root = await mkdtemp(join(tmpdir(), 'croncoil-cli-test-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  return { root, env: { LOCALAPPDATA: root, XDG_CONFIG_HOME: root } };
+};
+
+test('protected live health keeps a candidate pending until a rerun verifies it', async () => {
+  const mock = fixture({ protectedLive: true });
+  await assert.rejects(run(update, mock.dependencies), /unavailable or protected.*remains live pending verification/);
+  assert.equal(mock.active(), candidate);
+  let record = mock.records.get(account + 'croncoil');
+  assert.equal(record.pendingVerification, true);
+  assert.equal(record.candidate, candidate);
+  assert.equal(record.previous, 'baseline');
+  assert.ok(record.promoted);
+  const writes = mock.writes.length;
+
+  await run([...update, '--dry-run'], mock.dependencies);
+  assert.match(mock.lines.at(-2), /Update verification is pending for 0\.3\.0/);
+  assert.equal(mock.writes.length, writes);
+
+  await assert.rejects(run(update, mock.dependencies), /remains live pending verification/);
+  assert.equal(mock.active(), candidate);
+  assert.equal(mock.writes.length, writes);
+
+  Object.assign(mock.dependencies.env, { CF_ACCESS_CLIENT_ID: 'fixture', CF_ACCESS_CLIENT_SECRET: 'fixture' });
+  await run(update, mock.dependencies);
+  record = mock.records.get(account + 'croncoil');
+  assert.equal(record.pendingVerification, undefined);
+  assert.ok(record.verifiedAt);
+  assert.equal(mock.active(), candidate);
+  assert.equal(mock.writes.length, writes);
+  assert.match(mock.lines.join('\n'), /Verified 0\.3\.0/);
+  assert.match(mock.lines.at(-2), /already on 0\.3\.0/);
+});
+
+test('a crashing candidate is rolled back only with confirmed ownership and can be retried', async () => {
+  const options = { crashLive: true };
+  const mock = fixture(options);
+  await assert.rejects(run(update, mock.dependencies), /candidate health check failed.*Restored 0\.2\.0/);
+  assert.equal(mock.active(), 'baseline');
+  let record = mock.records.get(account + 'croncoil');
+  assert.equal(record.pendingVerification, undefined);
+  assert.ok(record.rolledBackAt);
+
+  options.crashLive = false;
+  await run(update, mock.dependencies);
+  assert.equal(mock.active(), candidate.replace('7f9de777', '7f9de778'));
+  record = mock.records.get(account + 'croncoil');
+  assert.ok(record.verifiedAt);
+});
+
+test('an externally superseded candidate is not rolled back during verification', async () => {
+  const mock = fixture({ externalOnLiveProbe: true });
+  await assert.rejects(run(update, mock.dependencies), /could not be rolled back safely/);
+  assert.equal(mock.active(), 'external');
+  assert.equal(mock.writes.filter(path => path.endsWith('/deployments')).length, 1);
+  const record = mock.records.get(account + 'croncoil');
+  assert.equal(record.pendingVerification, true);
+  assert.equal(record.candidate, candidate);
+});
+
+test('a pending record for a superseded deployment is cleared before updating', async () => {
+  const options = { protectedLive: true };
+  const mock = fixture(options);
+  await assert.rejects(run(update, mock.dependencies), /remains live pending verification/);
+  mock.setActive('baseline');
+  const writes = mock.writes.length;
+  await run([...update, '--dry-run'], mock.dependencies);
+  assert.equal(mock.writes.length, writes);
+  assert.equal(mock.records.get(account + 'croncoil').pendingVerification, true);
+
+  options.protectedLive = false;
+  await run(update, mock.dependencies);
+  const record = mock.records.get(account + 'croncoil');
+  assert.equal(record.pendingVerification, undefined);
+  assert.ok(record.verifiedAt);
+  assert.match(mock.lines.join('\n'), /Updated to 0\.3\.0/);
+  assert.equal(mock.active(), candidate.replace('7f9de777', '7f9de778'));
+});
+
+test('fresh deploy quarantines an unusable backup before generating credentials', async () => {
+  const mock = fixture({ empty: true });
+  mock.backups.set(account + 'croncoil', { CRONCOIL_OWNER_TOKEN: 'short', CRONCOIL_ENCRYPTION_KEY: 'bad' });
+  await run(deploy, mock.dependencies);
+  assert.equal(mock.quarantined.length, 1);
+  assert.equal(mock.quarantined[0].CRONCOIL_OWNER_TOKEN, 'short');
+  const keys = mock.backups.get(account + 'croncoil');
+  assert.match(keys.CRONCOIL_OWNER_TOKEN, /^[\w-]{43}$/);
+  assert.match(keys.CRONCOIL_ENCRYPTION_KEY, /^[A-Za-z0-9+/]{43}=$/);
+  assert.equal(mock.records.get(account + 'croncoil').tag, 'new-tag');
+});
+
+test('pending recovery refuses to report a missing or corrupted credentials backup', async () => {
+  for (const corruption of ['missing', 'invalid', 'unreadable']) {
+    const mock = fixture({ empty: true });
+    mock.dependencies.failFirstDeploy = true;
+    await assert.rejects(run(deploy, mock.dependencies), /Deploy response lost/);
+    assert.equal(mock.records.get(account + 'croncoil').pending, true);
+    if (corruption === 'missing') mock.backups.delete(account + 'croncoil');
+    else if (corruption === 'invalid') mock.backups.set(account + 'croncoil', {
+      CRONCOIL_OWNER_TOKEN: 'short', CRONCOIL_ENCRYPTION_KEY: 'bad',
+    });
+    else mock.backups.set(account + 'croncoil', 'unreadable');
+
+    const linesBefore = mock.lines.length;
+    await assert.rejects(run(deploy, mock.dependencies), /missing or invalid.*cannot be recovered.*deploy again with a new Worker name/s);
+    assert.equal(mock.lines.slice(linesBefore).some(line => /Deployment verified|Credentials backup:/.test(line)), false);
+    assert.equal(mock.records.get(account + 'croncoil').pending, true);
+    assert.equal(mock.records.get(account + 'croncoil').tag, undefined);
+    assert.equal(mock.writes.filter(path => path === 'wrangler deploy').length, 1);
+
+    mock.backups.set(account + 'croncoil', {
+      CRONCOIL_OWNER_TOKEN: randomBytes(32).toString('base64url'),
+      CRONCOIL_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64'),
+    });
+    await run(deploy, mock.dependencies);
+    assert.equal(mock.records.get(account + 'croncoil').tag, 'new-tag');
+    assert.equal(mock.lines.at(-2), 'Credentials backup: local-backup.json');
+  }
+});
+
+test('local state writes backups and records atomically with owner-only files and quarantine', async t => {
+  const { env } = await tempRoot(t);
+  const state = localState(env);
+  const id = 'a'.repeat(32);
+  let backupPath, lockPath, recordPath;
+  await state.lock(id, 'croncoil', async journal => {
+    backupPath = journal.backup;
+    recordPath = journal.backup.replace(/\.secrets\.json$/, '.json');
+    lockPath = join(dirname(journal.backup), 'croncoil.lock');
+    const lock = JSON.parse(await readFile(lockPath, 'utf8'));
+    assert.deepEqual({ ...lock, token: undefined }, {
+      version: 1, pid: process.pid, hostname: hostname(), createdAt: lock.createdAt, token: undefined,
+    });
+    assert.ok(Number.isFinite(lock.createdAt));
+    assert.match(lock.token, /^[0-9a-f-]{36}$/);
+    assert.equal(await journal.readBackup(), null);
+    await journal.saveBackup({ CRONCOIL_OWNER_TOKEN: 'first' });
+    assert.deepEqual(await journal.readBackup(), { CRONCOIL_OWNER_TOKEN: 'first' });
+    await assert.rejects(journal.saveBackup({ CRONCOIL_OWNER_TOKEN: 'second' }), error => error.code === 'EEXIST');
+    assert.deepEqual(await journal.readBackup(), { CRONCOIL_OWNER_TOKEN: 'first' });
+    assert.equal(await journal.readRecord(), null);
+    await journal.saveRecord({ version: 1 });
+    await journal.saveRecord({ version: 2 });
+    assert.deepEqual(await journal.readRecord(), { version: 2 });
+    if (process.platform !== 'win32') {
+      assert.equal((await stat(backupPath)).mode & 0o077, 0);
+      assert.equal((await stat(recordPath)).mode & 0o077, 0);
+    }
+    await assert.rejects(state.lock(id, 'croncoil', async () => {}), /still running/);
+    await writeFile(backupPath, '{corrupt');
+    const moved = await journal.quarantineBackup();
+    assert.match(moved, /\.secrets\.json\.invalid-\d+$/);
+    assert.equal(await readFile(moved, 'utf8'), '{corrupt');
+    assert.equal(await journal.readBackup(), null);
+  });
+  assert.equal(await fileExists(lockPath), false);
+  assert.deepEqual(await state.readRecord(id, 'croncoil'), { version: 2 });
+});
+
+test('stale locks are recovered only for dead local owners with valid metadata', async t => {
+  const { env } = await tempRoot(t);
+  const state = localState(env);
+  const id = 'b'.repeat(32);
+  let lockPath;
+  await state.lock(id, 'croncoil', async journal => {
+    lockPath = join(dirname(journal.backup), 'croncoil.lock');
+  });
+  assert.equal(await fileExists(lockPath), false);
+  const exited = spawn(process.execPath, ['-e', 'process.exit(0)']);
+  await new Promise((resolve, reject) => {
+    exited.once('error', reject);
+    exited.once('exit', resolve);
+  });
+  const deadPid = exited.pid;
+  const metadata = (extra = {}) => ({
+    version: 1, pid: deadPid, hostname: hostname(), createdAt: Date.now(), token: 'dead-token', ...extra,
+  });
+  await writeFile(lockPath, JSON.stringify(metadata()));
+  let recoveredToken;
+  await state.lock(id, 'croncoil', async () => {
+    const lock = JSON.parse(await readFile(lockPath, 'utf8'));
+    recoveredToken = lock.token;
+    assert.equal(lock.pid, process.pid);
+  });
+  assert.ok(recoveredToken && recoveredToken !== 'dead-token');
+  assert.equal(await fileExists(lockPath), false);
+
+  for (const [raw, reason] of [
+    ['', /no recoverable owner metadata/],
+    [JSON.stringify(metadata({ hostname: hostname() + '-other' })), /owned by/],
+    [JSON.stringify(metadata({ pid: process.pid })), /still running/],
+    [JSON.stringify(metadata({ createdAt: Date.now() + 3_600_000 })), /future/],
+  ]) {
+    await writeFile(lockPath, raw);
+    await assert.rejects(state.lock(id, 'croncoil', async () => {}), reason);
+    assert.equal(await readFile(lockPath, 'utf8'), raw);
+  }
+  await rm(lockPath, { force: true });
+});
+
+test('abrupt termination leaves a conservatively recoverable lock and stale temp directory', async t => {
+  const { root, env } = await tempRoot(t);
+  const id = 'c'.repeat(32);
+  const helper = join(root, 'holder.mjs');
+  await writeFile(helper, [
+    `import { localState, withTemp } from ${JSON.stringify(moduleUrl('local.mjs').href)};`,
+    `const state = localState(${JSON.stringify(env)});`,
+    'await withTemp(async directory => {',
+    `  await state.lock(${JSON.stringify(id)}, 'croncoil', async journal => {`,
+    '    console.log(JSON.stringify({ directory, backup: journal.backup }));',
+    '    setInterval(() => {}, 1000);',
+    '    await new Promise(() => {});',
+    '  });',
+    '});',
+  ].join('\n'));
+  const child = spawn(process.execPath, [helper], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const stderr = [];
+  child.stderr.on('data', chunk => stderr.push(chunk));
+  const exited = new Promise(resolve => child.once('exit', (code, signal) => resolve({ code, signal })));
+  const info = await new Promise((resolve, reject) => {
+    let buffer = '';
+    child.stdout.on('data', chunk => {
+      buffer += chunk;
+      const end = buffer.indexOf('\n');
+      if (end >= 0) resolve(JSON.parse(buffer.slice(0, end)));
+    });
+    child.once('error', reject);
+    exited.then(({ code }) => reject(new Error('holder exited early (' + code + '): ' + Buffer.concat(stderr))));
+  });
+  const lockPath = join(dirname(info.backup), 'croncoil.lock');
+  assert.equal(await fileExists(lockPath), true);
+  assert.equal(await fileExists(info.directory), true);
+  child.kill('SIGKILL');
+  await exited;
+  assert.equal(await fileExists(lockPath), true);
+  assert.equal(await fileExists(info.directory), true);
+
+  const state = localState(env);
+  await withTemp(async () => {
+    assert.equal(await fileExists(info.directory), false);
+    await state.lock(id, 'croncoil', async () => {
+      const lock = JSON.parse(await readFile(lockPath, 'utf8'));
+      assert.equal(lock.pid, process.pid);
+      assert.notEqual(lock.token, 'dead-token');
+    });
+  });
+  assert.equal(await fileExists(lockPath), false);
+});
+
+test('subprocesses are bounded and sanitized, and cleanup terminates active children', async () => {
+  assert.equal(await runProcess(process.execPath, ['-e', 'process.stdout.write("hello")']), 'hello');
+  await assert.rejects(runProcess(process.execPath, ['-e', 'process.exitCode = 3'], { label: 'probe' }),
+    /^Error: probe failed \(exit 3\)$/);
+  const noisy = await runProcess(process.execPath,
+    ['-e', 'process.stderr.write("\\u001b[31mboom\\u001b[0m\\u0007"); process.exit(2)'], { label: 'probe' })
+    .catch(error => error);
+  assert.equal(noisy.message, 'probe failed (exit 2): boom');
+  await assert.rejects(runProcess(process.execPath, ['-e', 'setInterval(() => {}, 1000)'],
+    { timeoutMs: 200, label: 'slow' }), /^Error: slow timed out after 1s$/);
+  await assert.rejects(runProcess(process.execPath,
+    ['-e', 'process.stdout.write("x".repeat(4096)); setInterval(() => {}, 1000)'],
+    { outputLimit: 1024, label: 'loud' }), /^Error: loud output limit exceeded$/);
+
+  const idle = runProcess(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { label: 'idle' })
+    .catch(error => error);
+  await new Promise(resolve => setTimeout(resolve, 100));
+  await cleanupCliResources();
+  assert.match((await idle).message, /^idle failed/);
+});
+
+test('cleanup releases active locks and temporary directories after an interrupt', async t => {
+  const { env } = await tempRoot(t);
+  const state = localState(env);
+  const id = 'd'.repeat(32);
+  let tempDir, lockPath;
+  await withTemp(async directory => {
+    tempDir = directory;
+    await state.lock(id, 'croncoil', async journal => {
+      lockPath = join(dirname(journal.backup), 'croncoil.lock');
+      await cleanupCliResources();
+    });
+  });
+  assert.equal(await fileExists(tempDir), false);
+  assert.equal(await fileExists(lockPath), false);
+});
+
+test('interrupting an animated stage lets finally run and restores the signal listener', async () => {
+  const printed = [], frames = [];
+  const io = { interactive: true, print: line => printed.push(line) };
+  const stream = { isTTY: true, columns: 40, write: line => frames.push(line) };
+  const listeners = process.listenerCount('SIGINT');
+  const exitCode = process.exitCode;
+  try {
+    const show = stageOutput(io, stream, {});
+    await show('Working', async () => {
+      await new Promise(resolve => setTimeout(resolve, 20));
+      process.emit('SIGINT');
+      await new Promise(resolve => setTimeout(resolve, 20));
+    });
+  } finally {
+    process.exitCode = exitCode;
+  }
+  assert.equal(process.listenerCount('SIGINT'), listeners);
+  assert.equal(printed.at(-1), '[OK] Working');
+  assert.match(frames.at(-1), /^\r +\r$/);
+});
+
+test('the installed interrupt handler cleans temporary state, locks, and exits with status 130', async t => {
+  const { root, env } = await tempRoot(t);
+  const id = 'e'.repeat(32);
+  const helper = join(root, 'interrupt.mjs');
+  await writeFile(helper, [
+    `import { installSignalHandlers, localState, withTemp } from ${JSON.stringify(moduleUrl('local.mjs').href)};`,
+    `const state = localState(${JSON.stringify(env)});`,
+    'installSignalHandlers();',
+    'await withTemp(async directory => {',
+    `  await state.lock(${JSON.stringify(id)}, 'croncoil', async journal => {`,
+    '    console.log(JSON.stringify({ directory, backup: journal.backup }));',
+    "    setTimeout(() => process.emit('SIGINT'), 30);",
+    '    await new Promise(() => {});',
+    '  });',
+    '});',
+  ].join('\n'));
+  const child = spawn(process.execPath, [helper], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const stderr = [];
+  child.stderr.on('data', chunk => stderr.push(chunk));
+  const exited = new Promise(resolve => child.once('exit', (code, signal) => resolve({ code, signal })));
+  const info = await new Promise((resolve, reject) => {
+    let buffer = '';
+    child.stdout.on('data', chunk => {
+      buffer += chunk;
+      const end = buffer.indexOf('\n');
+      if (end >= 0) resolve(JSON.parse(buffer.slice(0, end)));
+    });
+    child.once('error', reject);
+    exited.then(({ code }) => reject(new Error('helper exited early (' + code + '): ' + Buffer.concat(stderr))));
+  });
+  const lockPath = join(dirname(info.backup), 'croncoil.lock');
+  const result = await exited;
+  assert.equal(result.code, 130, Buffer.concat(stderr).toString());
+  assert.equal(await fileExists(lockPath), false);
+  assert.equal(await fileExists(info.directory), false);
 });

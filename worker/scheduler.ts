@@ -1,7 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import { historyRanges, effectiveRetryWrites, type Analytics, type AnalyticsHistory, type HistoryRange, type Job, type Notification, type RequestConfig } from '../src/model';
 import { Auth, cookie, sameOrigin } from './auth';
-import { decrypt, encrypt, hash, randomToken } from './crypto';
+import { decrypt, encrypt, hash, randomToken, verifyEncryptionKey } from './crypto';
 import { nextSchedule, scheduleInfo } from './engine';
 import type { Env } from './env';
 import { notify } from './http';
@@ -48,9 +48,22 @@ export class Scheduler extends DurableObject<Env> {
     });
   }
   alarm() { return this.queue.alarm(); }
-  readiness() {
+  async readiness() {
     this.db.one('SELECT 1 FROM jobs LIMIT 1');
-    return true;
+    const stored = [
+      ...this.db.rows<{ encrypted: string }>('SELECT encrypted FROM requests LIMIT 1'),
+      ...this.db.rows<{ encrypted: string }>('SELECT encrypted FROM notifications LIMIT 1'),
+    ];
+    if (!stored.length) return verifyEncryptionKey(this.env.CRONCOIL_ENCRYPTION_KEY);
+    try {
+      for (const row of stored) {
+        const value = await decrypt<unknown>(row.encrypted, this.env.CRONCOIL_ENCRYPTION_KEY);
+        if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
   }
   private historySnapshot(now: number, job: string | undefined, refresh: boolean, range: HistoryRange, activityOnly: boolean) {
     const key = [job ?? '', range, activityOnly].join(':');

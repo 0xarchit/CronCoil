@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createCipheriv, createHash, randomBytes } from 'node:crypto';
 import { appendFile, cp, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { before, test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { bundleWorker, eventually, owner, receiver, runtime, sessionClient, putSettings, workerBundle } from './runtime.mjs';
+import { bundleWorker, eventually, key, owner, receiver, runtime, sessionClient, putSettings, workerBundle } from './runtime.mjs';
 
 before(bundleWorker);
 test('CLI health reports a managed release without opening the scheduler', async t => {
@@ -49,6 +49,66 @@ test('live readiness checks scheduler storage and reports failure separately fro
   const failed = await mf.dispatchFetch(deepUrl);
   assert.equal(failed.status, 503);
   assert.deepEqual(await failed.json(), { product: 'croncoil', version: '0.3.0', ready: false, schedulerReady: false });
+});
+
+test('deep readiness verifies legacy encrypted state and detects wrong keys', async t => {
+  const seal = (value, secret) => {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', Buffer.from(secret, 'base64'), iv);
+    const sealed = Buffer.concat([cipher.update(JSON.stringify(value), 'utf8'), cipher.final(), cipher.getAuthTag()]);
+    return iv.toString('base64') + '.' + sealed.toString('base64');
+  };
+  const persist = await mkdtemp(resolve('.wrangler', 'scheduler-readiness-crypto-'));
+  const bindings = { CRONCOIL_INSTALL_ID: 'fixture-install', CRONCOIL_RELEASE: '0.3.0' };
+  const shallowUrl = 'https://croncoil.example.com/.well-known/croncoil';
+  const deepUrl = shallowUrl + '?check=scheduler';
+  const expected = { product: 'croncoil', version: '0.3.0', ready: true, schedulerReady: true };
+  const unavailable = { product: 'croncoil', version: '0.3.0', ready: false, schedulerReady: false };
+  let mf = await runtime({ persist, bindings });
+  t.after(() => mf.dispose());
+  const api = sessionClient(mf);
+  assert.equal((await api('login', 'POST', { token: owner })).status, 200);
+  const settings = (await api('settings')).result;
+  assert.equal((await putSettings(api, { ...settings, allowlist: [receiver] })).status, 200);
+  const job = await api('jobs', 'POST', configuration('Legacy request fixture', Date.now() + 600_000));
+  assert.ok(job.status >= 200 && job.status < 300);
+  const notification = await api('notifications', 'POST', {
+    name: 'Legacy notification fixture', type: 'webhook', url: `https://${receiver}/notify`,
+  });
+  assert.ok(notification.status >= 200 && notification.status < 300);
+  await mf.dispose();
+
+  const legacyRequest = { method: 'GET', url: `https://${receiver}/` };
+  const legacyNotification = { type: 'webhook', url: `https://${receiver}/notify` };
+  const rewrite = async (requests, notification, secret = key) => {
+    const db = await openDatabase(persist);
+    try {
+      if (requests) db.prepare('UPDATE requests SET encrypted = ?').run(seal(legacyRequest, requests));
+      if (notification) db.prepare('UPDATE notifications SET encrypted = ?').run(seal(legacyNotification, notification));
+    } finally { db.close(); }
+  };
+
+  await rewrite(key, key);
+  mf = await runtime({ persist, bindings });
+  const legacy = await mf.dispatchFetch(deepUrl);
+  assert.equal(legacy.status, 200);
+  assert.deepEqual(await legacy.json(), expected);
+  await mf.dispose();
+
+  const wrongKey = Buffer.alloc(32, 99).toString('base64');
+  await rewrite(null, wrongKey);
+  mf = await runtime({ persist, bindings });
+  assert.equal((await mf.dispatchFetch(deepUrl)).status, 503);
+  await mf.dispose();
+
+  await rewrite(null, key);
+  mf = await runtime({ persist, bindings, encryptionKey: wrongKey });
+  const shallow = await mf.dispatchFetch(shallowUrl);
+  assert.equal(shallow.status, 200);
+  assert.deepEqual(await shallow.json(), { product: 'croncoil', version: '0.3.0', ready: true });
+  const failed = await mf.dispatchFetch(deepUrl);
+  assert.equal(failed.status, 503);
+  assert.deepEqual(await failed.json(), unavailable);
 });
 
 async function setup(t, options, preferences = {}) {

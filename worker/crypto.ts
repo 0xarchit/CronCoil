@@ -41,3 +41,12 @@ export async function decrypt<T>(payload: string, secret: string): Promise<T> {
     await encryptionKey(secret), unbase64(cipher));
   return JSON.parse(new TextDecoder().decode(plaintext));
 }
+export async function verifyEncryptionKey(secret: string) {
+  try {
+    const payload = await encrypt({ ready: true }, secret);
+    const value = await decrypt<{ ready?: boolean }>(payload, secret);
+    return value?.ready === true;
+  } catch {
+    return false;
+  }
+}

@@ -24,7 +24,7 @@ export function stageOutput(io, stream = process.stdout, env = process.env) {
     function interrupt() {
       clear();
       stream.write('\n');
-      process.exit(130);
+      process.exitCode = 130;
     }
     const timer = setInterval(draw, 130);
     process.once('SIGINT', interrupt);

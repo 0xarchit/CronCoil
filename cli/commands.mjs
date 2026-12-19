@@ -4,7 +4,7 @@ import { createInterface } from 'node:readline/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { checkBindings, cloudflare, installId } from './cloudflare.mjs';
-import { authenticate, copyOwnerToken, deployWithWrangler, localState } from './local.mjs';
+import { authenticate, copyOwnerToken, deployWithWrangler, installSignalHandlers, localState } from './local.mjs';
 import { compare, latestReleaseVersion, loadBundle, loadRelease, stableVersion } from './release.mjs';
 import { stageOutput } from './terminal.mjs';
 
@@ -67,18 +67,53 @@ async function confirm(io, yes) {
   if ((await io.ask('Continue? [y/N] ')).toLowerCase() !== 'y') throw new Error('Cancelled');
 }
 
+function accessHeaders(env) {
+  return env.CF_ACCESS_CLIENT_ID && env.CF_ACCESS_CLIENT_SECRET
+    ? { 'CF-Access-Client-Id': env.CF_ACCESS_CLIENT_ID, 'CF-Access-Client-Secret': env.CF_ACCESS_CLIENT_SECRET }
+    : undefined;
+}
+const validBackup = keys => !!keys && typeof keys === 'object' && !Array.isArray(keys) &&
+  ownerTokenPattern.test(keys.CRONCOIL_OWNER_TOKEN ?? '') &&
+  /^[A-Za-z0-9+/]{43}=$/.test(keys.CRONCOIL_ENCRYPTION_KEY ?? '');
+const backupManualInstructions = keysPath =>
+  'Restore CRONCOIL_OWNER_TOKEN and CRONCOIL_ENCRYPTION_KEY from your saved copy of ' + keysPath +
+  '. If no copy exists, those credentials cannot be recovered; deploy again with a new Worker name.';
+async function loadBackup(journal) {
+  let raw;
+  try { raw = await journal.readBackup(); }
+  catch { return { keys: null, problem: 'invalid' }; }
+  if (raw == null) return { keys: null, problem: 'missing' };
+  return validBackup(raw) ? { keys: raw, problem: null } : { keys: null, problem: 'invalid' };
+}
+
 export async function health(fetcher, url, release, headers, checkScheduler = false) {
+  let response, status = null;
   try {
     const endpoint = new URL('/.well-known/croncoil', url);
     if (checkScheduler) endpoint.searchParams.set('check', 'scheduler');
-    const response = await fetcher(endpoint, {
+    response = await fetcher(endpoint, {
       headers, redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(5_000),
     });
-    const status = await response.json();
-    if (status?.product !== 'croncoil' || status.version !== release) return 'unknown';
-    if (response.status === 503 && status.ready === false) return 'failed';
-    return response.ok && status.ready === true && (!checkScheduler || status.schedulerReady === true) ? 'ready' : 'unknown';
-  } catch { return 'unknown'; }
+  } catch {
+    return 'unavailable';
+  }
+  if (response.status === 401 || response.status === 402 || response.status === 403 || response.status === 429 ||
+      (response.status >= 300 && response.status < 400)) return 'unavailable';
+  try { status = await response.json(); } catch { status = null; }
+  if (!status || typeof status !== 'object' || Array.isArray(status)) {
+    return response.status >= 500 ? 'failed' : 'unavailable';
+  }
+  if (status.product !== 'croncoil') {
+    if ('product' in status) return 'incompatible';
+    return response.status >= 500 ? 'failed' : 'unavailable';
+  }
+  if (status.version !== release) return 'incompatible';
+  if (status.ready === false) return 'failed';
+  if (status.ready !== true) return 'unknown';
+  if (!response.ok) return 'failed';
+  if (!checkScheduler) return 'ready';
+  if (status.schedulerReady === true) return 'ready';
+  return typeof status.schedulerReady === 'boolean' ? 'incompatible' : 'unknown';
 }
 
 async function probe(io, origin, release, { headers, checkScheduler } = {}) {
@@ -125,17 +160,23 @@ function showTarget(io, account, worker, release, installed, url) {
 }
 
 async function reportCredentials(io, options, journal) {
+  const stored = await loadBackup(journal);
+  if (!stored.keys) {
+    io.print('Credentials backup is missing or invalid: ' + journal.backup);
+    io.print(backupManualInstructions(journal.backup));
+    return false;
+  }
   io.print('Credentials backup: ' + journal.backup);
-  if (!io.interactive || options.yes) return;
+  if (!io.interactive || options.yes) return true;
   let copied = false;
   try {
-    const token = (await journal.readBackup())?.CRONCOIL_OWNER_TOKEN;
-    if (typeof token === 'string' && ownerTokenPattern.test(token)) copied = io.copyOwnerToken(token);
+    copied = io.copyOwnerToken(stored.keys.CRONCOIL_OWNER_TOKEN);
   } catch {
     // A clipboard or backup read failure does not undo a verified deployment.
   }
   io.print(copied ? 'Dashboard login token copied to clipboard.'
     : 'Copy CRONCOIL_OWNER_TOKEN from the credentials backup to sign in.');
+  return true;
 }
 
 async function deploy(options, ctx) {
@@ -161,10 +202,16 @@ async function deploy(options, ctx) {
       }
       checkBindings(active.bindings);
       await io.stage('Verifying the pending Worker dashboard.', async () => {
-        if (await probe(io, url, active.release, { checkScheduler: active.release === release.version && release.schedulerHealth }) !== 'ready') {
+        if (await probe(io, url, active.release, { headers: accessHeaders(ctx.env),
+          checkScheduler: active.release === release.version && release.schedulerHealth }) !== 'ready') {
           throw new Error('Pending deployment exists. Its health check did not pass.');
         }
       });
+      const stored = await loadBackup(journal);
+      if (!stored.keys) {
+        throw new Error('Pending deployment exists, but its credentials backup is missing or invalid at ' +
+          journal.backup + '. ' + backupManualInstructions(journal.backup));
+      }
       await journal.saveRecord({ uuid: active.uuid, tag: occupied.tag, url });
       io.print('Deployment verified: ' + url + '/login');
       await reportCredentials(io, options, journal);
@@ -174,15 +221,22 @@ async function deploy(options, ctx) {
     await confirm(io, options.yes);
     const bundle = await io.stage('Downloading and verifying CronCoil ' + release.version + '.', getBundle);
     const uuid = record?.uuid ?? randomUUID();
-    let keys = await journal.readBackup();
+    let backupState = await loadBackup(journal);
+    let keys = backupState.keys;
     if (!keys) {
-      if (record) throw new Error('Pending deployment credentials backup is missing');
+      if (record) {
+        throw new Error('Pending deployment credentials backup is missing or invalid at ' + journal.backup + '. ' +
+          backupManualInstructions(journal.backup));
+      }
+      if (backupState.problem === 'invalid' && journal.quarantineBackup) await journal.quarantineBackup();
       keys = { CRONCOIL_OWNER_TOKEN: randomBytes(32).toString('base64url'), CRONCOIL_ENCRYPTION_KEY: randomBytes(32).toString('base64') };
       await journal.saveBackup(keys);
-    }
-    if (!ownerTokenPattern.test(keys.CRONCOIL_OWNER_TOKEN ?? '') ||
-        !/^[A-Za-z0-9+/]{43}=$/.test(keys.CRONCOIL_ENCRYPTION_KEY ?? '')) {
-      throw new Error('Saved credentials backup is invalid');
+      backupState = await loadBackup(journal);
+      if (!backupState.keys) {
+        throw new Error('Credentials backup could not be verified at ' + journal.backup + '. ' +
+          backupManualInstructions(journal.backup));
+      }
+      keys = backupState.keys;
     }
     await journal.saveRecord({ pending: true, uuid, url });
     io.print('Save these credentials in your password manager: ' + journal.backup);
@@ -193,16 +247,76 @@ async function deploy(options, ctx) {
       const worker = await lookup();
       const active = worker && await api.active(account.id, worker);
       if (!worker?.tag || active?.uuid !== uuid || active.release !== release.version ||
-          await probe(io, url, active.release, { checkScheduler: release.schedulerHealth }) !== 'ready') {
+          await probe(io, url, active.release, { headers: accessHeaders(ctx.env),
+            checkScheduler: release.schedulerHealth }) !== 'ready') {
         throw new Error('Deployment was submitted. Run deploy again with the same account and name to verify it.');
       }
       checkBindings(active.bindings);
       return worker;
     });
+    const verified = await loadBackup(journal);
+    if (!verified.keys) {
+      throw new Error('Deployment is active, but its credentials backup is missing or invalid at ' + journal.backup + '. ' +
+        backupManualInstructions(journal.backup));
+    }
     await journal.saveRecord({ uuid, tag: created.tag, url });
     io.print('Deployed: ' + url + '/login');
     await reportCredentials(io, options, journal);
   });
+}
+
+async function verifyPending({ api, account, io, journal, worker, baseline, saved, headers }) {
+  const url = saved.url ?? await api.dashboard(account.id, worker.id);
+  const candidate = saved.candidate;
+  const expectedRelease = saved.candidateRelease ?? baseline.release;
+  const checkScheduler = saved.schedulerHealth === true;
+  const activeBefore = await current(api, account.id, worker.id, worker.tag);
+  if (activeBefore?.versionId !== candidate) {
+    throw new Error('Active deployment changed before pending verification could run. Run update again to review the new baseline.');
+  }
+  const live = await io.stage(checkScheduler ? 'Rechecking the pending live dashboard and scheduler.' : 'Rechecking the pending live dashboard.',
+    () => probe(io, url, expectedRelease, { headers, checkScheduler }), result => result === 'ready');
+  const active = await current(api, account.id, worker.id, worker.tag);
+  if (live === 'ready' && active?.versionId === candidate && active.uuid === saved.uuid &&
+      (!saved.promoted || active.deploymentId === saved.promoted)) {
+    await journal.saveRecord({ uuid: saved.uuid, tag: saved.tag, url, previous: saved.previous, candidate, verifiedAt: Date.now() });
+    io.print('Verified ' + expectedRelease + ': ' + url);
+    return;
+  }
+  if (live === 'ready') {
+    throw new Error('Pending update could not be confirmed because the active deployment changed. Inspect Cloudflare Deployments.');
+  }
+  const owned = active?.versionId === candidate && active.uuid === saved.uuid &&
+    !!saved.promoted && active.deploymentId === saved.promoted;
+  if (live === 'failed' || live === 'incompatible') {
+    if (owned && saved.rollbackCompatible && saved.previous) {
+      const rollback = await switchVersion(api, account.id, worker, saved.previous);
+      const restored = await current(api, account.id, worker.id, worker.tag);
+      if (restored?.versionId === saved.previous && restored.deploymentId === rollback) {
+        await journal.saveRecord({ uuid: saved.uuid, tag: saved.tag, url, previous: saved.previous, candidate, rolledBackAt: Date.now() });
+        throw new Error('Live update could not be verified: ' +
+          (live === 'incompatible' ? 'the candidate is incompatible' : 'candidate health check failed') +
+          '. Restored ' + (saved.previousRelease ?? saved.previous) + '.');
+      }
+      throw new Error('Rollback could not be verified. Inspect Cloudflare Deployments. Previous version: ' + saved.previous);
+    }
+    throw new Error('Pending live update could not be rolled back safely (' +
+      (owned ? 'rollback compatibility is not confirmed' : 'candidate deployment ownership is not confirmed') +
+      '). Inspect Cloudflare Deployments. Previous version: ' + (saved.previous ?? 'unknown'));
+  }
+  if (live === 'unavailable') {
+    throw new Error('Pending update could not be verified: the health endpoint was unavailable or protected by Cloudflare Access (transport uncertainty). ' +
+      'Candidate ' + candidate + ' remains live pending verification; rerun update to recheck. Previous version: ' +
+      (saved.previous ?? 'unknown') + '.');
+  }
+  if (live === 'unknown') {
+    throw new Error('Pending update could not be verified: the health reply was inconclusive and did not confirm scheduler readiness. ' +
+      'Candidate ' + candidate + ' remains live pending verification; rerun update to recheck. Previous version: ' +
+      (saved.previous ?? 'unknown') + '.');
+  }
+  throw new Error('Pending update could not be verified (' + live + '). Candidate ' + candidate +
+    ' could not be rolled back safely; inspect Cloudflare Deployments. Previous version: ' +
+    (saved.previous ?? 'unknown') + '.');
 }
 
 async function update(options, ctx) {
@@ -237,8 +351,39 @@ async function update(options, ctx) {
   if (baseline?.split) throw new Error('Resolve split production traffic before updating');
   if (!baseline?.managed || !installId.test(baseline.uuid)) throw new Error('This Worker is not a managed CronCoil CLI installation');
   checkBindings(baseline.bindings);
-  requireKnownIdentity(await state.readRecord(account.id, worker.id), worker, baseline);
+  const record = await state.readRecord(account.id, worker.id);
+  requireKnownIdentity(record, worker, baseline);
+  const headers = accessHeaders(ctx.env);
   const versionOrder = compare(baseline.release, release.version);
+  if (record?.pendingVerification && record.candidate === baseline.versionId) {
+    if (options['dry-run']) {
+      io.print('Update verification is pending for ' + baseline.release + '. Run update without --dry-run to recheck the live Worker.');
+      return;
+    }
+    await state.lock(account.id, worker.id, async journal => {
+      const saved = await journal.readRecord();
+      requireKnownIdentity(saved, worker, baseline);
+      if (!saved?.pendingVerification || saved.candidate !== baseline.versionId) {
+        throw new Error('Update journal changed. Run update again.');
+      }
+      await verifyPending({ api, account, io, journal, worker, baseline, saved, headers });
+    });
+    if (versionOrder >= 0) {
+      io.print(worker.id + ' is already on ' + baseline.release + '.');
+      return;
+    }
+  } else if (record?.pendingVerification) {
+    if (!options['dry-run']) {
+      await state.lock(account.id, worker.id, async journal => {
+        const saved = await journal.readRecord();
+        requireKnownIdentity(saved, worker, baseline);
+        if (saved?.pendingVerification && saved.candidate !== baseline.versionId) {
+          const { pendingVerification, promoted, ...rest } = saved;
+          await journal.saveRecord({ ...rest, superseded: baseline.versionId, supersededAt: Date.now() });
+        }
+      });
+    }
+  }
   if (versionOrder > 0 && options.release) throw new Error('Selected release is older than the installed Worker (' + baseline.release + ')');
   if (versionOrder >= 0) {
     showTarget(io, account, worker, release.version, baseline.release);
@@ -269,34 +414,59 @@ async function update(options, ctx) {
         JSON.stringify([...flags].sort()) !== JSON.stringify([...baseline.flags].sort())) {
       throw new Error('Candidate release or runtime flags do not match the update');
     }
-    const access = ctx.env.CF_ACCESS_CLIENT_ID && ctx.env.CF_ACCESS_CLIENT_SECRET;
-    if (access && /^[a-f0-9]{8}-/i.test(candidate)) {
+    if (headers && /^[a-f0-9]{8}-/i.test(candidate)) {
       const preview = new URL(url);
       preview.hostname = candidate.slice(0, 8) + '-' + preview.hostname;
-      const previewStatus = await probe(io, preview, release.version, { headers: {
-        'CF-Access-Client-Id': ctx.env.CF_ACCESS_CLIENT_ID,
-        'CF-Access-Client-Secret': ctx.env.CF_ACCESS_CLIENT_SECRET,
-      } });
+      const previewStatus = await probe(io, preview, release.version, { headers });
       if (previewStatus !== 'ready') throw new Error('Protected Version URL health check failed');
     }
     await requireBaseline();
-    await journal.saveRecord({ uuid: baseline.uuid, tag: worker.tag, url, previous: baseline.versionId, candidate });
+    const pendingRecord = {
+      uuid: baseline.uuid, tag: worker.tag, url,
+      previous: baseline.versionId, previousRelease: baseline.release,
+      candidate, candidateRelease: release.version,
+      schedulerHealth: release.schedulerHealth, rollbackCompatible: release.rollbackCompatible,
+      pendingVerification: true,
+    };
+    await journal.saveRecord(pendingRecord);
+    await requireBaseline();
     const promoted = await io.stage('Candidate checks passed. Switching production traffic.', () => switchVersion(api, account.id, worker, candidate));
+    await journal.saveRecord({ ...pendingRecord, promoted });
     const live = await io.stage(release.schedulerHealth ? 'Checking the live dashboard and scheduler.' : 'Checking the live dashboard.',
-      () => probe(io, url, release.version, { checkScheduler: release.schedulerHealth }), result => result === 'ready');
+      () => probe(io, url, release.version, { headers, checkScheduler: release.schedulerHealth }), result => result === 'ready');
     const active = await current(api, account.id, worker.id, worker.tag);
-    if (live === 'ready' && active?.versionId === candidate) {
+    if (live === 'ready' && active?.versionId === candidate && active.uuid === baseline.uuid &&
+        active.deploymentId === promoted) {
+      await journal.saveRecord({ uuid: baseline.uuid, tag: worker.tag, url, previous: baseline.versionId, candidate, verifiedAt: Date.now() });
       io.print('Updated to ' + release.version + ': ' + url);
       return;
     }
-    if (live === 'failed' && active?.versionId === candidate && active.deploymentId === promoted && release.rollbackCompatible) {
+    if ((live === 'failed' || live === 'incompatible') && active?.versionId === candidate &&
+        active.uuid === baseline.uuid && active.deploymentId === promoted && release.rollbackCompatible) {
       const rollback = await switchVersion(api, account.id, worker, baseline.versionId);
       const restored = await current(api, account.id, worker.id, worker.tag);
       if (restored?.versionId === baseline.versionId && restored.deploymentId === rollback) {
-        throw new Error('Candidate health check failed. Restored ' + baseline.release + '.');
+        await journal.saveRecord({ uuid: baseline.uuid, tag: worker.tag, url, previous: baseline.versionId, candidate, rolledBackAt: Date.now() });
+        throw new Error('Live update could not be verified: ' +
+          (live === 'incompatible' ? 'the candidate is incompatible' : 'candidate health check failed') +
+          '. Restored ' + baseline.release + '.');
       }
+      throw new Error('Rollback could not be verified. Inspect Cloudflare Deployments. Previous version: ' + baseline.versionId);
     }
-    throw new Error('Live update could not be verified. Inspect Cloudflare Deployments. Previous version: ' + baseline.versionId);
+    if (live === 'failed' || live === 'incompatible') {
+      throw new Error('Live update could not be verified (' + live + '). Candidate ' + candidate +
+        ' could not be rolled back safely; inspect Cloudflare Deployments. Previous version: ' + baseline.versionId + '.');
+    }
+    if (live === 'unavailable') {
+      throw new Error('Live update could not be verified: the health endpoint was unavailable or protected by Cloudflare Access (transport uncertainty). ' +
+        'Candidate ' + candidate + ' remains live pending verification; rerun update to recheck. Previous version: ' + baseline.versionId + '.');
+    }
+    if (live === 'unknown') {
+      throw new Error('Live update could not be verified: the health reply was inconclusive and did not confirm scheduler readiness. ' +
+        'Candidate ' + candidate + ' remains live pending verification; rerun update to recheck. Previous version: ' + baseline.versionId + '.');
+    }
+    throw new Error('Live update could not be verified: the active deployment response did not match the candidate. Inspect Cloudflare Deployments. Previous version: ' +
+      baseline.versionId + '.');
   });
 }
 
@@ -322,25 +492,30 @@ export async function run(args, overrides = {}) {
   }
   if (options.release !== undefined && !stableVersion(options.release)) throw new Error('Use --release MAJOR.MINOR.PATCH');
   const fetcher = overrides.fetcher ?? fetch;
-  io.stage ??= stageOutput({ ...io, interactive: io.interactive && !options.yes }, process.stdout, env);
-  if (io.interactive && !options.yes) io.print(wordmark);
-  io.print('CronCoil CLI ' + version);
-  const [release, latest] = await io.stage('Checking GitHub for the selected Worker release.', () => Promise.all([
-    loadRelease(options.release, version, fetcher),
-    options.release ? latestReleaseVersion(fetcher).catch(() => null) : null,
-  ]));
-  io.print('Latest Worker release: ' + (options.release ? latest ?? 'unavailable' : release.version));
-  io.print('Checking Cloudflare access and available accounts.');
-  const token = await (overrides.authenticate ?? authenticate)(env, io.interactive && !options['dry-run']);
-  const api = cloudflare(token, fetcher);
-  const accounts = await io.stage('Reading available Cloudflare accounts.', () => api.accounts());
-  const account = requested ? accounts.find(row => row.id === requested) :
-    await choose(accounts, 'account', row => row.name + ' (' + row.id.slice(-8) + ')', io);
-  if (!account || !accountId.test(account.id)) throw new Error('Cloudflare account was not found or is inaccessible');
-  io.probe ??= (...probeArgs) => health(fetcher, ...probeArgs);
-  io.wait ??= delay;
-  const ctx = { api, account, io, state: overrides.state ?? localState(env), release, env, token,
-    getBundle: () => loadBundle(release, fetcher), deployWorker: overrides.deployWorker ?? deployWithWrangler };
-  await (command === 'deploy' ? deploy : update)(options, ctx);
-  io.print(links);
+  const removeSignalHandlers = installSignalHandlers();
+  try {
+    io.stage ??= stageOutput({ ...io, interactive: io.interactive && !options.yes }, process.stdout, env);
+    if (io.interactive && !options.yes) io.print(wordmark);
+    io.print('CronCoil CLI ' + version);
+    const [release, latest] = await io.stage('Checking GitHub for the selected Worker release.', () => Promise.all([
+      loadRelease(options.release, version, fetcher),
+      options.release ? latestReleaseVersion(fetcher).catch(() => null) : null,
+    ]));
+    io.print('Latest Worker release: ' + (options.release ? latest ?? 'unavailable' : release.version));
+    io.print('Checking Cloudflare access and available accounts.');
+    const token = await (overrides.authenticate ?? authenticate)(env, io.interactive && !options['dry-run']);
+    const api = cloudflare(token, fetcher);
+    const accounts = await io.stage('Reading available Cloudflare accounts.', () => api.accounts());
+    const account = requested ? accounts.find(row => row.id === requested) :
+      await choose(accounts, 'account', row => row.name + ' (' + row.id.slice(-8) + ')', io);
+    if (!account || !accountId.test(account.id)) throw new Error('Cloudflare account was not found or is inaccessible');
+    io.probe ??= (...probeArgs) => health(fetcher, ...probeArgs);
+    io.wait ??= delay;
+    const ctx = { api, account, io, state: overrides.state ?? localState(env), release, env, token,
+      getBundle: () => loadBundle(release, fetcher), deployWorker: overrides.deployWorker ?? deployWithWrangler };
+    await (command === 'deploy' ? deploy : update)(options, ctx);
+    io.print(links);
+  } finally {
+    removeSignalHandlers();
+  }
 }
