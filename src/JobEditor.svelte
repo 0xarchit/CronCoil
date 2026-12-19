@@ -62,8 +62,11 @@
   let approvingHost = $state(false);
   let issue = $state('');
   let previewIssue = $state('');
-  type SchedulePreview = { next: number[]; description: string };
+  type SchedulePreview = { next: number[]; description: string; anchor?: number };
   let preview = $state<(SchedulePreview & { zone: string; random: boolean })>();
+  let minDelayFloor = $derived(job?.schedule.kind.type === 'random' && form.minMinutes === job.schedule.kind.minMinutes
+    ? 1 : settings.minInterval);
+  let draftAnchor = $state<{ key: string; value: number }>();
   let waiting = $state(false);
   let previewing = $state(false);
   let formReady = $state(false);
@@ -86,12 +89,21 @@
           localTime(parsed, zone) === localTime(old, zone)) return old;
       return parsed;
     }
-    return { timezone: zone, start: date(form.start, job?.schedule.start), end: date(form.end, job?.schedule.end),
+    const schedule: Schedule = { timezone: zone, start: date(form.start, job?.schedule.start), end: date(form.end, job?.schedule.end),
       kind: form.kind === 'interval' ? { type: 'interval', minutes: form.interval * unit, anchor: 0 } :
         form.kind === 'random' ? { type: 'random', minMinutes: form.minMinutes, maxMinutes: form.maxMinutes } :
         form.kind === 'cron' ? { type: 'cron', expression: form.cron } :
         { type: 'once', at: date(form.once, job?.schedule.kind.type === 'once' ? job.schedule.kind.at : null)
           ?? (() => { throw new Error('Set the one-time execution date'); })() } };
+    if (schedule.kind.type === 'interval' && schedule.kind.anchor === 0 && draftAnchor?.key === anchorKey(schedule)) {
+      const unchanged = job?.schedule.kind.type === 'interval' && job.schedule.kind.minutes === schedule.kind.minutes &&
+        job.schedule.timezone === schedule.timezone && job.schedule.start === schedule.start;
+      if (!unchanged) schedule.kind.anchor = draftAnchor.value;
+    }
+    return schedule;
+  }
+  function anchorKey(schedule: Schedule) {
+    return [schedule.timezone, schedule.start ?? '', schedule.kind.type === 'interval' ? schedule.kind.minutes : ''].join('|');
   }
   let previewKey = $derived([form.zone, form.start, form.end, form.kind, form.interval, unit,
     form.minMinutes, form.maxMinutes, form.cron, form.once].join('|'));
@@ -113,7 +125,12 @@
     try {
       const schedule = readSchedule();
       const data = await api<SchedulePreview>('preview', 'POST', { ...schedule, job: job?.id }, signal);
-      if (!signal.aborted) preview = { ...data, zone: schedule.timezone, random: schedule.kind.type === 'random' };
+      if (!signal.aborted) {
+        preview = { ...data, zone: schedule.timezone, random: schedule.kind.type === 'random' };
+        if (schedule.kind.type === 'interval' && typeof data.anchor === 'number') {
+          draftAnchor = { key: anchorKey(schedule), value: data.anchor };
+        }
+      }
     } catch (error) {
       if (!signal.aborted) { previewIssue = message(error); preview = undefined; }
     } finally { if (!signal.aborted) previewing = false; }
@@ -309,7 +326,7 @@
         <label>Interval<input type="number" min="1" max="525600" bind:value={form.interval} required/></label>
         <label>Unit<select bind:value={unit}><option value={1}>Minutes</option><option value={60}>Hours</option><option value={1440}>Days</option></select></label>
       {:else if form.kind === 'random'}
-        <label>Minimum delay (minutes)<input type="number" min={settings.minInterval} max="525600" bind:value={form.minMinutes} required/></label>
+        <label>Minimum delay (minutes)<input type="number" min={minDelayFloor} max="525600" bind:value={form.minMinutes} required/></label>
         <label>Maximum delay (minutes)<input type="number" min={form.minMinutes} max="525600" bind:value={form.maxMinutes} required/></label>
       {:else if form.kind === 'cron'}
         <label class="wide">Cron expression<input class="mono" bind:value={form.cron} maxlength="120" required/><small>Minute, hour, day of month, month, day of week</small></label>

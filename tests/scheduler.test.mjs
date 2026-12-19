@@ -736,7 +736,8 @@ test('migrates an expired claim with encrypted credentials, resumes its retry an
   const db = await openDatabase(persist);
   try {
     db.exec(`DROP TABLE status_incidents; DROP TABLE status_pages; DROP INDEX IF EXISTS status_runs_source;
-      DROP INDEX runs_job_source_finished; DROP INDEX runs_manual_scheduled; ALTER TABLE runs DROP COLUMN response_ms; DROP TABLE job_monitors`);
+      DROP INDEX runs_job_source_finished; DROP INDEX runs_manual_scheduled; ALTER TABLE runs DROP COLUMN response_ms;
+      ALTER TABLE runs DROP COLUMN reason; DROP TABLE job_monitors`);
     db.exec('DROP INDEX deliveries_run');
     db.exec('ALTER TABLE jobs DROP COLUMN execution_revision');
     db.exec('DROP TABLE login_failures');

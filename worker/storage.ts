@@ -90,6 +90,7 @@ const migrations = [
   `CREATE INDEX runs_job_source_finished ON runs(job_id, source, finished DESC, id DESC) WHERE finished IS NOT NULL;
    CREATE INDEX runs_manual_scheduled ON runs(scheduled) WHERE source = 'manual';
    DROP INDEX status_runs_source;`,
+  'ALTER TABLE runs ADD COLUMN reason TEXT',
 ];
 export type JobRow = {
   id: string; name: string; config: string; method: string; origin: string; has_auth: number;
@@ -149,15 +150,35 @@ export class Store {
   notificationDefaults() { return this.get('notificationDefaults', emptyNotificationDefaults); }
   job(id: string) { return this.one<JobRow>('SELECT * FROM jobs WHERE id = ? AND deleted = 0', id); }
   jobState(job: JobRow, schedule: Schedule, minimum: number, now: number): Job['state'] {
-    if (job.completed) return 'completed';
+    if (job.completed) {
+      return this.one("SELECT 1 AS found FROM runs WHERE job_id = ? AND state = 'missed' AND revision = ? LIMIT 1",
+        job.id, job.execution_revision) ? 'missed' : 'completed';
+    }
     if (!job.enabled) return 'paused';
-    if ((schedule.end == null || schedule.end > now) && !meetsMinimumInterval(schedule, minimum)) return 'blocked';
+    if ((schedule.end == null || schedule.end > now) && !meetsMinimumInterval(schedule, minimum, now)) return 'blocked';
     if (job.next === null && !this.one('SELECT 1 FROM runs WHERE job_id = ? AND finished IS NULL', job.id)) return 'expired';
     return 'active';
   }
   config(job: Pick<JobRow, 'config'>): Omit<JobInput, 'request'> {
-    const config: Omit<JobInput, 'request'> = JSON.parse(job.config);
-    return { ...config, notificationMode: config.notificationMode ?? (config.notificationIds.length ? 'custom' : 'default') };
+    const config = JSON.parse(job.config) as Partial<Omit<JobInput, 'request'>>;
+    const notificationIds = Array.isArray(config.notificationIds)
+      ? config.notificationIds.filter(id => typeof id === 'string') : [];
+    const events = Array.isArray(config.events)
+      ? config.events.filter(event => event === 'failure' || event === 'repeated' || event === 'recovery') : ['failure'];
+    return {
+      name: typeof config.name === 'string' ? config.name : '',
+      description: typeof config.description === 'string' ? config.description : '',
+      tags: Array.isArray(config.tags) ? config.tags.filter(tag => typeof tag === 'string') : [],
+      enabled: config.enabled !== false,
+      schedule: config.schedule as Schedule,
+      missed: config.missed === 'latest' ? 'latest' : 'skip',
+      notificationIds: [...new Set(notificationIds)],
+      events: [...new Set(events.length ? events : ['failure'])] as ('failure' | 'repeated' | 'recovery')[],
+      threshold: typeof config.threshold === 'number' && Number.isSafeInteger(config.threshold)
+        ? config.threshold : 3,
+      notificationMode: config.notificationMode === 'default' || config.notificationMode === 'custom' || config.notificationMode === 'off'
+        ? config.notificationMode : notificationIds.length ? 'custom' : 'default',
+    };
   }
   encrypted(id: string) {
     return this.one<{ encrypted: string }>('SELECT encrypted FROM requests WHERE job_id = ?', id)?.encrypted;
@@ -255,7 +276,7 @@ export class Store {
     const previous = Number(finished);
     const scoped = source === 'scheduled' || source === 'manual';
     const paged = !!id && id.length <= 64 && Number.isSafeInteger(previous);
-    const query = `SELECT id, source, scheduled, finished, state FROM runs
+    const query = `SELECT id, source, scheduled, finished, state, reason FROM runs
       WHERE job_id = ? AND source = ? AND finished >= ?${paged ? ' AND (finished, id) < (?, ?)' : ''}
       ORDER BY finished DESC, id DESC LIMIT 26`;
     const args = (kind: string) => [job, kind, since, ...(paged ? [previous, id] : [])];

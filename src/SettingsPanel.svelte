@@ -113,7 +113,8 @@
     <h3>Scheduling and limits</h3>
     <div class="fields">
       <label>Default timezone<input bind:value={draft.timezone} required/></label>
-      <label>Minimum interval (minutes)<input type="number" min="1" max="1440" bind:value={draft.minInterval} required/></label>
+      <label>Minimum interval (minutes)<input type="number" min="1" max="1440" bind:value={draft.minInterval} required/>
+        <small>Applies to fixed and random intervals and to the spacing between cron occurrences.</small></label>
       <label>Maximum jobs<input type="number" min="1" max="100" bind:value={draft.maxJobs} required/></label>
       <label>Concurrent requests<input type="number" min="1" max="5" bind:value={draft.concurrency} required/></label>
       <label>Daily attempt limit<input type="number" min="1" max="5000" bind:value={draft.dailyAttempts} required/></label>

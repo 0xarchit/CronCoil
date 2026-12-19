@@ -87,7 +87,7 @@ export interface Job extends Omit<JobInput, 'request' | 'revision'> {
   revision: number;
   next: number | null;
   failures: number;
-  state: 'active' | 'paused' | 'completed' | 'expired' | 'blocked';
+  state: 'active' | 'paused' | 'completed' | 'missed' | 'expired' | 'blocked';
   request: Partial<Omit<RequestConfig, 'wake'>> & {
     method: RequestConfig['method']; origin: string; hasAuth: boolean; wakeCheck?: 'text' | 'status';
   };
@@ -119,7 +119,8 @@ export interface RunOutcome {
   source: 'scheduled' | 'manual';
   scheduled: number;
   finished: number;
-  state: 'success' | 'failure' | 'interrupted' | 'cancelled';
+  state: 'success' | 'failure' | 'interrupted' | 'cancelled' | 'missed';
+  reason?: string | null;
 }
 export interface RunHistoryPage { rows: RunOutcome[]; next: string | null }
 export interface RunEvidence {

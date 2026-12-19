@@ -27,7 +27,7 @@
 
   const pageLabels: Record<string, string> = { '/': 'Overview', '/heartbeats': 'Heartbeat Monitors', '/status-pages': 'Status Pages', '/operations': 'Operations', '/jobs': 'Jobs', '/logs': 'Logs', '/settings': 'Settings' };
   const scheduleStates: Record<Job['state'], string> = {
-    active: 'Active', paused: 'Paused', completed: 'Completed', expired: 'Expired', blocked: 'Blocked',
+    active: 'Active', paused: 'Paused', completed: 'Completed', missed: 'Missed', expired: 'Expired', blocked: 'Blocked',
   };
   const isMonitor = (job: Job) => job.tags.some(tag => tag.toLowerCase() === 'monitor');
   function savedSidebar() {

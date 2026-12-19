@@ -18,7 +18,7 @@
   let evidenceRequest: AbortController | undefined;
   let failedCursor: string | null = null;
   const endpoint = () => 'jobs/' + encodeURIComponent(job) + '/runs?';
-  const outcomeText = { success: 'Success', failure: 'Failure', interrupted: 'Interrupted', cancelled: 'Cancelled' };
+  const outcomeText = { success: 'Success', failure: 'Failure', interrupted: 'Interrupted', cancelled: 'Cancelled', missed: 'Missed' };
   let markers = $derived(page?.rows.slice(0, 12).reverse() ?? []);
 
   onDestroy(() => { pageRequest?.abort(); evidenceRequest?.abort(); });

@@ -2,12 +2,26 @@ import { acceptsBody, defaultRequest, defaultSettings, methods, requestBodyLimit
 import { scheduleInfo } from './engine';
 import { destination, hostname } from './outbound';
 
-export function meetsMinimumInterval(schedule: Schedule, minimum: number) {
+export function meetsMinimumInterval(schedule: Schedule, minimum: number, now = Date.now()) {
   const { kind } = schedule;
   if (kind.type === 'interval') return kind.minutes >= minimum;
   if (kind.type === 'random') return kind.minMinutes >= minimum;
+  if (kind.type !== 'cron' || minimum <= 1) return true;
+  // Consecutive occurrences are probed in a bounded window; every observed gap must meet the minimum.
+  let cursor = Math.max(now - 1, (schedule.start ?? 0) - 1);
+  let previous: number | null = null;
+  for (let probes = 0; probes < 200; probes++) {
+    let next: number | undefined;
+    try { next = scheduleInfo(schedule, cursor, 1).next[0]; }
+    catch { return false; }
+    if (next === undefined) break;
+    if (previous !== null && next - previous < minimum * MINUTE_MS) return false;
+    previous = next;
+    cursor = next;
+  }
   return true;
 }
+const MINUTE_MS = 60_000;
 export class ApiError extends Error {
   constructor(public status: number, public code: string, message: string) { super(message); }
 }
@@ -46,11 +60,13 @@ export function readSchedule(value: unknown, now: number, min = 1, old?: Schedul
   if (!/^[A-Za-z]/.test(timezone)) invalid('Use a named timezone');
   try { new Intl.DateTimeFormat('en', { timeZone: timezone }); }
   catch { invalid('Invalid timezone'); }
+  const requestedAnchor = type === 'interval' && Number.isSafeInteger(kind.anchor) &&
+    (kind.anchor as number) > 0 && (kind.anchor as number) < 4102444800000 ? kind.anchor as number : undefined;
   const schedule: Schedule = {
     kind: type === 'interval' ? {
       type, minutes: integer(kind.minutes, 'Interval in minutes', min, 525600),
       anchor: start ?? (old?.kind.type === 'interval' && old.kind.minutes === kind.minutes && old.start === start
-        ? old.kind.anchor : now + Number(kind.minutes) * 60000),
+        ? old.kind.anchor : requestedAnchor ?? now + Number(kind.minutes) * 60000),
     } : type === 'random' ? {
       type, minMinutes: integer(kind.minMinutes, 'Minimum delay (minutes)', min, 525600),
       maxMinutes: integer(kind.maxMinutes, 'Maximum delay (minutes)', Number(kind.minMinutes), 525600),
@@ -60,6 +76,9 @@ export function readSchedule(value: unknown, now: number, min = 1, old?: Schedul
   };
   try { scheduleInfo(schedule, now, 5); }
   catch (error) { invalid(error instanceof Error ? error.message : 'Invalid schedule'); }
+  if (type === 'cron' && min > 1 && !meetsMinimumInterval(schedule, min, now)) {
+    invalid(`Cron schedule runs more often than the ${min}-minute installation minimum`);
+  }
   return schedule;
 }
 

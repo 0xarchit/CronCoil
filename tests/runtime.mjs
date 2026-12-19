@@ -1,12 +1,20 @@
-import { readFile, mkdir } from 'node:fs/promises';
+import { readFile, mkdir, readdir } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare';
 
 export const workerBundle = resolve('.wrangler/test-bundle');
 export const owner = 'T1u1S3-_8G0u8kzz0HV3_b33TDoQwJ_41T6tF2Z2NLs';
 export const key = Buffer.alloc(32, 41).toString('base64');
 export const receiver = 'receiver.example.com';
+
+export async function openDatabase(persist) {
+  const directory = resolve(persist, 'do', '-Scheduler');
+  const sqlite = (await readdir(directory)).find(file => /[\da-f]{64}\.sqlite$/.test(file));
+  if (!sqlite) throw new Error('Scheduler SQLite file not found');
+  return new DatabaseSync(resolve(directory, sqlite));
+}
 
 export async function bundleWorker() {
   const log = resolve('.wrangler/logs');

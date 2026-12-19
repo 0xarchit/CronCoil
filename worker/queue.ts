@@ -90,8 +90,8 @@ export class Queue {
     const { minInterval } = this.db.settings();
     for (const job of this.db.rows<JobRow>('SELECT * FROM jobs WHERE enabled = 1 AND deleted = 0 AND completed = 0')) {
       const { schedule } = this.db.config(job);
-      if (schedule.kind.type !== 'interval' && schedule.kind.type !== 'random') continue;
-      if (!meetsMinimumInterval(schedule, minInterval)) {
+      if (schedule.kind.type === 'once') continue;
+      if (!meetsMinimumInterval(schedule, minInterval, now)) {
         if (job.next !== null) this.db.write('UPDATE jobs SET next = NULL WHERE id = ?', job.id);
       } else if (job.next === null && !this.db.one(
         "SELECT 1 FROM runs WHERE job_id = ? AND source = 'scheduled' AND finished IS NULL", job.id)) {
@@ -116,16 +116,25 @@ export class Queue {
     const due = this.db.rows<JobRow>(`SELECT j.* FROM jobs j WHERE ${eligibleJobs} AND j.next <= ? ORDER BY j.next LIMIT 25`, now);
     for (const job of due) {
       const { schedule, missed } = this.db.config(job);
-      const permitted = meetsMinimumInterval(schedule, settings.minInterval);
+      const permitted = meetsMinimumInterval(schedule, settings.minInterval, now);
       const random = schedule.kind.type === 'random';
       const scheduled = job.next!;
-      const stale = now - scheduled >= GRACE_MS;
       const withinBounds = schedule.end == null || schedule.end > now;
-      const occurrence = !permitted || !withinBounds ? null : !stale ? scheduled :
-        missed === 'latest' ? (random ? scheduled : scheduleInfo(schedule, scheduled - 1, 0, now).latest) : null;
+      // Eligibility is decided against the newest occurrence at or after the stored slot.
+      let occurrence: number | null = null;
+      if (permitted && withinBounds) {
+        const latest = random ? scheduled : scheduleInfo(schedule, scheduled - 1, 0, now).latest;
+        if (latest !== null && (now - latest < GRACE_MS || missed === 'latest')) occurrence = latest;
+      }
       if (occurrence != null) {
         this.enqueue(job, 'scheduled', occurrence, now);
         available--;
+      } else if (schedule.kind.type === 'once') {
+        // An undispatched one-time occurrence is recorded as missed rather than silently completed.
+        this.db.write(`INSERT INTO runs (id, job_id, job_name, revision, source, scheduled, state, finished, reason)
+          VALUES (?, ?, ?, ?, 'scheduled', ?, 'missed', ?, 'Missed while the scheduler was inactive')
+          ON CONFLICT(job_id, revision, source, scheduled) DO NOTHING`,
+          crypto.randomUUID(), job.id, job.name, job.execution_revision, scheduled, now);
       }
       // Random jobs draw their following slot only after this scheduled run settles.
       const next = permitted && (!random || occurrence === null) ? nextSchedule(schedule, now) : null;
@@ -218,11 +227,15 @@ export class Queue {
     this.db.invalidateCleanup(run.attempt > 1 ? run.scheduled : now);
     if (!current || !jobConfig || result.outcome === 'cancelled') return false;
     const failures = result.outcome === 'success' ? 0 : job.failures + 1;
-    const complete = Number(run.source === 'scheduled' && jobConfig.schedule.kind.type === 'once');
+    const once = jobConfig.schedule.kind.type === 'once';
+    const complete = Number(run.source === 'scheduled' && once);
     let next = job.next;
-    if (run.source === 'scheduled' && jobConfig.schedule.kind.type === 'random' && job.enabled) {
-      next = meetsMinimumInterval(jobConfig.schedule, this.db.settings().minInterval)
-        ? nextSchedule(jobConfig.schedule, now) : null;
+    if (run.source === 'scheduled' && job.enabled && !once) {
+      // Settling recurring work restores an anchored future slot cleared while the run was live.
+      if (jobConfig.schedule.kind.type === 'random' || next === null) {
+        next = meetsMinimumInterval(jobConfig.schedule, this.db.settings().minInterval, now)
+          ? nextSchedule(jobConfig.schedule, now) : null;
+      }
     }
     if (next !== job.next) {
       this.db.write('UPDATE jobs SET next = ?, failures = ?, last = ?, completed = MAX(completed, ?) WHERE id = ?',

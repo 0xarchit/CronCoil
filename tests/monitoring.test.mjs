@@ -339,8 +339,9 @@ test('migrating a singleton status page preserves its public URL and resolves le
   try {
     db.exec(`DROP TABLE status_incidents; DROP TABLE status_pages; DROP INDEX IF EXISTS status_runs_source;
       DROP INDEX runs_job_source_finished; DROP INDEX runs_manual_scheduled; ALTER TABLE runs DROP COLUMN response_ms;
+      ALTER TABLE runs DROP COLUMN reason;
       ALTER TABLE heartbeats DROP COLUMN history; ALTER TABLE heartbeats DROP COLUMN notification_policy;
-      DELETE FROM migrations WHERE version > (SELECT MAX(version) - 2 FROM migrations)`);
+      DELETE FROM migrations WHERE version >= 15`);
     db.prepare('INSERT INTO job_monitors VALUES (?, ?, ?)').run(alias, job.id, 'Private alias');
     db.prepare('INSERT INTO settings VALUES (?, ?)').run('publicStatusPage', JSON.stringify({
       slug, title: 'Legacy public service', entries: [{ id: alias, label: 'Public check' }],

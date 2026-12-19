@@ -131,17 +131,24 @@ export class Scheduler extends DurableObject<Env> {
       const current = old ? this.required(id) : undefined;
       if (current && current.revision !== old?.revision) conflict('Job changed. Reload before saving.');
       const enabledChanged = !!current?.enabled !== config.enabled;
-      const permitted = meetsMinimumInterval(config.schedule, this.db.settings().minInterval);
+      const permitted = meetsMinimumInterval(config.schedule, this.db.settings().minInterval, now);
       if (!permitted && (scheduleChanged || config.enabled && enabledChanged)) {
         invalid('Update the interval to meet the installation minimum');
       }
       const executionChanged = scheduleChanged || enabledChanged || requestChanged || config.missed !== previous?.missed;
+      const once = config.schedule.kind.type === 'once';
+      if (old && executionChanged && once && config.enabled && !scheduleChanged && current && this.db.one(
+        "SELECT 1 FROM runs WHERE job_id = ? AND source = 'scheduled' AND finished IS NULL", id)) {
+        conflict('Reschedule the one-time run or pause it before changing execution settings');
+      }
       const completed = scheduleChanged ? 0 : current?.completed ?? 0;
       const next = !config.enabled || completed || !permitted ? null :
         current && !scheduleChanged && !enabledChanged
           ? current.next ?? (executionChanged && config.schedule.kind.type === 'random' ? nextSchedule(config.schedule, now) : null)
           : nextSchedule(config.schedule, now);
-      if (config.enabled && scheduleChanged && next === null) invalid('This schedule has no future occurrence within its date bounds');
+      if (config.enabled && next === null && (scheduleChanged || (old && enabledChanged))) {
+        conflict('Update the schedule before enabling this job');
+      }
       if (old) {
         if (previous && monitorTags(previous.tags) && !monitorTags(config.tags) && !this.monitoring.hasJobMonitor(id)) this.monitoring.closeIncident(id, now);
         if (executionChanged) this.queue.cancelUnstarted(id, now);
@@ -184,11 +191,11 @@ export class Scheduler extends DurableObject<Env> {
         if (!config.enabled && !old.enabled) return;
         if (config.enabled && old.enabled && (old.next !== null || this.db.one(
           "SELECT 1 FROM runs WHERE job_id = ? AND source = 'scheduled' AND finished IS NULL", id))) return;
-        if (config.enabled && !meetsMinimumInterval(config.schedule, this.db.settings().minInterval)) {
+        if (config.enabled && !meetsMinimumInterval(config.schedule, this.db.settings().minInterval, now)) {
           invalid('Update the interval to meet the installation minimum');
         }
         const next = config.enabled && !old.completed ? nextSchedule(config.schedule, now) : null;
-        if (config.enabled && next === null) conflict('Update the schedule before resuming this job');
+        if (config.enabled && next === null) conflict('Update the schedule before enabling this job');
         this.queue.cancelUnstarted(id, now);
         this.db.write('UPDATE jobs SET config = ?, enabled = ?, next = ?, revision = revision + 1, execution_revision = execution_revision + 1 WHERE id = ?',
           JSON.stringify(config), Number(config.enabled), next, id);
@@ -400,7 +407,7 @@ export class Scheduler extends DurableObject<Env> {
       if (schedule.kind.type === 'random' && job?.next != null && JSON.stringify(schedule) === JSON.stringify(previous)) {
         info.next = [job.next];
       }
-      return json(info);
+      return json(schedule.kind.type === 'interval' ? { ...info, anchor: schedule.kind.anchor } : info);
     }
     if (resource === 'settings' && id === 'approved-hosts' && !action && method === 'POST') {
       const host = readHostname((await body(req, 1024)).host);
