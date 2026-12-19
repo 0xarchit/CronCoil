@@ -215,6 +215,7 @@ export interface StatusIncident {
   id: string; title: string; description: string; componentIds: string[];
   severity: typeof incidentSeverities[number]; state: typeof incidentStates[number];
   startedAt: number; resolvedAt: number | null;
+  revision?: number; componentLabels?: Record<string, string>;
   updates: { at: number; state: typeof incidentStates[number]; message: string }[];
 }
 export interface StatusPageSettings {
@@ -228,7 +229,7 @@ export interface StatusPageSummary extends StatusPageSettings {
 }
 export interface ManagedStatusPage extends StatusPageSummary {
   components: StatusComponent[]; groups: string[]; incidents: StatusIncident[];
-  componentHealth: Record<string, PublicHealth>;
+  componentHealth: Record<string, PublicHealth>; incidentNext?: string | null;
 }
 export interface MonitoringState {
   incidents: Incident[];

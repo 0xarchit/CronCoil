@@ -8,15 +8,29 @@ import { ApiError, integer, invalid, object, string } from './validation';
 export const publicSlug = /^[A-Za-z0-9_-]{3,64}$/;
 const legacyId = '00000000-0000-4000-8000-000000000001';
 const healthOrder: PublicHealth[] = ['Major Outage', 'Partial Outage', 'Degraded Performance', 'Under Maintenance', 'Unknown', 'Operational'];
-type PageConfig = Omit<ManagedStatusPage, 'id' | 'slug' | 'revision' | 'updatedAt' | 'health' | 'componentCount' | 'componentHealth' | 'incidents'>;
+type PageConfig = Omit<StatusPageSettings, 'slug'> & {
+  groups: string[]; components: StatusComponent[]; removedComponents?: Record<string, string>;
+};
 type PageRow = { id: string; slug: string; revision: number; updated: number; config: string };
+type IncidentRow = { id: string; started: number; resolved: number | null; config: string };
 type Sample = { at: number; state: string };
 type Latency = { duration: number };
 type CurrentEvidence = Map<string, { scheduled: Sample[]; manual: Sample[] }>;
+type HistorySummary = {
+  bars: { day: number; total: number; success: number; interrupted: number }[];
+  completed: number; interrupted: number; uptime: number | null;
+};
+type Evidence = {
+  state: PublicHealth; reason?: string; uptime: number | null; latency: number | null;
+  bars: HistorySummary['bars']; completed: number; interrupted: number; windowDays: number;
+};
 type ProjectionScope = 'list' | 'detail' | 'public';
 const HISTORY_TTL = 5 * 60_000;
 const HEALTH_TTL = 30_000;
-type Evidence = { state: PublicHealth; reason?: string; uptime: number | null; latency: number | null; bars: { day: number; total: number; success: number }[] };
+const INCIDENT_LIMIT = 200;
+const INCIDENT_PAGE = 50;
+const OPEN_BATCH = 100;
+const OPEN_BATCHES = 20;
 export type PublicStatusView = {
   title: string; description: string; logo: string; theme: StatusPageSettings['theme']; layout: StatusPageSettings['layout']; timezone: string;
   health: PublicHealth; updatedAt: number;
@@ -38,6 +52,10 @@ function required(value: unknown, field: string, max: number) {
   return string(value, field, max, 1).trim() || invalid(field + ' is required');
 }
 const notFound = (): never => { throw new ApiError(404, 'not_found', 'Status page or incident not found'); };
+const finite = (value: unknown, fallback: number, low: number, high: number) =>
+  typeof value === 'number' && Number.isFinite(value) && value >= low && value <= high ? Math.floor(value) : fallback;
+const optionalFinite = (value: unknown, low: number, high: number) =>
+  typeof value === 'number' && Number.isFinite(value) && value >= low && value <= high ? Math.floor(value) : null;
 
 function settings(input: Record<string, unknown>): Omit<StatusPageSettings, 'slug'> {
   const theme = choice(input.theme ?? 'system', ['system', 'light', 'dark'] as const, 'Theme');
@@ -67,11 +85,76 @@ function component(input: Record<string, unknown>, id: string, label: string): S
     latencyPercentile: choice(input.latencyPercentile ?? 95, [90, 95] as const, 'Latency percentile'),
     staleMinutes: optional(input.staleMinutes, 'Staleness in minutes', 1, 43_200) };
 }
+function parseComponent(value: unknown, fallbackId: string): StatusComponent {
+  const input = (value && typeof value === 'object' ? value : {}) as Partial<StatusComponent>;
+  return {
+    id: typeof input.id === 'string' ? input.id : fallbackId,
+    sourceId: typeof input.sourceId === 'string' ? input.sourceId : '',
+    sourceType: input.sourceType === 'heartbeat' ? 'heartbeat' : 'job',
+    label: typeof input.label === 'string' ? input.label : '',
+    description: typeof input.description === 'string' ? input.description : '',
+    group: typeof input.group === 'string' ? input.group : '',
+    visible: input.visible !== false,
+    failureThreshold: finite(input.failureThreshold, 2, 1, 20),
+    recoveryThreshold: finite(input.recoveryThreshold, 1, 1, 20),
+    successThreshold: optionalFinite(input.successThreshold, 1, 100),
+    latencyThreshold: optionalFinite(input.latencyThreshold, 1, 30_000),
+    latencyPercentile: input.latencyPercentile === 90 ? 90 : 95,
+    staleMinutes: optionalFinite(input.staleMinutes, 1, 43_200),
+  };
+}
+function parseConfig(value: string): PageConfig {
+  const raw = JSON.parse(value) as Partial<PageConfig>;
+  const removed = raw.removedComponents && typeof raw.removedComponents === 'object' && !Array.isArray(raw.removedComponents)
+    ? Object.fromEntries(Object.entries(raw.removedComponents).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
+    : undefined;
+  return {
+    title: typeof raw.title === 'string' ? raw.title : '',
+    description: typeof raw.description === 'string' ? raw.description : '',
+    logo: typeof raw.logo === 'string' ? raw.logo : '',
+    theme: raw.theme === 'light' || raw.theme === 'dark' ? raw.theme : 'system',
+    layout: raw.layout === 'compact' ? 'compact' : 'expanded',
+    published: raw.published === true,
+    showLatency: raw.showLatency === true,
+    historyDays: raw.historyDays === 0 || raw.historyDays === 7 || raw.historyDays === 30 ? raw.historyDays : 7,
+    timezone: typeof raw.timezone === 'string' && raw.timezone ? raw.timezone : 'UTC',
+    groups: Array.isArray(raw.groups) ? raw.groups.filter((group): group is string => typeof group === 'string') : [],
+    components: Array.isArray(raw.components) ? raw.components.map((item, index) => parseComponent(item, 'legacy-' + index)) : [],
+    ...(removed && Object.keys(removed).length ? { removedComponents: removed } : {}),
+  };
+}
+function parseIncident(value: string): StatusIncident {
+  const raw = JSON.parse(value) as Partial<StatusIncident>;
+  const componentIds = Array.isArray(raw.componentIds) ? raw.componentIds.filter((id): id is string => typeof id === 'string') : [];
+  const componentLabels = raw.componentLabels && typeof raw.componentLabels === 'object' && !Array.isArray(raw.componentLabels)
+    ? Object.fromEntries(Object.entries(raw.componentLabels).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
+    : undefined;
+  const updates = Array.isArray(raw.updates) ? raw.updates.filter(update => update && typeof update === 'object')
+    .map(update => ({
+      at: finite(update.at, 0, 0, 8.64e15),
+      state: incidentStates.includes(update.state) ? update.state : 'investigating',
+      message: typeof update.message === 'string' ? update.message : '',
+    })) : [];
+  return {
+    id: typeof raw.id === 'string' ? raw.id : '',
+    title: typeof raw.title === 'string' ? raw.title : '',
+    description: typeof raw.description === 'string' ? raw.description : '',
+    componentIds,
+    severity: incidentSeverities.find(item => item === raw.severity) ?? 'minor',
+    state: incidentStates.find(item => item === raw.state) ?? 'investigating',
+    startedAt: finite(raw.startedAt, 0, 0, 8.64e15),
+    resolvedAt: raw.resolvedAt == null ? null : finite(raw.resolvedAt, 0, 0, 8.64e15),
+    revision: finite(raw.revision, 0, 0, Number.MAX_SAFE_INTEGER),
+    ...(componentLabels && Object.keys(componentLabels).length ? { componentLabels } : {}),
+    updates,
+  };
+}
 
 export class StatusPages {
   private cache = new Map<string, { expires: number; page: PublicStatusView }>();
-  private samples = new Map<string, { at: number; rows: Sample[] }>();
+  private histories = new Map<string, { at: number; rows: HistorySummary[] }>();
   private latencies = new Map<string, { at: number; rows: Latency[] }>();
+  private rates = new Map<string, { at: number; rows: { success: number; total: number }[] }>();
   constructor(private db: Store, private monitoring: Monitoring) {}
 
   migrateLegacy(now: number) {
@@ -80,7 +163,12 @@ export class StatusPages {
     const components = old.entries.map(({ id, label }) => {
       const alias = this.db.one<{ job_id: string }>('SELECT job_id FROM job_monitors WHERE id = ?', id);
       const sourceId = alias?.job_id ?? id;
-      return component({ sourceId, sourceType: this.db.job(sourceId) || alias ? 'job' : 'heartbeat' }, crypto.randomUUID(), label);
+      const sourceType = this.db.job(sourceId) || alias ? 'job' as const : 'heartbeat' as const;
+      return {
+        id: crypto.randomUUID(), sourceId, sourceType, label: typeof label === 'string' && label.trim() ? label.trim() : 'Service',
+        description: '', group: '', visible: true, failureThreshold: 2, recoveryThreshold: 1, successThreshold: null,
+        latencyThreshold: null, latencyPercentile: 95 as const, staleMinutes: null,
+      };
     });
     const config: PageConfig = { ...settings({ title: old.title, published: true, timezone: this.db.settings().timezone }), groups: [], components };
     this.db.write('INSERT INTO status_pages VALUES (?, ?, 1, ?, ?)', legacyId, old.slug, now, JSON.stringify(config));
@@ -88,29 +176,90 @@ export class StatusPages {
   }
 
   private row(id: string) { return this.db.one<PageRow>('SELECT * FROM status_pages WHERE id = ?', id) ?? notFound(); }
-  private incidents(id: string) {
-    return this.db.rows<{ config: string }>('SELECT config FROM status_incidents WHERE page_id = ? ORDER BY resolved IS NOT NULL, started DESC LIMIT 50', id)
-      .map(row => JSON.parse(row.config) as StatusIncident);
+  private withLabels(incident: StatusIncident, config: PageConfig): StatusIncident {
+    const componentLabels: Record<string, string> = { ...(incident.componentLabels ?? {}) };
+    for (const id of incident.componentIds) {
+      if (componentLabels[id]) continue;
+      const current = config.components.find(item => item.id === id);
+      const label = current?.label ?? config.removedComponents?.[id];
+      if (label) componentLabels[id] = label;
+    }
+    return { ...incident, revision: incident.revision ?? 0,
+      ...(Object.keys(componentLabels).length ? { componentLabels } : {}) };
+  }
+  private openIncidents(pageId: string) {
+    const incidents: StatusIncident[] = [];
+    let lastStarted: number | null = null;
+    let lastId = '';
+    for (let batch = 0; batch < OPEN_BATCHES; batch++) {
+      const rows: IncidentRow[] = lastStarted === null
+        ? this.db.rows<IncidentRow>(`SELECT id, started, resolved, config FROM status_incidents
+            WHERE page_id = ? AND resolved IS NULL ORDER BY started DESC, id DESC LIMIT ?`, pageId, OPEN_BATCH)
+        : this.db.rows<IncidentRow>(`SELECT id, started, resolved, config FROM status_incidents
+            WHERE page_id = ? AND resolved IS NULL AND (started, id) < (?, ?) ORDER BY started DESC, id DESC LIMIT ?`,
+          pageId, lastStarted, lastId, OPEN_BATCH);
+      incidents.push(...rows.map(row => parseIncident(row.config)));
+      if (rows.length < OPEN_BATCH) break;
+      const last = rows[rows.length - 1];
+      if (!last) break;
+      lastStarted = last.started;
+      lastId = last.id;
+    }
+    return incidents;
+  }
+  private incidentRowsPage(pageId: string, cursor: string | null | undefined, limit: number, archived: boolean) {
+    const table = archived ? 'status_incident_archive' : 'status_incidents';
+    const [startedText, cursorId] = (cursor ?? '').split('.', 2);
+    const started = Number(startedText);
+    const paged = !!cursorId && cursorId.length <= 64 && /^\d+$/.test(startedText ?? '') && Number.isSafeInteger(started);
+    const rows = paged
+      ? this.db.rows<IncidentRow>(`SELECT id, started, resolved, config FROM ${table}
+          WHERE page_id = ? AND resolved IS NOT NULL AND (started, id) < (?, ?)
+          ORDER BY started DESC, id DESC LIMIT ?`, pageId, started, cursorId, limit + 1)
+      : this.db.rows<IncidentRow>(`SELECT id, started, resolved, config FROM ${table}
+          WHERE page_id = ? AND resolved IS NOT NULL ORDER BY started DESC, id DESC LIMIT ?`, pageId, limit + 1);
+    const page = rows.slice(0, limit);
+    const last = page[page.length - 1];
+    return { rows: page, next: rows.length > limit && last ? `${last.started}.${last.id}` : null };
+  }
+  incidentPage(pageId: string, cursor: string | null | undefined, limit = 25, archived = false) {
+    const config = parseConfig(this.row(pageId).config);
+    const page = this.incidentRowsPage(pageId, cursor, Math.min(Math.max(1, limit), 100), archived);
+    return { rows: page.rows.map(row => this.withLabels(parseIncident(row.config), config)), next: page.next };
+  }
+  private archiveResolved(pageId: string, limit: number, now: number) {
+    const rows = this.db.rows<IncidentRow>(`SELECT id, started, resolved, config FROM status_incidents
+      WHERE page_id = ? AND resolved IS NOT NULL ORDER BY resolved ASC, started ASC, id ASC LIMIT ?`, pageId, limit);
+    for (const row of rows) {
+      this.db.write(`INSERT OR REPLACE INTO status_incident_archive (id, page_id, started, resolved, archived_at, config)
+        VALUES (?, ?, ?, ?, ?, ?)`, row.id, pageId, row.started, row.resolved, now, row.config);
+      this.db.write('DELETE FROM status_incidents WHERE id = ?', row.id);
+    }
+    return rows.length;
   }
   private summary(row: PageRow, config: PageConfig, health: PublicHealth): StatusPageSummary {
-    const { components, groups: _, ...fields } = config;
+    const { components, groups: _, removedComponents: __, ...fields } = config;
     return { ...fields, id: row.id, slug: row.slug, revision: row.revision, updatedAt: row.updated, componentCount: components.length, health };
   }
   list(now: number) {
     const evidence: CurrentEvidence = new Map();
     const windows = this.monitoring.maintenanceWindows(now);
-    const minimum = this.db.settings().minInterval;
+    const current = this.db.settings();
+    const minimum = current.minInterval;
+    const retention = current.retention;
     return this.db.rows<PageRow>('SELECT * FROM status_pages ORDER BY updated DESC, id').map(row => {
-      const config = JSON.parse(row.config) as PageConfig;
-      const projected = this.projection(row, config, now, 'list', windows, minimum, evidence);
+      const config = parseConfig(row.config);
+      const projected = this.projection(row, config, now, 'list', windows, minimum, evidence, retention);
       return this.summary(row, config, projected.health);
     });
   }
   detail(id: string, now: number): ManagedStatusPage {
     const row = this.row(id);
-    const config = JSON.parse(row.config) as PageConfig;
-    const { health, componentHealth, incidents } = this.projection(row, config, now, 'detail');
-    return { ...this.summary(row, config, health), components: config.components, groups: config.groups, componentHealth, incidents };
+    const config = parseConfig(row.config);
+    const projected = this.projection(row, config, now, 'detail');
+    const incidents = projected.incidents.map(incident => this.withLabels(incident, config));
+    return { ...this.summary(row, config, projected.health), components: config.components, groups: config.groups,
+      componentHealth: projected.componentHealth, incidents, incidentNext: projected.incidentNext };
   }
   save(input: Record<string, unknown>, now: number, id?: string) {
     const before = id ? this.row(id) : undefined;
@@ -121,7 +270,7 @@ export class StatusPages {
     if (this.db.one('SELECT 1 FROM status_pages WHERE slug = ? AND id <> ?', slug, id ?? '')) {
       throw new ApiError(409, 'conflict', 'That public URL is already in use');
     }
-    const old = before ? JSON.parse(before.config) as PageConfig : undefined;
+    const old = before ? parseConfig(before.config) : undefined;
     const groups = array(input.groups ?? old?.groups ?? [], 20, 'Groups').map(group => required(group, 'Group name', 100));
     if (new Set(groups).size !== groups.length) invalid('Group names must be distinct');
     const seen = new Set<string>();
@@ -137,11 +286,18 @@ export class StatusPages {
       const componentId = previous?.id ?? crypto.randomUUID();
       if (seen.has(componentId)) invalid('Components must be distinct');
       seen.add(componentId);
-      const result = component(entry, componentId, string(entry.label ?? '', 'Display name', 100).trim() || source?.name || 'Unavailable check');
+      const label = entry.label === undefined ? previous?.label : string(entry.label, 'Public display label', 100).trim();
+      if (!label) invalid('Enter an explicit public display label');
+      const result = component(entry, componentId, label);
       if (result.group && !groups.includes(result.group)) invalid('Choose an existing component group');
       return result;
     });
-    const config = JSON.stringify({ ...settings(input), groups, components });
+    const removed: Record<string, string> = { ...(old?.removedComponents ?? {}) };
+    if (old) for (const previous of old.components) {
+      if (previous.visible && !components.some(item => item.id === previous.id)) removed[previous.id] = previous.label;
+    }
+    const config = JSON.stringify({ ...settings(input), groups, components,
+      ...(Object.keys(removed).length ? { removedComponents: removed } : {}) });
     const pageId = id ?? crypto.randomUUID();
     if (before) this.db.write('UPDATE status_pages SET slug = ?, revision = revision + 1, updated = ?, config = ? WHERE id = ?', slug, now, config, pageId);
     else this.db.write('INSERT INTO status_pages VALUES (?, ?, 1, ?, ?)', pageId, slug, now, config);
@@ -151,6 +307,7 @@ export class StatusPages {
   }
   remove(id: string) {
     const row = this.row(id);
+    this.db.write('DELETE FROM status_incident_archive WHERE page_id = ?', id);
     this.db.write('DELETE FROM status_incidents WHERE page_id = ?', id);
     this.db.write('DELETE FROM status_pages WHERE id = ?', id);
     this.cache.delete(row.slug);
@@ -158,27 +315,58 @@ export class StatusPages {
   }
   saveIncident(pageId: string, input: Record<string, unknown>, now: number, edit: boolean) {
     const page = this.row(pageId);
-    const config = JSON.parse(page.config) as PageConfig;
+    const config = parseConfig(page.config);
     const id = edit ? string(input.id, 'Incident ID', 36, 36) : crypto.randomUUID();
     const existing = edit ? this.db.one<{ config: string }>('SELECT config FROM status_incidents WHERE id = ? AND page_id = ?', id, pageId) ?? notFound() : null;
-    const before = existing ? JSON.parse(existing.config) as StatusIncident : null;
-    if (!edit && this.db.value('SELECT COUNT(*) AS value FROM status_incidents WHERE page_id = ?', pageId) >= 200) invalid('This page has reached its incident history limit');
+    const before = existing ? parseIncident(existing.config) : null;
+    const expectedRevision = before?.revision ?? 0;
+    if (edit && input.revision !== undefined) {
+      if (typeof input.revision !== 'number' || !Number.isSafeInteger(input.revision) || input.revision < 0) {
+        invalid('Invalid incident revision');
+      }
+      if (input.revision !== expectedRevision) throw new ApiError(409, 'conflict', 'Incident changed. Reload before saving.');
+    }
+    if (!edit) {
+      const count = this.db.value('SELECT COUNT(*) AS value FROM status_incidents WHERE page_id = ?', pageId);
+      if (count >= INCIDENT_LIMIT) {
+        this.archiveResolved(pageId, count - (INCIDENT_LIMIT - 1), now);
+        if (this.db.value('SELECT COUNT(*) AS value FROM status_incidents WHERE page_id = ?', pageId) >= INCIDENT_LIMIT) {
+          invalid('This page has reached its active incident limit. Resolve active incidents first.');
+        }
+      }
+    }
     const startedAt = integer(input.startedAt ?? before?.startedAt ?? now, 'Start time', 0, now);
     const state = choice(input.state ?? before?.state ?? 'investigating', incidentStates, 'Incident state');
     const severity = choice(input.severity ?? before?.severity ?? 'minor', incidentSeverities, 'Incident severity');
+    let resolvedAt: number | null = null;
+    if (state === 'resolved') {
+      resolvedAt = before?.resolvedAt ?? now;
+      if (startedAt > resolvedAt) invalid('Start time must not be after the resolution time');
+    }
     const componentIds = [...new Set(array(input.componentIds ?? before?.componentIds ?? [], 30, 'Affected components')
       .map(value => string(value, 'Component ID', 36, 36)))];
-    if (!componentIds.every(componentId => config.components.some(item => item.id === componentId))) invalid('Choose components on this page');
-    const updates = before?.updates ?? [];
+    const allowed = new Set(config.components.map(item => item.id));
+    if (before) for (const componentId of before.componentIds) allowed.add(componentId);
+    if (!componentIds.every(componentId => allowed.has(componentId))) invalid('Choose components on this page');
+    const updates = (before?.updates ?? []).map(update => ({ ...update }));
     const message = string(input.message ?? '', 'Update', 1000).trim();
+    if (updates.length && updates[updates.length - 1].at > now) invalid('Incident updates must be in chronological order');
     if (message || before && before.state !== state) updates.push({ at: now, state, message });
-    const incident: StatusIncident = { id, severity, state, startedAt, componentIds,
-      title: required(input.title ?? before?.title, 'Incident title', 100),
-      description: string(input.description ?? before?.description ?? '', 'Description', 2000),
-      resolvedAt: state === 'resolved' ? before?.resolvedAt ?? now : null, updates: updates.slice(-30) };
+    const componentLabels: Record<string, string> = { ...(before?.componentLabels ?? {}) };
+    for (const componentId of componentIds) {
+      if (componentLabels[componentId]) continue;
+      const current = config.components.find(item => item.id === componentId);
+      const label = current?.label ?? config.removedComponents?.[componentId];
+      if (label) componentLabels[componentId] = label;
+    }
+    const revision = expectedRevision + 1;
+    const incident: StatusIncident = { id, title: required(input.title ?? before?.title, 'Incident title', 100),
+      description: string(input.description ?? before?.description ?? '', 'Public description', 2000), componentIds,
+      severity, state, startedAt, resolvedAt, updates: updates.slice(-30), revision,
+      ...(Object.keys(componentLabels).length ? { componentLabels } : {}) };
     this.db.write(`INSERT INTO status_incidents VALUES (?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET started = excluded.started, resolved = excluded.resolved, config = excluded.config`,
-      id, pageId, startedAt, incident.resolvedAt, JSON.stringify(incident));
+      id, pageId, startedAt, resolvedAt, JSON.stringify(incident));
     this.db.write('UPDATE status_pages SET updated = ?, revision = revision + 1 WHERE id = ?', now, pageId);
     this.cache.delete(page.slug);
     return page.slug;
@@ -186,18 +374,22 @@ export class StatusPages {
 
   invalidateHistory() {
     this.cache.clear();
-    this.samples.clear();
+    this.histories.clear();
     this.latencies.clear();
+    this.rates.clear();
   }
 
   private projection(row: PageRow, config: PageConfig, now: number, scope: ProjectionScope,
-    windows = this.monitoring.maintenanceWindows(now), minimum = this.db.settings().minInterval, evidence: CurrentEvidence = new Map()) {
-    const incidents = this.incidents(row.id);
+    windows = this.monitoring.maintenanceWindows(now), minimum = this.db.settings().minInterval,
+    evidence: CurrentEvidence = new Map(), retention = this.db.settings().retention) {
+    const open = this.openIncidents(row.id);
+    const resolved = scope === 'list' ? { rows: [], next: null } : this.incidentRowsPage(row.id, null, INCIDENT_PAGE, false);
+    const incidents = [...open, ...resolved.rows.map(raw => parseIncident(raw.config))];
     const componentHealth: Record<string, PublicHealth> = {};
     const mapped = config.components.filter(item => scope === 'detail' || item.visible).map(item => {
       const report = this.health(item, now, minimum, scope === 'public' ? config.historyDays : 0,
-        config.showLatency && scope === 'public', windows, evidence);
-      const overrides = incidents.filter(incident => incident.state !== 'resolved' && incident.startedAt <= now &&
+        config.showLatency && scope === 'public', windows, evidence, retention);
+      const overrides = open.filter(incident => incident.state !== 'resolved' && incident.startedAt <= now &&
         (!incident.componentIds.length || incident.componentIds.includes(item.id)));
       if (overrides.length) {
         const severity = overrides.some(incident => incident.severity === 'critical') ? 'Major Outage' :
@@ -209,46 +401,87 @@ export class StatusPages {
     });
     const visible = mapped.filter(({ item }) => item.visible);
     const publicLabels = new Map(visible.map(({ item }) => [item.id, item.label]));
+    for (const [id, label] of Object.entries(config.removedComponents ?? {})) if (!publicLabels.has(id)) publicLabels.set(id, label);
     const publicIncidents = incidents.filter(entry => !entry.componentIds.length || entry.componentIds.some(id => publicLabels.has(id)));
-    const active = publicIncidents.filter(entry => entry.state !== 'resolved');
+    const active = publicIncidents.filter(entry => entry.state !== 'resolved' && entry.startedAt <= now);
+    // One component outage is partial when another visible component is healthy; otherwise keep it major.
     const worst = healthOrder.find(value => visible.some(({ report }) => report.state === value) ||
       value === 'Major Outage' && active.some(entry => entry.severity === 'critical') ||
       value === 'Partial Outage' && active.some(entry => entry.severity === 'major') ||
       value === 'Degraded Performance' && active.some(entry => entry.severity === 'minor')) ?? 'Unknown';
     const health = worst === 'Major Outage' && !active.some(entry => entry.severity === 'critical' && !entry.componentIds.length) &&
       visible.some(({ report }) => report.state === 'Operational') ? 'Partial Outage' : worst;
-    return { incidents, publicIncidents, health, componentHealth, visible, windows, publicLabels };
+    return { incidents, publicIncidents, health, componentHealth, visible, windows, publicLabels, incidentNext: resolved.next };
   }
 
-  private cachedRows<T>(cache: Map<string, { at: number; rows: T[] }>, id: string, now: number, ttl: number, read: () => T[]) {
-    const entry = cache.get(id);
+  private cachedRows<T>(cache: Map<string, { at: number; rows: T[] }>, key: string, now: number, ttl: number, read: () => T[]) {
+    const entry = cache.get(key);
     if (entry && now < entry.at + ttl) return entry.rows;
     const rows = read();
-    cache.delete(id);
+    cache.delete(key);
     if (cache.size >= 100) cache.delete(cache.keys().next().value!);
-    cache.set(id, { at: now, rows });
+    cache.set(key, { at: now, rows });
     return rows;
   }
 
-  private scheduledSamples(id: string, since: number, limit: number) {
+  private scheduledSamples(id: string, revision: number, since: number, now: number, limit: number) {
     return this.db.rows<Sample>(`SELECT finished AS at, state FROM runs
-      WHERE job_id = ? AND source = 'scheduled' AND finished >= ? AND state IN ('success', 'failure')
-      ORDER BY finished DESC LIMIT ?`, id, since, limit);
+      WHERE job_id = ? AND revision = ? AND source = 'scheduled' AND finished >= ? AND finished <= ?
+        AND state IN ('success', 'failure', 'interrupted')
+      ORDER BY finished DESC, id DESC LIMIT ?`, id, revision, since, now, limit);
   }
 
-  private latencySamples(id: string, since: number) {
+  private history(id: string, revision: number, days: number, now: number, retention: number): HistorySummary {
+    const anchor = Math.floor(now / DAY) * DAY;
+    const start = anchor - (days - 1) * DAY;
+    const since = Math.max(start, now - retention * DAY);
+    const [summary] = this.cachedRows(this.histories, `${id}:${revision}:${days}:${retention}:${anchor}`, now,
+      HISTORY_TTL, () => {
+        const rows = this.db.rows<{ day: number; total: number; success: number; interrupted: number }>(`
+          SELECT CAST(finished / ${DAY} AS INTEGER) * ${DAY} AS day,
+            COALESCE(SUM(CASE WHEN state IN ('success', 'failure') THEN 1 ELSE 0 END), 0) AS total,
+            COALESCE(SUM(CASE WHEN state = 'success' THEN 1 ELSE 0 END), 0) AS success,
+            COALESCE(SUM(CASE WHEN state = 'interrupted' THEN 1 ELSE 0 END), 0) AS interrupted
+          FROM runs WHERE job_id = ? AND revision = ? AND source = 'scheduled'
+            AND finished >= ? AND finished <= ? AND state IN ('success', 'failure', 'interrupted')
+          GROUP BY CAST(finished / ${DAY} AS INTEGER)`, id, revision, since, now);
+        const byDay = new Map(rows.map(row => [row.day, row]));
+        const bars = Array.from({ length: days }, (_, index) => {
+          const day = start + index * DAY;
+          const row = byDay.get(day);
+          return { day, total: row?.total ?? 0, success: row?.success ?? 0, interrupted: row?.interrupted ?? 0 };
+        });
+        let completed = 0, success = 0, interrupted = 0;
+        for (const bar of bars) { completed += bar.total; success += bar.success; interrupted += bar.interrupted; }
+        return [{ bars, completed, interrupted, uptime: completed ? success / completed * 100 : null }];
+      });
+    return summary;
+  }
+
+  private successRate(id: string, revision: number, now: number, retention: number) {
+    const since = Math.max(now - 7 * DAY, now - retention * DAY);
+    const [row] = this.cachedRows(this.rates, `${id}:${revision}:${retention}`, now, HEALTH_TTL, () => [
+      this.db.one<{ success: number; total: number }>(`SELECT COALESCE(SUM(CASE WHEN state = 'success' THEN 1 ELSE 0 END), 0) AS success,
+        COUNT(*) AS total FROM runs WHERE job_id = ? AND revision = ? AND source = 'scheduled'
+        AND finished >= ? AND finished <= ? AND state IN ('success', 'failure')`, id, revision, since, now) ?? { success: 0, total: 0 },
+    ]);
+    return row.total ? row.success / row.total * 100 : null;
+  }
+
+  private latencySamples(id: string, revision: number, since: number, now: number) {
     const latency = this.db.rows<{ duration: number | null }>(`SELECT response_ms AS duration FROM runs
-      WHERE job_id = ? AND source = 'scheduled' AND finished >= ?
-      ORDER BY finished DESC LIMIT 100`, id, since).filter((row): row is Latency => row.duration !== null);
-    if (!latency.length) latency.push(...this.db.rows<{ duration: number | null; source: string; status: number | null }>(
-      'SELECT duration, source, status FROM attempts WHERE job_id = ? AND started >= ? ORDER BY started DESC LIMIT 100', id, since)
-      .filter((row): row is Latency & typeof row => row.source === 'scheduled' && row.status !== null && row.duration !== null));
+      WHERE job_id = ? AND revision = ? AND source = 'scheduled' AND finished >= ? AND finished <= ?
+      ORDER BY finished DESC LIMIT 100`, id, revision, since, now).filter((row): row is Latency => row.duration !== null);
+    if (!latency.length) latency.push(...this.db.rows<{ duration: number | null }>(`SELECT a.duration AS duration
+      FROM attempts a JOIN runs r ON r.id = a.run_id WHERE a.job_id = ? AND r.revision = ? AND a.source = 'scheduled'
+      AND a.started >= ? AND a.started <= ? AND a.status IS NOT NULL AND a.duration IS NOT NULL
+      ORDER BY a.started DESC LIMIT 100`, id, revision, since, now).filter((row): row is Latency => row.duration !== null));
     return latency;
   }
 
   private health(item: StatusComponent, now: number, minimum: number, days: number, showLatency: boolean,
-    windows: ReturnType<Monitoring['maintenanceWindows']>, evidence: CurrentEvidence): Evidence {
-    const empty: Evidence = { state: 'Unknown', uptime: null, latency: null, bars: [] };
+    windows: ReturnType<Monitoring['maintenanceWindows']>, evidence: CurrentEvidence, retention: number): Evidence {
+    const empty: Evidence = { state: 'Unknown', uptime: null, latency: null, bars: [], completed: 0, interrupted: 0, windowDays: days };
     const maintenance = windows.some(window => window.starts <= now && window.subjects.includes(item.sourceId));
     if (item.sourceType === 'heartbeat') {
       const heartbeat = this.monitoring.getHeartbeat(item.sourceId);
@@ -266,61 +499,68 @@ export class StatusPages {
     const inactiveReport = maintenance ? { ...empty, state: 'Under Maintenance' as const } :
       { ...empty, reason: 'Schedule ' + scheduleState };
     if (inactive && !days && !showLatency) return inactiveReport;
-    const since = now - 7 * DAY;
+    const history = days ? this.history(job.id, job.execution_revision, days, now, retention) : null;
+    const report: Evidence = { ...empty, uptime: history?.uptime ?? null, bars: history?.bars ?? [],
+      completed: history?.completed ?? 0, interrupted: history?.interrupted ?? 0, windowDays: days };
     const withLatency = showLatency || item.latencyThreshold !== null;
-    const samples = days || !inactive && item.successThreshold !== null
-      ? this.cachedRows(this.samples, job.id, now, !inactive && item.successThreshold !== null ? HEALTH_TTL : HISTORY_TTL,
-        () => this.scheduledSamples(job.id, now - 30 * DAY, 512)) : [];
-    const displayed = days ? samples.filter(sample => sample.at >= (Math.floor(now / DAY) - days + 1) * DAY) : [];
-    const observedSuccess = (results: Sample[]) => results.length
-      ? results.filter(sample => sample.state === 'success').length / results.length * 100 : null;
-    const uptime = observedSuccess(displayed);
-    const recentSuccess = item.successThreshold === null ? null : observedSuccess(samples.filter(sample => sample.at >= since));
-    const latency = withLatency ? this.cachedRows(this.latencies, job.id, now,
-      !inactive && item.latencyThreshold !== null ? HEALTH_TTL : HISTORY_TTL, () => this.latencySamples(job.id, since)) : [];
-    const latencyValues = latency.map(sample => sample.duration).sort((a, b) => a - b);
-    const metric = latencyValues.length ? latencyValues[Math.ceil(latencyValues.length * item.latencyPercentile / 100) - 1] : null;
-    const bars = days ? Array.from({ length: days }, (_, index) => {
-      const day = Math.floor(now / DAY) * DAY - (days - index - 1) * DAY;
-      return { day, total: 0, success: 0 };
-    }) : [];
-    for (const sample of displayed) {
-      const bucket = bars[Math.floor(sample.at / DAY) - bars[0].day / DAY];
-      if (bucket) { bucket.total++; if (sample.state === 'success') bucket.success++; }
+    let metric: number | null = null;
+    if (withLatency) {
+      const since = Math.max(now - 7 * DAY, now - retention * DAY);
+      const ttl = !inactive && item.latencyThreshold !== null ? HEALTH_TTL : HISTORY_TTL;
+      const latency = this.cachedRows(this.latencies, `${job.id}:${job.execution_revision}:${retention}`, now, ttl,
+        () => this.latencySamples(job.id, job.execution_revision, since, now));
+      const values = latency.map(sample => sample.duration).sort((a, b) => a - b);
+      metric = values.length ? values[Math.ceil(values.length * item.latencyPercentile / 100) - 1] : null;
+      if (showLatency) report.latency = metric;
     }
-    const report: Evidence = { ...empty, uptime: days ? uptime : null, latency: showLatency ? metric : null, bars };
     if (inactive) return { ...report, state: inactiveReport.state, reason: inactiveReport.reason };
-    let current = evidence.get(job.id);
+    const key = `${job.id}:${job.execution_revision}`;
+    let current = evidence.get(key);
     if (!current) {
-      // A history sample loaded by this projection already contains the latest checks.
-      const cached = this.samples.get(job.id);
-      const scheduled = cached?.at === now
-        ? cached.rows.slice(0, 20).filter(sample => sample.at >= since)
-        : this.scheduledSamples(job.id, since, 20);
+      const since = now - retention * DAY;
+      const scheduled = this.scheduledSamples(job.id, job.execution_revision, since, now, 20);
       const manual = scheduled.length ? this.db.rows<Sample>(`SELECT finished AS at, state FROM runs
-        WHERE job_id = ? AND revision = ? AND source = 'manual' AND finished >= ?
-          AND state IN ('success', 'failure')
-        ORDER BY finished DESC LIMIT 20`, job.id, job.execution_revision, since) : [];
+        WHERE job_id = ? AND revision = ? AND source = 'manual' AND finished >= ? AND finished <= ?
+          AND state IN ('success', 'failure', 'interrupted')
+        ORDER BY finished DESC, id DESC LIMIT 20`, job.id, job.execution_revision, since, now) : [];
       current = { scheduled, manual };
-      evidence.set(job.id, current);
+      evidence.set(key, current);
     }
-    if (item.staleMinutes != null && (!current.scheduled[0] || now - current.scheduled[0].at > item.staleMinutes * 60_000) ||
-        job.next !== null && now - job.next > 15 * 60_000) return { ...report, reason: 'Scheduled results are stale' };
-    if (!current.scheduled.length) return { ...report, reason: 'No recent scheduled results' };
+    const latest = current.scheduled[0];
+    if (!latest) return { ...report, reason: 'No recent scheduled results' };
+    if (item.staleMinutes !== null) {
+      if (now - latest.at > item.staleMinutes * 60_000) return { ...report, reason: 'Scheduled results are stale' };
+    } else if (job.next !== null && now - job.next > 15 * 60_000) {
+      return { ...report, reason: 'Scheduled results are stale' };
+    }
     const checks = current.manual.length ? [...current.scheduled, ...current.manual].sort((a, b) => b.at - a.at) : current.scheduled;
-    const firstSuccess = checks.findIndex(sample => sample.state === 'success');
-    if (checks[0].state === 'failure') return { ...report, state: (firstSuccess < 0 ? checks.length : firstSuccess) >= item.failureThreshold ? 'Major Outage' : 'Degraded Performance' };
-    const firstFailure = checks.findIndex(sample => sample.state === 'failure');
-    if (firstFailure > 0 && firstFailure < item.recoveryThreshold) return { ...report, state: 'Degraded Performance', reason: 'Awaiting recovery checks' };
-    if (item.successThreshold !== null && recentSuccess !== null && recentSuccess < item.successThreshold) return { ...report, state: 'Degraded Performance', reason: 'Success rate below threshold' };
-    if (item.latencyThreshold !== null && metric !== null && metric > item.latencyThreshold) return { ...report, state: 'Degraded Performance', reason: 'Latency above threshold' };
+    if (checks[0].state === 'interrupted') return { ...report, state: 'Unknown', reason: 'Latest check was interrupted' };
+    if (checks[0].state === 'failure') {
+      let streak = 0;
+      while (streak < checks.length && checks[streak].state === 'failure') streak++;
+      return { ...report, state: streak >= item.failureThreshold ? 'Major Outage' : 'Degraded Performance' };
+    }
+    let successes = 0;
+    while (successes < checks.length && checks[successes].state === 'success') successes++;
+    if (checks.some(sample => sample.state === 'failure') && successes < item.recoveryThreshold) {
+      return { ...report, state: 'Degraded Performance', reason: 'Awaiting recovery checks' };
+    }
+    if (item.successThreshold !== null) {
+      const recentSuccess = this.successRate(job.id, job.execution_revision, now, retention);
+      if (recentSuccess !== null && recentSuccess < item.successThreshold) {
+        return { ...report, state: 'Degraded Performance', reason: 'Success rate below threshold' };
+      }
+    }
+    if (item.latencyThreshold !== null && metric !== null && metric > item.latencyThreshold) {
+      return { ...report, state: 'Degraded Performance', reason: 'Latency above threshold' };
+    }
     return { ...report, state: 'Operational' };
   }
 
   private publishedPage(slug: string) {
     const row = this.db.one<PageRow>('SELECT * FROM status_pages WHERE slug = ?', slug);
     if (!row) return null;
-    const config = JSON.parse(row.config) as PageConfig;
+    const config = parseConfig(row.config);
     return config.published ? { row, config } : null;
   }
 
@@ -334,9 +574,13 @@ export class StatusPages {
     const { row, config } = published;
     const { health, publicIncidents, visible, windows, publicLabels } = this.projection(row, config, now, 'public');
     const components = visible.map(({ item, report }) => ({ ...report, label: item.label, group: item.group, description: item.description }));
-    const incidents = publicIncidents.map(({ title, description, severity, state, startedAt, resolvedAt, updates, componentIds }) =>
+    const incidents = publicIncidents.map(({ title, description, severity, state, startedAt, resolvedAt, updates, componentIds, componentLabels }) =>
       ({ title, description, severity, state, startedAt, resolvedAt, updates,
-        components: componentIds.flatMap(id => publicLabels.has(id) ? [publicLabels.get(id)!] : []) }));
+        components: componentIds.flatMap(id => {
+          if (!publicLabels.has(id)) return [];
+          const label = componentLabels?.[id] ?? publicLabels.get(id);
+          return label ? [label] : [];
+        }) }));
     const maintenance = windows.flatMap(window => {
       const labels = visible.filter(({ item }) => window.subjects.includes(item.sourceId)).map(({ item }) => item.label);
       return labels.length ? [{ starts: window.starts, ends: window.ends, components: labels }] : [];

@@ -93,6 +93,10 @@ const migrations = [
   'ALTER TABLE runs ADD COLUMN reason TEXT',
   `ALTER TABLE runs ADD COLUMN attempts INTEGER;
    ALTER TABLE runs ADD COLUMN readiness TEXT`,
+  `CREATE TABLE IF NOT EXISTS status_incident_archive (
+     id TEXT PRIMARY KEY, page_id TEXT NOT NULL, started INTEGER NOT NULL,
+     resolved INTEGER, archived_at INTEGER NOT NULL, config TEXT NOT NULL);
+   CREATE INDEX IF NOT EXISTS status_incident_archive_page ON status_incident_archive(page_id, started DESC);`,
 ];
 export type JobRow = {
   id: string; name: string; config: string; method: string; origin: string; has_auth: number;

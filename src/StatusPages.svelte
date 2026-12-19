@@ -17,6 +17,7 @@
   let listing = $derived(!id && !creating);
   let pages = $state<StatusPageSummary[]>([]);
   let page = $state<ManagedStatusPage>();
+  let incidentNext = $state<string | null>(null);
   let settings = $state<StatusPageSettings>({
     title: '', slug: '', description: '', logo: '', theme: 'system', layout: 'expanded', published: false, historyDays: 7, showLatency: false, timezone: ''
   });
@@ -52,6 +53,7 @@
       else if (listing) pages = await api<StatusPageSummary[]>('status-pages', 'GET', undefined, signal);
       else {
         page = await api<ManagedStatusPage>(resource(id), 'GET', undefined, signal);
+        incidentNext = page.incidentNext ?? null;
         takeSettings(page);
         if (!editing) [jobs, heartbeats] = await Promise.all([
           api<Job[]>('jobs', 'GET', undefined, signal),
@@ -77,7 +79,14 @@
   }
   async function savePage(overrides: Partial<ManagedStatusPage>) {
     if (!page) return;
-    page = await api<ManagedStatusPage>(resource(page.id), 'PUT', { ...page, ...overrides });
+    const next = { ...page, ...overrides };
+    page = await api<ManagedStatusPage>(resource(page.id), 'PUT', {
+      title: next.title, slug: next.slug, description: next.description, logo: next.logo,
+      theme: next.theme, layout: next.layout, published: next.published, historyDays: next.historyDays,
+      showLatency: next.showLatency, timezone: next.timezone, groups: next.groups, components: next.components,
+      revision: page.revision,
+    });
+    incidentNext = page.incidentNext ?? null;
   }
   function submitSettings(event: SubmitEvent) {
     event.preventDefault();
@@ -124,13 +133,15 @@
     if (!component) return;
     const selected = (event.currentTarget as HTMLSelectElement).value;
     const source = sources.find(item => item.type + ':' + item.id === selected);
-    if (source) component = { ...component, sourceType: source.type, sourceId: source.id, label: component.label || source.name };
+    if (source) component = { ...component, sourceType: source.type, sourceId: source.id };
     else component = { ...component, sourceId: '' };
   }
   function saveComponent(event: SubmitEvent) {
     event.preventDefault();
     const draft = component;
     if (!page || !draft?.sourceId) return;
+    if (!draft.label.trim()) { error = 'Enter a public display label'; return; }
+    draft.label = draft.label.trim();
     const next = page.components.some(item => item.id === draft.id)
       ? page.components.map(item => item.id === draft.id ? draft : item) : [...page.components, draft];
     void change(async () => { await savePage({ components: next }); component = undefined; }, 'Component saved.');
@@ -162,13 +173,22 @@
   }
   function startIncident(item?: StatusIncident) {
     component = undefined;
-    incident = item ? { ...item, componentIds: [...item.componentIds] } : {
+    incident = item ? { ...item, componentIds: [...item.componentIds], componentLabels: { ...(item.componentLabels ?? {}) } } : {
       id: '', title: '', description: '', componentIds: [], severity: 'minor', state: 'investigating',
       startedAt: Date.now(), resolvedAt: null, updates: [],
     };
     incidentMessage = '';
     incidentStart = localTime(incident.startedAt, page?.timezone ?? timezone);
   }
+  let incidentComponentOptions = $derived.by(() => {
+    if (!page || !incident) return [];
+    const options = page.components.map(item => ({ id: item.id, label: item.label, removed: false }));
+    for (const id of incident.componentIds) {
+      if (options.some(item => item.id === id)) continue;
+      options.push({ id, label: incident.componentLabels?.[id] ?? 'Removed component', removed: true });
+    }
+    return options;
+  });
   function submitIncident(event: SubmitEvent) {
     event.preventDefault();
     const draft = incident;
@@ -178,8 +198,20 @@
       page = await api<ManagedStatusPage>(path, draft.id ? 'PUT' : 'POST', {
         ...draft, startedAt: parseLocal(incidentStart, page?.timezone ?? timezone) ?? undefined, message: incidentMessage,
       });
+      incidentNext = page.incidentNext ?? null;
       incident = undefined;
     }, 'Incident saved.');
+  }
+  async function loadMoreIncidents() {
+    if (!page || !incidentNext || pending) return;
+    pending = true; error = '';
+    try {
+      const result = await api<{ rows: StatusIncident[]; next: string | null }>(
+        resource(page.id) + '/incidents?cursor=' + encodeURIComponent(incidentNext));
+      page = { ...page, incidents: [...page.incidents, ...result.rows] };
+      incidentNext = result.next;
+    } catch (cause) { error = message(cause); }
+    finally { pending = false; }
   }
 </script>
 
@@ -267,7 +299,7 @@
             <option value={item.type + ':' + item.id}>{item.name} ({item.type === 'job' ? 'Job' : 'Heartbeat'})</option>
           {/each}
         </select></label>
-        <label>Public display name<input required maxlength="100" bind:value={component.label}/></label>
+        <label>Public display name<input required maxlength="100" pattern=".*\S.*" title="Enter a public display label" bind:value={component.label}/><small class="help">Shown publicly. Source names are never reused automatically.</small></label>
         <label>Public description<textarea rows="2" maxlength="500" bind:value={component.description}></textarea></label>
         <label>Group<select bind:value={component.group}><option value="">Ungrouped</option>{#each page.groups as item (item)}<option value={item}>{item}</option>{/each}</select></label>
         <label class="check"><input type="checkbox" bind:checked={component.visible}/> Show on public page</label>
@@ -279,7 +311,7 @@
               <label>Minimum success rate (%)<input type="number" min="1" max="100" bind:value={component.successThreshold}/></label>
               <label>Latency threshold (ms)<input type="number" min="1" max="30000" bind:value={component.latencyThreshold}/></label>
               <label>Latency percentile<select bind:value={component.latencyPercentile}><option value={90}>p90</option><option value={95}>p95</option></select></label>
-              <label>Stale after (minutes)<input type="number" min="1" max="43200" bind:value={component.staleMinutes}/></label>
+              <label>Stale after (minutes)<input type="number" min="1" max="43200" bind:value={component.staleMinutes}/><small class="help">Bounded by the workspace retention window.</small></label>
             </div>
           </fieldset>
         {/if}
@@ -296,6 +328,7 @@
       <li><div><strong>{item.title}</strong><small>{item.severity} · {item.state} · {when(item.startedAt, page.timezone)}</small></div>
         <button type="button" disabled={pending} onclick={() => startIncident(item)}>Update incident</button></li>
     {/each}</ul>
+    {#if incidentNext}<button type="button" disabled={pending} onclick={loadMoreIncidents}>Load older incidents</button>{/if}
     <button type="button" disabled={pending} onclick={() => startIncident()}>Add incident</button>
     {#if incident}
       <form class="stack" aria-label="Incident settings" onsubmit={submitIncident}>
@@ -304,11 +337,11 @@
         <div class="fields">
           <label>Severity<select bind:value={incident.severity}>{#each incidentSeverities as item (item)}<option value={item}>{item}</option>{/each}</select></label>
           <label>State<select bind:value={incident.state}>{#each incidentStates as item (item)}<option value={item}>{item}</option>{/each}</select></label>
-          <label>Started ({page.timezone})<input type="datetime-local" required bind:value={incidentStart}/></label>
+          <label>Started ({page.timezone})<input type="datetime-local" step="1" required bind:value={incidentStart}/></label>
         </div>
         <fieldset class="operation-choices"><legend>Affected components</legend>
           <p class="help">Leave empty for a page-wide incident.</p>
-          {#each page.components as item (item.id)}<label class="check"><input type="checkbox" value={item.id} bind:group={incident.componentIds}/> {item.label}</label>{/each}
+          {#each incidentComponentOptions as item (item.id)}<label class="check"><input type="checkbox" value={item.id} bind:group={incident.componentIds}/> {item.label}{item.removed ? ' (removed)' : ''}</label>{/each}
         </fieldset>
         <label>Public update<textarea rows="2" maxlength="1000" bind:value={incidentMessage}></textarea></label>
         <div class="actions"><button class="primary" disabled={pending}>Save incident</button><button type="button" onclick={() => incident = undefined}>Cancel</button></div>

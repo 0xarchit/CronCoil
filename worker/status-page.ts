@@ -16,9 +16,11 @@ export function renderStatus(page: PublicStatusView) {
     ${item.description ? '<p>' + text(item.description) + '</p>' : ''}${item.reason ? '<p>' + text(item.reason) + '</p>' : ''}
     ${item.bars.length ? `<div class="bars" aria-label="Recorded check results by UTC day">${item.bars.map(bar => {
       const day = new Date(bar.day).toISOString().slice(0, 10);
-      const summary = bar.total ? bar.success + ' of ' + bar.total + ' checks passed' : 'No recorded checks';
-      return `<span class="bar ${!bar.total ? 'neutral' : bar.success === bar.total ? 'good' : bar.success ? 'warn' : 'bad'}" title="${day}: ${summary}" role="img" aria-label="${day}: ${summary}"></span>`;
-    }).join('')}</div><p>${item.uptime === null ? 'No recorded checks' : item.uptime.toFixed(2) + '% of sampled checks passed'}</p>` : ''}
+      const interrupted = bar.interrupted ?? 0;
+      const summary = bar.total ? bar.success + ' of ' + bar.total + ' completed checks passed' + (interrupted ? '; ' + interrupted + ' interrupted' : '')
+        : interrupted ? 'No completed checks; ' + interrupted + ' interrupted' : 'No recorded checks';
+      return `<span class="bar ${bar.total ? bar.success === bar.total ? 'good' : bar.success ? 'warn' : 'bad' : 'neutral'}" title="${day}: ${summary}" role="img" aria-label="${day}: ${summary}"></span>`;
+    }).join('')}</div><p>${item.uptime === null ? (item.interrupted ? 'No completed checks recorded; ' + item.interrupted + ' interrupted check' + (item.interrupted === 1 ? '' : 's') : 'No recorded checks') : item.uptime.toFixed(2) + '% of sampled checks passed'}</p><p class="coverage">${item.completed ?? 0} completed check${(item.completed ?? 0) === 1 ? '' : 's'}${item.interrupted ? ' and ' + item.interrupted + ' interrupted check' + (item.interrupted === 1 ? '' : 's') : ''} in the ${item.windowDays ?? item.bars.length}-day window</p>` : ''}
     ${item.latency === null ? '' : `<p>Latency percentile ${item.latency} ms</p>`}</article>`).join('')}</section>`).join('');
   const incidents = (items: PublicStatusView['incidents']) => items.map(item => `<article>
     <div class="row"><h3>${text(item.title)}</h3><span>${text(item.state)}</span></div>

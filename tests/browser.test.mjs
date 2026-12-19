@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { access } from 'node:fs/promises';
+import { access, mkdtemp } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { test } from 'node:test';
 import { chromium } from 'playwright-core';
-import { bundleWorker, eventually, owner, putSettings, receiver, runtime, sessionClient } from './runtime.mjs';
+import { bundleWorker, eventually, openDatabase, owner, putSettings, receiver, runtime, sessionClient } from './runtime.mjs';
 
 const executablePath = process.env.CRONCOIL_CHROME;
 
@@ -593,3 +594,77 @@ test('request mode defaults, destination confirmation, and stale cached editors 
   assert.equal((await api('jobs/' + keptJob.id)).result.request.hasAuth, true, 'Confirmed destination changes keep saved fields');
   assert.deepEqual(errors, []);
 });
+
+test('status page edits omit incident history and incident forms accept second-precision times',
+  { skip: !executablePath, timeout: 60_000 }, async t => {
+    await bundleWorker();
+    const persist = await mkdtemp(resolve('.wrangler', 'status-editor-'));
+    let mf = await runtime({ persist, onFetch: () => new Response(null, { status: 204 }) });
+    t.after(() => mf?.dispose());
+    let api = sessionClient(mf);
+    await api('login', 'POST', { token: owner });
+    assert.equal((await putSettings(api, { ...(await api('settings')).result, allowlist: [receiver] })).status, 200);
+    const { result: job } = await api('jobs', 'POST', {
+      name: 'Status editor source', schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 5 } },
+      request: { url: 'https://' + receiver + '/editor' },
+    });
+    const { result: managed } = await api('status-pages', 'POST', {
+      title: 'Long history', slug: 'long-history', published: true,
+      components: [{ sourceType: 'job', sourceId: job.id, label: 'Public editor source' }],
+    });
+    await mf.dispose();
+    mf = undefined;
+    const db = await openDatabase(persist);
+    const now = Date.now();
+    try {
+      const insert = db.prepare('INSERT INTO status_incidents (id, page_id, started, resolved, config) VALUES (?, ?, ?, NULL, ?)');
+      db.exec('BEGIN');
+      for (let index = 0; index < 60; index++) {
+        const id = crypto.randomUUID();
+        const started = now - index * 1_000;
+        insert.run(id, managed.id, started, JSON.stringify({
+          id, title: 'Long history incident ' + index, description: 'Detail '.repeat(250),
+          severity: 'minor', state: 'investigating', componentIds: [managed.components[0].id],
+          startedAt: started, resolvedAt: null, revision: 1, updates: [],
+        }));
+      }
+      db.exec('COMMIT');
+    } finally { db.close(); }
+    mf = await runtime({ persist, onFetch: () => new Response(null, { status: 204 }) });
+    const browser = await chromium.launch({ executablePath, headless: true });
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+    const writes = [];
+    page.on('request', request => {
+      const url = new URL(request.url());
+      if (request.method() === 'PUT' && url.pathname === '/api/v1/status-pages/' + managed.id) writes.push(request.postDataJSON());
+    });
+    await page.goto((await mf.ready).origin);
+    await page.getByLabel('Owner token', { exact: true }).fill(owner);
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    await page.getByRole('link', { name: 'Status Pages', exact: true }).click();
+    await page.getByRole('link', { name: 'Long history', exact: true }).click();
+    await page.getByRole('heading', { name: 'Long history', exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Unpublish', exact: true }).click();
+    await page.locator('.confirmation-submit').click();
+    await page.getByText('Page unpublished.').waitFor();
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].published, false);
+    assert.equal('incidents' in writes[0], false);
+    assert.equal('componentHealth' in writes[0], false);
+    assert.equal('incidentNext' in writes[0], false);
+    assert.ok(Array.isArray(writes[0].components));
+    await page.getByRole('button', { name: 'Publish', exact: true }).click();
+    await page.getByText('Page published.').waitFor();
+    await page.clock.install({ time: new Date('2026-12-20T10:20:30.000Z') });
+    await page.getByRole('button', { name: 'Add incident' }).click();
+    const started = page.getByLabel(/^Started/);
+    assert.equal(await started.getAttribute('step'), '1');
+    assert.equal(await started.evaluate(input => input.validity.valid), true);
+    await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await page.getByRole('button', { name: 'Add component' }).click();
+    const form = page.getByRole('form', { name: 'Component settings' });
+    await form.getByRole('combobox', { name: 'Source', exact: true }).selectOption('job:' + job.id);
+    assert.equal(await form.getByLabel('Public display name').inputValue(), '');
+    await form.getByRole('button', { name: 'Cancel' }).click();
+  });

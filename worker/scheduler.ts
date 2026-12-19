@@ -178,6 +178,7 @@ export class Scheduler extends DurableObject<Env> {
           id, config.name, JSON.stringify(config), request!.method, new URL(request!.url).origin,
           Number(request!.auth.type !== 'none'), Number(config.enabled), next);
       }
+      if (executionChanged) this.statusPages.invalidateHistory();
       if (payload) this.db.write('INSERT INTO requests VALUES (?, ?) ON CONFLICT(job_id) DO UPDATE SET encrypted = excluded.encrypted', id, payload);
       if (this.db.get('hostname', '') !== own) this.db.set('hostname', own);
     });
@@ -200,6 +201,7 @@ export class Scheduler extends DurableObject<Env> {
         this.db.write('UPDATE jobs SET deleted = 1, enabled = 0, next = NULL, revision = revision + 1, execution_revision = execution_revision + 1 WHERE id = ?', id);
         this.db.write('DELETE FROM requests WHERE job_id = ?', id);
         this.db.invalidateCleanup();
+        this.statusPages.invalidateHistory();
       } else {
         const config = this.db.config(old);
         config.enabled = action === 'resume';
@@ -214,6 +216,7 @@ export class Scheduler extends DurableObject<Env> {
         this.queue.cancelUnstarted(id, now);
         this.db.write('UPDATE jobs SET config = ?, enabled = ?, next = ?, revision = revision + 1, execution_revision = execution_revision + 1 WHERE id = ?',
           JSON.stringify(config), Number(config.enabled), next, id);
+        this.statusPages.invalidateHistory();
       }
     });
     return action === 'delete' ? json({ ok: true }) : json(this.view(this.required(id), now), action === 'duplicate' ? 201 : 200);
@@ -345,6 +348,10 @@ export class Scheduler extends DurableObject<Env> {
         return json(this.statusPages.detail(pageId, now), id ? 200 : 201, { 'x-croncoil-purge-status': slugs.join(',') });
       }
       if (id && !action && method === 'GET') return json(this.statusPages.detail(id, now));
+      if (id && action === 'incidents' && method === 'GET') {
+        return json(this.statusPages.incidentPage(id, url.searchParams.get('cursor') ?? undefined, 50,
+          url.searchParams.get('archived') === '1'));
+      }
       if (id && !action && method === 'DELETE') {
         const slug = this.db.storage.transactionSync(() => this.statusPages.remove(id));
         return json({ ok: true }, 200, { 'x-croncoil-purge-status': slug });

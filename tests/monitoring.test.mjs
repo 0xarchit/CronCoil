@@ -3,7 +3,7 @@ import { mkdtemp, readdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { before, test } from 'node:test';
-import { bundleWorker, eventually, owner, receiver, runtime, sessionClient, putSettings } from './runtime.mjs';
+import { bundleWorker, eventually, openDatabase, owner, receiver, runtime, sessionClient, putSettings } from './runtime.mjs';
 
 before(bundleWorker);
 const origin = 'https://croncoil.example.com';
@@ -363,4 +363,291 @@ test('migrating a singleton status page preserves its public URL and resolves le
   assert.match(markup, /Public check/);
   assert.match(markup, /100\.00% of sampled checks passed/);
   assert.doesNotMatch(markup, /Private legacy job|Private alias/);
+});
+
+test('status page incidents enforce public labels, revisions, ordering, and orphan resolution', async t => {
+  const mf = await runtime({ onFetch: () => new Response(null, { status: 204 }) });
+  t.after(() => mf.dispose());
+  const api = await login(mf);
+  const { result: preferences } = await api('settings');
+  assert.equal((await putSettings(api, { ...preferences, allowlist: [receiver] })).status, 200);
+  const createJob = async name => (await api('jobs', 'POST', {
+    name, schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 5 } },
+    request: { url: 'https://' + receiver + '/' + encodeURIComponent(name) },
+  })).result;
+  const checkout = await createJob('Checkout internal');
+  const apiJob = await createJob('API internal');
+  const blank = await api('status-pages', 'POST', {
+    title: 'Blank label', components: [{ sourceType: 'job', sourceId: checkout.id, label: '   ' }],
+  });
+  assert.equal(blank.status, 400);
+  const missing = await api('status-pages', 'POST', {
+    title: 'Missing label', components: [{ sourceType: 'job', sourceId: checkout.id }],
+  });
+  assert.equal(missing.status, 400);
+  const created = await api('status-pages', 'POST', {
+    title: 'Public service', slug: 'public-service', published: true,
+    components: [
+      { sourceType: 'job', sourceId: checkout.id, label: 'Public checkout' },
+      { sourceType: 'job', sourceId: apiJob.id, label: 'Public API' },
+    ],
+  });
+  assert.equal(created.status, 201);
+  const page = created.result;
+  assert.equal(page.components[0].label, 'Public checkout');
+  assert.ok(!JSON.stringify(page.components).includes('Checkout internal'));
+  const spaces = await api('status-pages/' + page.id, 'PUT', {
+    ...page, components: [{ ...page.components[0], label: '  ' }, page.components[1]],
+  });
+  assert.equal(spaces.status, 400);
+  const preserved = await api('status-pages/' + page.id, 'PUT', { ...page, title: 'Public service updated' });
+  assert.equal(preserved.status, 200);
+  assert.equal(preserved.result.components[0].label, 'Public checkout');
+  const pagePath = 'status-pages/' + page.id;
+  const incidentUrl = pagePath + '/incidents';
+  const createdIncident = await api(incidentUrl, 'POST', {
+    title: 'Checkout outage', description: 'Investigating checkout', severity: 'major',
+    componentIds: [page.components[0].id], startedAt: Date.now() - 10_000, message: 'Investigating',
+  });
+  assert.equal(createdIncident.status, 201);
+  const initial = createdIncident.result.incidents.find(item => item.title === 'Checkout outage');
+  assert.equal(initial.revision, 1);
+  assert.equal(initial.componentLabels[page.components[0].id], 'Public checkout');
+  const resolved = await api(incidentUrl, 'PUT', { ...initial, state: 'resolved', message: 'Recovered' });
+  assert.equal(resolved.status, 200);
+  const resolvedIncident = resolved.result.incidents.find(item => item.id === initial.id);
+  assert.equal(resolvedIncident.state, 'resolved');
+  assert.equal(resolvedIncident.revision, 2);
+  const stale = await api(incidentUrl, 'PUT', { ...initial, state: 'investigating', message: 'Stale reopen' });
+  assert.equal(stale.status, 409);
+  const afterStale = (await api(pagePath)).result.incidents.find(item => item.id === initial.id);
+  assert.equal(afterStale.state, 'resolved');
+  assert.equal(afterStale.revision, 2);
+  await new Promise(resolve => setTimeout(resolve, 5));
+  const ordering = await api(incidentUrl, 'PUT', { ...resolvedIncident, startedAt: resolvedIncident.resolvedAt + 1 });
+  assert.equal(ordering.status, 400);
+  const orphanCreated = await api(incidentUrl, 'POST', {
+    title: 'API outage', description: 'API unavailable', severity: 'critical',
+    componentIds: [page.components[1].id], message: 'Down',
+  });
+  assert.equal(orphanCreated.status, 201);
+  const orphan = orphanCreated.result.incidents.find(item => item.title === 'API outage');
+  const current = (await api(pagePath)).result;
+  const removed = await api(pagePath, 'PUT', {
+    ...current, components: current.components.filter(item => item.id !== page.components[1].id),
+  });
+  assert.equal(removed.status, 200);
+  const orphanView = removed.result.incidents.find(item => item.id === orphan.id);
+  assert.equal(orphanView.componentLabels[page.components[1].id], 'Public API');
+  const badComponent = await api(incidentUrl, 'PUT', {
+    ...orphanView, state: 'resolved', componentIds: [crypto.randomUUID()],
+  });
+  assert.equal(badComponent.status, 400);
+  const resolveOrphan = await api(incidentUrl, 'PUT', { ...orphanView, state: 'resolved', message: 'Restored' });
+  assert.equal(resolveOrphan.status, 200);
+  assert.equal(resolveOrphan.result.incidents.find(item => item.id === orphan.id).state, 'resolved');
+  const markup = await (await mf.dispatchFetch(origin + '/status/public-service')).text();
+  assert.match(markup, /API outage/);
+  assert.match(markup, /Public API/);
+  assert.doesNotMatch(markup, /API internal|Checkout internal/);
+});
+
+test('all open incidents drive public health and remain reachable beyond fifty entries', async t => {
+  const mf = await runtime({ onFetch: () => new Response(null, { status: 204 }) });
+  t.after(() => mf.dispose());
+  const api = await login(mf);
+  const { result: preferences } = await api('settings');
+  assert.equal((await putSettings(api, { ...preferences, allowlist: [receiver] })).status, 200);
+  const { result: job } = await api('jobs', 'POST', {
+    name: 'Public source', schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 5 } },
+    request: { url: 'https://' + receiver + '/source' },
+  });
+  const page = (await api('status-pages', 'POST', {
+    title: 'Many incidents', slug: 'many-incidents', published: true,
+    components: [{ sourceType: 'job', sourceId: job.id, label: 'Service' }],
+  })).result;
+  const incidentUrl = 'status-pages/' + page.id + '/incidents';
+  const now = Date.now();
+  const critical = await api(incidentUrl, 'POST', {
+    title: 'Critical older outage', severity: 'critical', componentIds: [], startedAt: now - 100_000, message: 'Critical',
+  });
+  assert.equal(critical.status, 201);
+  for (let index = 0; index < 50; index++) {
+    const attempt = await api(incidentUrl, 'POST', {
+      title: 'Minor later incident ' + index, severity: 'minor', componentIds: [],
+      startedAt: now - 90_000 + index * 100, message: 'Minor',
+    });
+    assert.equal(attempt.status, 201);
+  }
+  const detail = (await api('status-pages/' + page.id)).result;
+  assert.equal(detail.incidents.filter(item => item.state !== 'resolved').length, 51);
+  assert.equal(detail.health, 'Major Outage');
+  assert.ok(detail.incidents.some(item => item.title === 'Critical older outage'));
+  const markup = await (await mf.dispatchFetch(origin + '/status/many-incidents')).text();
+  assert.match(markup, /Critical older outage/);
+  assert.match(markup, /Major Outage/);
+});
+
+test('resolved incident history archives at capacity, paginates, and page unpublish uses config only', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'status-archive-'));
+  let mf = await runtime({ persist });
+  t.after(() => mf?.dispose());
+  let api = await login(mf);
+  const { result: preferences } = await api('settings');
+  assert.equal((await putSettings(api, { ...preferences, allowlist: [receiver] })).status, 200);
+  const { result: job } = await api('jobs', 'POST', {
+    name: 'Archive source', schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 5 } },
+    request: { url: 'https://' + receiver + '/archive' },
+  });
+  const page = (await api('status-pages', 'POST', {
+    title: 'Archive page', slug: 'archive-page', published: true,
+    components: [{ sourceType: 'job', sourceId: job.id, label: 'Archive service' }],
+  })).result;
+  await mf.dispose();
+  mf = undefined;
+  const db = await openDatabase(persist);
+  const componentId = page.components[0].id;
+  const now = Date.now();
+  try {
+    const insert = db.prepare('INSERT INTO status_incidents (id, page_id, started, resolved, config) VALUES (?, ?, ?, ?, ?)');
+    db.exec('BEGIN');
+    for (let index = 0; index < 200; index++) {
+      const started = now - 2_000_000 + index * 1_000;
+      const resolved = started + 500;
+      const id = crypto.randomUUID();
+      insert.run(id, page.id, started, resolved, JSON.stringify({
+        id, title: 'Historical incident ' + index, description: 'Detail '.repeat(250), severity: 'minor',
+        state: 'resolved', componentIds: [componentId], startedAt: started, resolvedAt: resolved, message: 'Recovered',
+        revision: 1, updates: Array.from({ length: 4 }, (_, updateIndex) => ({
+          at: started + updateIndex, state: 'resolved', message: 'Update ' + updateIndex + ' ' + 'x'.repeat(800),
+        })),
+      }));
+    }
+    db.exec('COMMIT');
+  } finally { db.close(); }
+  mf = await runtime({ persist, onFetch: () => new Response(null, { status: 204 }) });
+  api = await login(mf);
+  const pagePath = 'status-pages/' + page.id;
+  const detail = (await api(pagePath)).result;
+  assert.equal(detail.incidents.length, 50);
+  assert.ok(detail.incidentNext);
+  const nextPage = await api(pagePath + '/incidents?cursor=' + encodeURIComponent(detail.incidentNext));
+  assert.equal(nextPage.status, 200);
+  assert.equal(nextPage.result.rows.length, 50);
+  assert.ok(nextPage.result.next);
+  const unpublish = await api(pagePath, 'PUT', {
+    title: detail.title, slug: detail.slug, description: detail.description, logo: detail.logo,
+    theme: detail.theme, layout: detail.layout, published: false, historyDays: detail.historyDays,
+    showLatency: detail.showLatency, timezone: detail.timezone, groups: detail.groups,
+    components: detail.components, revision: detail.revision,
+  });
+  assert.equal(unpublish.status, 200);
+  assert.equal(unpublish.result.published, false);
+  assert.equal((await mf.dispatchFetch(origin + '/status/archive-page')).status, 404);
+  const created = await api(pagePath + '/incidents', 'POST', {
+    title: 'Created after archival', description: 'New active incident', severity: 'major', message: 'Opened',
+  });
+  assert.equal(created.status, 201);
+  assert.ok(created.result.incidents.some(item => item.title === 'Created after archival'));
+  const archived = await api(pagePath + '/incidents?archived=1');
+  assert.equal(archived.status, 200);
+  assert.equal(archived.result.rows.length, 1);
+  assert.equal(archived.result.rows[0].title, 'Historical incident 0');
+});
+
+test('public health follows execution identity, interruptions, period aggregation, and retention limits', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'status-evidence-'));
+  let mf = await runtime({ persist, onFetch: () => new Response(null, { status: 204 }) });
+  t.after(() => mf?.dispose());
+  let api = await login(mf);
+  const { result: preferences } = await api('settings');
+  assert.equal((await putSettings(api, { ...preferences, allowlist: [receiver] })).status, 200);
+  async function fixture(name, path, component = {}) {
+    const jobResponse = await api('jobs', 'POST', {
+      name,
+      schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: path === 'fortnight' ? 20160 : 5 } },
+      request: { url: 'https://' + receiver + '/' + path },
+    });
+    assert.equal(jobResponse.status, 201);
+    const job = jobResponse.result;
+    const pageResponse = await api('status-pages', 'POST', {
+      title: name + ' page', slug: path + '-page', published: true, historyDays: 7,
+      components: [{ sourceType: 'job', sourceId: job.id, label: name + ' public', ...component }],
+    });
+    assert.equal(pageResponse.status, 201);
+    const page = pageResponse.result;
+    assert.equal(page.components.length, 1);
+    return { job, page, input: {
+      name, schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: path === 'fortnight' ? 20160 : 5 } },
+      request: { url: 'https://' + receiver + '/' + path },
+    } };
+  }
+  const retarget = await fixture('Retarget', 'retarget');
+  const interrupted = await fixture('Interrupted', 'interrupted');
+  const highFrequency = await fixture('High frequency', 'high-frequency', { successThreshold: 100 });
+  const fortnight = await fixture('Fortnight', 'fortnight', { staleMinutes: 20160 });
+  const explicitStale = await fixture('Explicit stale', 'explicit-stale', { staleMinutes: 60 });
+  await mf.dispose();
+  mf = undefined;
+  const db = await openDatabase(persist);
+  const now = Date.now();
+  try {
+    const insert = db.prepare(`INSERT INTO runs (id, job_id, job_name, revision, source, scheduled, state, finished, response_ms)
+      VALUES (?, ?, ?, ?, 'scheduled', ?, ?, ?, ?)`);
+    db.exec('BEGIN');
+    const add = (job, state, finished, scheduled = finished - 1_000) => insert.run(
+      crypto.randomUUID(), job.id, job.name, 1, scheduled, state, finished, Date.now() - finished);
+    add(retarget.job, 'success', now - 60_000);
+    add(interrupted.job, 'success', now - 20 * 60_000);
+    add(interrupted.job, 'interrupted', now - 5 * 60_000);
+    for (let index = 0; index < 600; index++) {
+      add(highFrequency.job, index === 0 ? 'failure' : 'success', now - (600 - index) * 60_000);
+    }
+    add(fortnight.job, 'success', now - 10 * 86400000);
+    add(explicitStale.job, 'failure', now - 20 * 60_000);
+    db.prepare('UPDATE jobs SET next = ?, last = ?, failures = ? WHERE id = ?')
+      .run(now - 30 * 60_000, 'failure', 1, explicitStale.job.id);
+    db.exec('COMMIT');
+  } finally { db.close(); }
+  mf = await runtime({ persist, onFetch: () => new Response(null, { status: 204 }) });
+  api = await login(mf);
+  const { result: settings } = await api('settings');
+  assert.equal((await putSettings(api, { ...settings, retention: 30 })).status, 200);
+  const pagePath = page => 'status-pages/' + page.id;
+  const healthOf = async page => (await api(pagePath(page))).result.componentHealth[page.components[0].id];
+  const markupOf = async page => (await mf.dispatchFetch(origin + '/status/' + page.slug)).text();
+
+  assert.equal(await healthOf(retarget.page), 'Operational');
+  assert.match(await markupOf(retarget.page), /Operational/);
+  const updated = await api('jobs/' + retarget.job.id, 'PUT', {
+    ...retarget.input, revision: retarget.job.revision,
+    request: { ...retarget.input.request, url: 'https://' + receiver + '/retargeted' },
+  });
+  assert.equal(updated.status, 200);
+  assert.equal(await healthOf(retarget.page), 'Unknown');
+  const retargetMarkup = await markupOf(retarget.page);
+  assert.match(retargetMarkup, /No recent scheduled results/);
+  assert.doesNotMatch(retargetMarkup, /Operational/);
+  const retained = (await api('jobs/' + retarget.job.id + '/runs')).result.rows;
+  assert.equal(retained.length, 1);
+  assert.equal(retained[0].state, 'success');
+
+  assert.equal(await healthOf(interrupted.page), 'Unknown');
+  const interruptedMarkup = await markupOf(interrupted.page);
+  assert.match(interruptedMarkup, /Latest check was interrupted/);
+  assert.match(interruptedMarkup, /1 completed check and 1 interrupted check in the 7-day window/);
+  assert.doesNotMatch(interruptedMarkup, /Operational/);
+
+  assert.equal(await healthOf(highFrequency.page), 'Degraded Performance');
+  const frequencyMarkup = await markupOf(highFrequency.page);
+  assert.match(frequencyMarkup, /99\.83% of sampled checks passed/);
+  assert.match(frequencyMarkup, /600 completed checks in the 7-day window/);
+  assert.match(frequencyMarkup, /Success rate below threshold/);
+
+  assert.equal(await healthOf(fortnight.page), 'Operational');
+  assert.equal((await putSettings(api, { ...(await api('settings')).result, retention: 5 })).status, 200);
+  assert.equal(await healthOf(fortnight.page), 'Unknown');
+  assert.match(await markupOf(fortnight.page), /No recent scheduled results/);
+
+  assert.equal(await healthOf(explicitStale.page), 'Degraded Performance');
 });

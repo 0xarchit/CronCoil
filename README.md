@@ -34,14 +34,14 @@ Status Pages can show results from several jobs and heartbeat monitors. Attachin
 - An **incident** opens after two failed monitor runs, once each run has finished retrying. Open **Operations** to acknowledge it. The next successful run resolves it.
 - **Maintenance** lets you choose the monitors and the window in your workspace timezone. Checks keep running and alerts are muted while the window is active.
 - **Heartbeat Monitors** tracks external tasks. Create a monitor, save its URL and token, and send an HTTP POST with a Bearer token after the external task succeeds. The monitor supports its own notification destinations, pause and resume, and recent heartbeat history.
-- **Status Pages** lets you create separate public pages for different services. Create a page, attach jobs or heartbeats as components, and choose public labels, display order, groups and health thresholds. Publish it when it is ready. The same source can appear on multiple pages.
-- **Public incidents** are written and updated from a status page’s management screen. Private Operations incidents stay in the dashboard.
+- **Status Pages** lets you create separate public pages for different services. Create a page, attach jobs or heartbeats as components, and choose explicit public labels, display order, groups and health thresholds. Publish it when it is ready. The same source can appear on multiple pages. Removing a component keeps its label on historical incidents, and resolved history is archived once the active incident store reaches capacity.
+- **Public incidents** are written and updated from a status page's management screen, with optimistic revisions so stale edits are rejected. Private Operations incidents stay in the dashboard.
 
 ### How public health is calculated
 
 Job components use recent scheduled checks for uptime, response time, and freshness. Once scheduled monitoring has results, completed manual runs also count toward consecutive failures and recovery. Configured thresholds can still show degradation after a successful check. Missing, stale, paused or blocked monitoring appears as **Unknown** with an explanation. Heartbeats use their configured deadline and grace period. Maintenance and active public incidents are reflected on the page.
 
-Daily bars and success percentages represent recorded checks, with at most 512 recent outcomes per source. Days without samples remain blank. Response-time percentiles use up to 100 retained scheduled attempt timings and only appear when timings exist. The public view refreshes from cached data, so health changes can take up to about a minute to reach visitors.
+Daily bars and success percentages are computed from all retained scheduled checks in the requested window, with interrupted checks reported separately from completed checks. Days without samples remain blank, and history older than the configured retention window is ignored. Response-time percentiles use up to 100 retained scheduled check timings and only appear when timings exist. The public view refreshes from cached data, so health changes can take up to about a minute to reach visitors.
 
 The default public link uses the Worker hostname. On a domain you control, attach a [Cloudflare Worker Custom Domain](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/) to the same Worker and use the same public path. A dedicated hostname per page needs host-to-page routing and Cloudflare hostname configuration.
 
