@@ -168,6 +168,8 @@ export async function startCoil(canvas, host) {
     renderer.setSize(width, height, false);
     camera.aspect = width / height;
     camera.updateProjectionMatrix();
+    // Narrow phone viewports see a tighter frustum: shrink the scene to fit.
+    group.scale.setScalar(Math.min(1, Math.max(0.55, (width / height) / 0.62)));
   }
   const resizer = new ResizeObserver(resize);
   resizer.observe(host);
@@ -235,6 +237,134 @@ export async function startCoil(canvas, host) {
 }
 
 /**
+ * A short-lived three.js vignette for the loading screen.
+ * Returns a stop() function; fails silently when WebGL is unavailable.
+ */
+export async function startLoaderArt(canvas) {
+  if (!canvas || reduced.matches) return () => {};
+  let THREE;
+  try {
+    THREE = await import(THREE_URL);
+  } catch {
+    return () => {};
+  }
+  let renderer;
+  try {
+    renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, powerPreference: 'low-power' });
+  } catch {
+    return () => {};
+  }
+  renderer.setClearAlpha(0);
+
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(38, 1, 0.1, 60);
+  camera.position.z = 12.5;
+
+  scene.add(new THREE.AmbientLight('#2c4a44', 1.2));
+  const key = new THREE.DirectionalLight('#a5ead2', 3);
+  key.position.set(4, 5, 7);
+  const rim = new THREE.DirectionalLight('#ffc17c', 2);
+  rim.position.set(-5, -2, 4);
+  scene.add(key, rim);
+
+  const group = new THREE.Group();
+  const knotGeometry = new THREE.TorusKnotGeometry(1.7, 0.44, 180, 24, 2, 3);
+  const knot = new THREE.Mesh(knotGeometry, new THREE.MeshStandardMaterial({
+    color: '#266b5d', roughness: 0.3, metalness: 0.55, transparent: true, opacity: 0.95,
+  }));
+  group.add(knot);
+  const wire = new THREE.Mesh(knotGeometry, new THREE.MeshBasicMaterial({
+    color: '#8fe3c7', wireframe: true, transparent: true, opacity: 0.06,
+  }));
+  wire.scale.setScalar(1.012);
+  group.add(wire);
+
+  const ringCount = 110;
+  const ringPositions = new Float32Array(ringCount * 3);
+  for (let i = 0; i < ringCount; i++) {
+    const angle = (i / ringCount) * Math.PI * 2;
+    ringPositions[i * 3] = Math.cos(angle) * 3.5;
+    ringPositions[i * 3 + 1] = Math.sin(angle) * 3.5;
+    ringPositions[i * 3 + 2] = Math.sin(angle * 2) * 0.5;
+  }
+  const ringGeometry = new THREE.BufferGeometry();
+  ringGeometry.setAttribute('position', new THREE.BufferAttribute(ringPositions, 3));
+  const ring = new THREE.Points(ringGeometry, new THREE.PointsMaterial({
+    color: '#7fb9a7', size: 0.035, transparent: true, opacity: 0.5, depthWrite: false,
+    blending: THREE.AdditiveBlending, sizeAttenuation: true,
+  }));
+  group.add(ring);
+
+  const orbiter = new THREE.Mesh(
+    new THREE.SphereGeometry(0.06, 12, 12),
+    new THREE.MeshBasicMaterial({ color: '#ffc17c', transparent: true, opacity: 0.9 }),
+  );
+  group.add(orbiter);
+  group.position.y = 0.6;
+  scene.add(group);
+
+  let orbitScale = 1;
+  function resize() {
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+    renderer.setSize(rect.width, rect.height, false);
+    const aspect = rect.width / rect.height;
+    camera.aspect = aspect;
+    camera.updateProjectionMatrix();
+    // Fit the whole vignette inside the frame by both width and height.
+    const visibleHeight = 2 * Math.tan((camera.fov * Math.PI) / 360) * camera.position.z;
+    const visibleWidth = visibleHeight * aspect;
+    const artSize = 4.3;
+    group.scale.setScalar(Math.min(1, (visibleWidth * 0.6) / artSize, (visibleHeight * 0.55) / artSize));
+    orbitScale = Math.min(1, (visibleWidth * 0.9) / 7);
+    ring.scale.setScalar(orbitScale);
+  }
+  const resizer = new ResizeObserver(resize);
+  resizer.observe(canvas);
+  resize();
+
+  let raf = 0;
+  let running = true;
+  let elapsed = 0;
+  const clock = new THREE.Clock();
+
+  function paint() {
+    if (!running) return;
+    elapsed += Math.min(0.05, clock.getDelta());
+    group.rotation.y = elapsed * 0.3;
+    group.rotation.x = 0.45 + Math.sin(elapsed * 0.5) * 0.15;
+    knot.rotation.z = elapsed * 0.12;
+    ring.rotation.z = elapsed * 0.18;
+    orbiter.position.set(Math.cos(elapsed * 0.8) * 3.5 * orbitScale, Math.sin(elapsed * 0.8) * 3.5 * orbitScale, 0.5);
+    renderer.render(scene, camera);
+    raf = requestAnimationFrame(paint);
+  }
+  clock.start();
+  raf = requestAnimationFrame(paint);
+
+  const onVisibility = () => {
+    if (document.hidden) {
+      running = false;
+      cancelAnimationFrame(raf);
+    } else if (!running) {
+      running = true;
+      clock.start();
+      raf = requestAnimationFrame(paint);
+    }
+  };
+  document.addEventListener('visibilitychange', onVisibility);
+
+  return () => {
+    running = false;
+    cancelAnimationFrame(raf);
+    resizer.disconnect();
+    document.removeEventListener('visibilitychange', onVisibility);
+    renderer.dispose();
+  };
+}
+
+/**
  * Replaces the native scrollbar with a small three.js rail.
  * Hidden entirely when reduced motion is requested or WebGL is unavailable.
  */
@@ -282,7 +412,7 @@ export async function startScrollRail(canvas) {
 
   const thumb = new THREE.Group();
   const gem = new THREE.Mesh(new THREE.OctahedronGeometry(0.075, 0), new THREE.MeshBasicMaterial({ color: '#ffc17c' }));
-  const halo = new THREE.Mesh(new THREE.TorusGeometry(0.1, 0.006, 6, 28), new THREE.MeshBasicMaterial({
+  const halo = new THREE.Mesh(new THREE.TorusGeometry(0.09, 0.005, 6, 28), new THREE.MeshBasicMaterial({
     color: '#a5ead2', transparent: true, opacity: 0.55,
   }));
   thumb.add(gem, halo);

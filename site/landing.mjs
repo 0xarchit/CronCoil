@@ -32,13 +32,15 @@ wireCopy(
   document.querySelector('#quickstart-command'),
   document.querySelector('#quickstart-status'),
 );
+wireCopy(
+  document.querySelector('#copy-update'),
+  document.querySelector('#update-command'),
+  document.querySelector('#update-status'),
+);
 
 // Long-press menus and native drags stay off the page, except on command blocks.
 const commandArea = 'pre, .install-command, .popup-command, .terminal-preview';
-let lastPointerType = 'mouse';
-window.addEventListener('pointerdown', event => { lastPointerType = event.pointerType; }, true);
 document.addEventListener('contextmenu', event => {
-  if (lastPointerType === 'mouse') return;
   if (event.target.closest(commandArea)) return;
   event.preventDefault();
 });

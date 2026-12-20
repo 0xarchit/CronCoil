@@ -24,6 +24,9 @@ body {
   min-height: 100vh;
   font-family: var(--sans);
   color: var(--ink);
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
   background:
     radial-gradient(ellipse 75% 55% at 82% -8%, #18393b 0, transparent 62%),
     radial-gradient(ellipse 55% 42% at -5% 18%, #122a2c 0, transparent 58%),
@@ -41,14 +44,12 @@ button, a[href] { cursor: pointer }
 :focus-visible { outline: 3px solid var(--amber); outline-offset: 4px; border-radius: 2px }
 [hidden] { display: none !important }
 
-@media (hover: none), (pointer: coarse) {
-  body { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none }
-  pre, .install-command, .popup-command, .terminal-preview,
-  pre *, .install-command *, .popup-command * {
-    -webkit-user-select: text;
-    user-select: text;
-    -webkit-touch-callout: default;
-  }
+pre, .install-command, .popup-command, .terminal-preview,
+pre *, .install-command *, .popup-command *,
+input, textarea, [contenteditable] {
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
 }
 
 .wrap { width: min(1240px, 90%); margin-inline: auto }
@@ -67,6 +68,25 @@ button, a[href] { cursor: pointer }
 .masthead-clock { color: #7f9691; letter-spacing: .04em; text-transform: none }
 .scroll-progress { height: 1px; background: transparent }
 .scroll-progress span { display: block; height: 100%; background: linear-gradient(90deg, var(--mint), var(--amber)); transform: scaleX(0); transform-origin: left }
+
+/* ── Loader ────────────────────────────────────────── */
+html.is-loading { overflow: hidden }
+.loader { position: fixed; inset: 0; z-index: 90; display: none; overflow: hidden; background: radial-gradient(ellipse at 50% 38%, #112a2c, #070f11 72%) }
+html.is-loading .loader { display: block }
+.loader-canvas { position: absolute; inset: 0; width: 100%; height: 100%; transition: transform 1.2s var(--ease), opacity 1s }
+.loader-copy { position: absolute; left: 50%; bottom: clamp(2rem, 8vh, 4.5rem); translate: -50% 0; width: min(88vw, 420px); text-align: center; transition: opacity .5s, transform .8s var(--ease) }
+.loader-brand { display: flex; align-items: center; justify-content: center; gap: .5rem; margin-bottom: 1.3rem; font-size: 1.15rem; font-weight: 750; letter-spacing: -.05em }
+.loader-line { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; color: var(--soft); font: .68rem/1.4 var(--mono); text-transform: uppercase; letter-spacing: .1em }
+.loader-word { color: var(--mint); text-align: left }
+.loader-word.swap { animation: word-in .5s var(--ease) }
+.loader-percent { flex: none; color: #7f9691; font-variant-numeric: tabular-nums }
+.loader-bar { height: 1px; margin-top: .7rem; background: rgb(165 234 210 / 14%); overflow: hidden }
+.loader-bar span { display: block; height: 100%; background: linear-gradient(90deg, var(--mint), var(--amber)); transform: scaleX(0); transform-origin: left; transition-property: transform; transition-timing-function: cubic-bezier(.1,.7,.2,1) }
+.loader-sub { margin-top: .8rem; color: #6f8781; font: .56rem/1.5 var(--mono); text-transform: uppercase; letter-spacing: .12em }
+.loader.is-done { opacity: 0; transition: opacity .9s .15s }
+.loader.is-done .loader-canvas { transform: scale(1.35); opacity: 0 }
+.loader.is-done .loader-copy { opacity: 0; transform: translateY(.8rem) }
+@keyframes word-in { from { opacity: 0; transform: translateY(.35em) } to { opacity: 1; transform: none } }
 
 /* ── Hero ───────────────────────────────────────────── */
 .hero {
@@ -238,6 +258,7 @@ h3 { font-size: 1.32rem; line-height: 1.2; letter-spacing: -.03em; font-weight: 
 .launch-copy h2 { max-width: 16ch }
 .setup-intro { margin-top: 1rem; color: var(--soft); line-height: 1.66 }
 .setup-intro code, .guide code { padding: .08em .3em; border: 1px solid var(--line); border-radius: 4px; background: #0b1618; font: .86em/1.4 var(--mono); color: #cfe0da }
+.guide .install-command code { padding: 0; border: 0; border-radius: 0; background: none; color: var(--ink); font: .86rem/1.4 var(--mono) }
 .setup-steps { margin-top: 1.5rem; padding: 0; list-style: none; counter-reset: steps }
 .setup-steps li { counter-increment: steps; position: relative; padding: .9rem 0 .9rem 2.35rem; border-top: 1px solid var(--line); transition: background-color .2s }
 .setup-steps li:last-child { border-bottom: 1px solid var(--line) }
@@ -566,7 +587,7 @@ html.has-rail::-webkit-scrollbar { display: none }
 html.has-rail #scroll-rail { opacity: 1 }
 #scroll-rail:active { cursor: grabbing }
 @media (hover: none) {
-  #scroll-rail { width: 18px }
+  #scroll-rail { width: 22px }
 }
 
 /* ── Custom cursor ───────────────────────────────── */
@@ -610,16 +631,16 @@ html.has-cursor:has(dialog[open]) .cursor { display: none }
   .packet { transform-box: fill-box; transform-origin: center; animation: beacon 2.2s ease-out infinite; animation-play-state: paused }
   [data-loop].is-running .packet { animation-play-state: running }
   .trace-live i { animation: ping 2.2s ease-out infinite }
-  .motion-enabled .hero-copy > * { animation: rise-in .7s var(--ease) both }
-  .motion-enabled .hero-copy > :nth-child(1) { animation-delay: .04s }
-  .motion-enabled .hero-copy > :nth-child(2) { animation-delay: .1s }
-  .motion-enabled .hero-copy > :nth-child(3) { animation-delay: .17s }
-  .motion-enabled .hero-copy > :nth-child(4) { animation-delay: .23s }
-  .motion-enabled .hero-copy > :nth-child(5) { animation-delay: .27s }
-  .motion-enabled .hero-copy > :nth-child(6) { animation-delay: .31s }
-  .motion-enabled .hero-copy > :nth-child(7) { animation-delay: .35s }
-  .motion-enabled .hero-copy > :nth-child(8) { animation-delay: .39s }
-  .motion-enabled .hero-preview { animation: fade-in .8s var(--ease) .22s both }
+  .is-ready .hero-copy > * { animation: rise-in .7s var(--ease) both }
+  .is-ready .hero-copy > :nth-child(1) { animation-delay: .04s }
+  .is-ready .hero-copy > :nth-child(2) { animation-delay: .1s }
+  .is-ready .hero-copy > :nth-child(3) { animation-delay: .17s }
+  .is-ready .hero-copy > :nth-child(4) { animation-delay: .23s }
+  .is-ready .hero-copy > :nth-child(5) { animation-delay: .27s }
+  .is-ready .hero-copy > :nth-child(6) { animation-delay: .31s }
+  .is-ready .hero-copy > :nth-child(7) { animation-delay: .35s }
+  .is-ready .hero-copy > :nth-child(8) { animation-delay: .39s }
+  .is-ready .hero-preview { animation: fade-in .8s var(--ease) .22s both }
   .motion-enabled .entered { animation: rise-in .6s var(--ease) both; animation-delay: calc(var(--i, 0) * 70ms) }
   .motion-enabled .product-card:hover .card-index { animation: shine 1.4s linear infinite; background: linear-gradient(90deg, #6d8781, var(--mint), #6d8781); background-size: 200% 100%; -webkit-background-clip: text; background-clip: text; color: transparent }
   .guide details[open] > :not(summary) { animation: detail-in .35s var(--ease) both }

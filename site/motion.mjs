@@ -190,11 +190,12 @@ if (clock) {
 const canvas = document.querySelector('#coil-canvas');
 const hero = document.querySelector('.hero');
 const rail = document.querySelector('#scroll-rail');
-if (!reduced.matches && ((canvas && hero) || rail)) {
+document.addEventListener('croncoil:ready', () => {
+  if (reduced.matches || !((canvas && hero) || rail)) return;
   import('./scene.mjs')
     .then(({ startCoil, startScrollRail }) => {
       if (canvas && hero) startCoil(canvas, hero);
       if (rail) startScrollRail(rail);
     })
     .catch(() => {});
-}
+}, { once: true });
