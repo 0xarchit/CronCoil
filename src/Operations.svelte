@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { RefreshCw } from '@lucide/svelte';
   import { api, message, parseLocal, when } from './client';
-  import type { Job, MaintenanceWindow, MonitoringState } from './model';
+  import type { Incident, Job, MaintenanceWindow, MonitoringIncidentPage, MonitoringState } from './model';
   import ActionNotice from './ActionNotice.svelte';
   import ConfirmAction from './ConfirmAction.svelte';
   import EmptyState from './EmptyState.svelte';
@@ -16,6 +16,14 @@
   let { timezone }: { timezone: string } = $props();
   let workspace = $state<MonitoringState>();
   let jobs = $state<Job[]>([]);
+  let openIncidents = $state<Incident[]>([]);
+  let resolvedIncidents = $state<Incident[]>([]);
+  let openNext = $state<string | null>(null);
+  let resolvedNext = $state<string | null>(null);
+  let openCount = $state(0);
+  let resolvedCount = $state(0);
+  let incidentView = $state<'open' | 'resolved'>('open');
+  let loadingIncidents = $state(false);
   let pending = $state('');
   let confirmation = $state<ConfirmAction>();
   let feedback = $state('');
@@ -30,7 +38,33 @@
   let active = true;
   let controller: AbortController | undefined;
   let choices = $derived([...jobs, ...(workspace?.heartbeats ?? [])]);
+  let rows = $derived(incidentView === 'open' ? openIncidents : resolvedIncidents);
+  let nextCursor = $derived(incidentView === 'open' ? openNext : resolvedNext);
+  let monitoredJobs = $derived(jobs.filter(job => job.monitor?.enabled));
+  const monitorSources: Record<string, string> = {
+    explicit: 'explicit', tag: 'monitor tag', legacy: 'legacy record', none: 'not configured',
+  };
 
+  async function loadIncidents(state: 'open' | 'resolved', append: boolean, signal = controller?.signal) {
+    if (signal?.aborted) return;
+    loadingIncidents = true;
+    try {
+      const cursor = append ? (state === 'open' ? openNext : resolvedNext) : null;
+      const page = await api<MonitoringIncidentPage>('incidents?state=' + state +
+        (cursor ? '&cursor=' + encodeURIComponent(cursor) : ''), 'GET', undefined, signal);
+      if (signal?.aborted) return;
+      openCount = page.counts.open;
+      resolvedCount = page.counts.resolved;
+      if (state === 'open') {
+        openIncidents = append ? [...openIncidents, ...page.rows] : page.rows;
+        openNext = page.next;
+      } else {
+        resolvedIncidents = append ? [...resolvedIncidents, ...page.rows] : page.rows;
+        resolvedNext = page.next;
+      }
+    } catch (error) { if (!signal?.aborted) loadIssue = message(error); }
+    finally { if (!signal?.aborted) loadingIncidents = false; }
+  }
   async function refresh(includeJobs = false) {
     controller?.abort();
     controller = new AbortController();
@@ -46,8 +80,14 @@
       workspace = next;
       if (list) jobs = list;
       clock = Date.now();
+      await loadIncidents(incidentView, false, signal);
     } catch (error) { if (!signal.aborted) loadIssue = message(error); }
     finally { if (!signal.aborted) fetching = false; }
+  }
+  function switchIncidents(state: 'open' | 'resolved') {
+    if (incidentView === state) return;
+    incidentView = state;
+    void loadIncidents(state, false);
   }
   onMount(() => {
     void refresh(true);
@@ -78,28 +118,54 @@
 {/snippet}
 
 <ConfirmAction bind:this={confirmation}/>
-<PageHeading title="Operations" description="Track private incidents and planned downtime.">
+<PageHeading title="Operations" description="Track private incidents, monitoring rules and planned downtime.">
   {#snippet actions()}<IconButton label="Refresh operations" disabled={fetching || !!pending} onclick={() => refresh(true)}><RefreshCw size={16} class={fetching ? 'spin' : ''}/></IconButton>{/snippet}
 </PageHeading>
 {#if feedback}<ActionNotice text={feedback} dismiss={() => feedback = ''}/>{/if}
 {#if loadIssue}<p class="error" role="alert">{loadIssue}<button type="button" onclick={() => refresh(true)}>Retry</button></p>{/if}
 {#if !workspace && fetching}<PageSkeleton title="Loading operations" layout="rows"/>{/if}
 {#if workspace}<div class="operations-grid">
-    <Panel title="Incidents" description="Two consecutive failed runs open an incident. The next successful run resolves it.">
+    <Panel title="Incidents" description="Monitored jobs open an incident at their failure threshold and resolve at their recovery threshold. Heartbeat monitors open one when overdue and resolve on the next ping.">
       {@render issue('incidents')}
-      {#if !workspace.incidents.length}<EmptyState text="No incidents recorded."/>{:else}
-        <ul class="plain-list operations-list">{#each workspace.incidents as item (item.id)}
+      <div class="actions" role="group" aria-label="Incident history">
+        <button type="button" aria-pressed={incidentView === 'open'} disabled={loadingIncidents}
+          onclick={() => switchIncidents('open')}>Open ({openCount})</button>
+        <button type="button" aria-pressed={incidentView === 'resolved'} disabled={loadingIncidents}
+          onclick={() => switchIncidents('resolved')}>Resolved ({resolvedCount})</button>
+      </div>
+      {#if loadingIncidents && !rows.length}<p class="help" role="status">Loading incidents…</p>
+      {:else if !rows.length}<EmptyState text={incidentView === 'open' ? 'No open incidents.' : 'No resolved incidents recorded.'}/>
+      {:else}
+        <ul class="plain-list operations-list">{#each rows as item (item.id)}
           <li><div><strong>{item.name}</strong><small>Opened {when(item.opened, timezone)}</small>
             {#if item.acknowledged}<small>Acknowledged {when(item.acknowledged, timezone)}</small>{/if}
             {#if item.resolved}<small>Resolved {when(item.resolved, timezone)}</small>{/if}</div>
             <div class="actions"><StatusBadge label={item.resolved ? 'Resolved' : 'Open'} tone={item.resolved ? 'success' : 'failure'}/>
-              {#if !item.acknowledged && !item.resolved}<button type="button" disabled={!!pending} onclick={() => change('incidents', 'Incident acknowledged.', () => api('incidents/' + item.id + '/acknowledge', 'POST'))}>Acknowledge</button>{/if}</div>
+              {#if !item.resolved && !item.acknowledged}<button type="button" disabled={!!pending} onclick={() => change('incidents', 'Incident acknowledged.', () => api('incidents/' + item.id + '/acknowledge', 'POST'))}>Acknowledge</button>{/if}</div>
           </li>
         {/each}</ul>
+        {#if nextCursor}<div class="actions"><button type="button" disabled={loadingIncidents || !!pending}
+          onclick={() => loadIncidents(incidentView, true)}>Load older {incidentView} incidents</button></div>{/if}
       {/if}
     </Panel>
 
-    <Panel title="Maintenance" description="Checks keep running during a window. CronCoil suppresses alerts for the selected monitors.">
+    <Panel title="Monitoring policy" description="Private incidents, alert events and public status thresholds are configured independently.">
+      <h3>Jobs</h3>
+      {#if monitoredJobs.length}<ul class="plain-list operations-list">{#each monitoredJobs as job (job.id)}
+        <li><div><strong>{job.name}</strong><small>Incident after {job.monitor.failureThreshold} failure{job.monitor.failureThreshold === 1 ? '' : 's'} · resolves after {job.monitor.recoveryThreshold} success{job.monitor.recoveryThreshold === 1 ? '' : 'es'} · {monitorSources[job.monitor.source] ?? job.monitor.source}</small>
+          <small>Alerts: {job.notificationMode === 'off' ? 'off' : job.notificationMode === 'custom' ? 'custom events: ' + job.events.join(', ') : 'workspace defaults'}</small></div></li>
+      {/each}</ul>{:else}<p class="help">No jobs are monitored for private incidents.</p>{/if}
+      <h3>Heartbeat monitors</h3>
+      {#if workspace.heartbeats.length}<ul class="plain-list operations-list">{#each workspace.heartbeats as monitor (monitor.id)}
+        <li><div><strong>{monitor.name}</strong><small>{monitor.interval} min interval · {monitor.grace} min grace · {monitor.notificationMode === 'custom' ? 'custom destinations' : monitor.notificationMode === 'off' ? 'notifications off' : 'workspace defaults'}</small>
+          <small>Alert events: {monitor.effectiveEvents?.length ? monitor.effectiveEvents.join(', ') : 'none'}</small>
+          {#if monitor.notificationWarning}<small class="field-error">{monitor.notificationWarning}</small>{/if}
+          {#if monitor.pendingRecovery}<small>Failure alert pending until maintenance ends</small>{/if}</div>
+          <StatusBadge label={monitor.state} tone={monitor.state === 'healthy' ? 'success' : monitor.state === 'overdue' ? 'failure' : 'paused'}/></li>
+      {/each}</ul>{:else}<p class="help">No heartbeat monitors configured.</p>{/if}
+    </Panel>
+
+    <Panel title="Maintenance" description="Checks keep running during a window. CronCoil suppresses alerts for the selected monitors and reassesses failures when the window ends.">
       {@render issue('maintenance')}
       {#if workspace.maintenance.length}<ul class="plain-list operations-list">{#each workspace.maintenance as window (window.id)}
         <li><div><strong>{window.name}</strong><small>{when(window.starts, timezone)} to {when(window.ends, timezone)} · {window.subjects.length} selected</small></div>
@@ -125,5 +191,11 @@
       </details>
     </Panel>
 
+    <Panel title="Transition history" description="Ordered failure and recovery transitions recorded for jobs and heartbeat monitors.">
+      {#if workspace.transitions?.length}<ul class="plain-list operations-list">{#each workspace.transitions as transition (transition.id)}
+        <li><div><strong>{transition.detail ?? transition.subject}</strong><small>{transition.kind} · {transition.event} · sequence {transition.sequence ?? transition.id}</small></div>
+          <small>{when(transition.at, timezone)}</small></li>
+      {/each}</ul>{:else}<p class="help">No monitor transitions recorded yet.</p>{/if}
+    </Panel>
   </div>
 {/if}

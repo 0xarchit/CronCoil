@@ -12,10 +12,15 @@
     defaults: NotificationPolicy; approveHost: (host: string) => Promise<void>;
   } = $props();
 
+  function initialMonitorState(source: Job | undefined) {
+    return { enabled: source?.monitor?.enabled ?? false, failureThreshold: source?.monitor?.failureThreshold ?? 2,
+      recoveryThreshold: source?.monitor?.recoveryThreshold ?? 1 };
+  }
   function initialFor(source: Job | undefined) {
     const zone = source?.schedule.timezone ?? settings.timezone;
     const kind = source?.schedule.kind;
     const minimum = Math.max(7, settings.minInterval);
+    const monitor = initialMonitorState(source);
     const policy: NotificationPolicy = {
       notificationIds: [...source?.notificationIds ?? []],
       events: source && (source.notificationMode === 'custom' || source.events.length) ? [...source.events] : ['failure'],
@@ -29,9 +34,16 @@
       cron: kind?.type === 'cron' ? kind.expression : '0 9 * * *', start: localTime(source?.schedule.start ?? null, zone),
       end: localTime(source?.schedule.end ?? null, zone), once: localTime(kind?.type === 'once' ? kind.at : null, zone),
       enabled: source?.enabled ?? true, missed: source?.missed ?? 'skip',
+      monitorEnabled: monitor.enabled, monitorFailure: monitor.failureThreshold, monitorRecovery: monitor.recoveryThreshold,
       notificationMode: source?.notificationMode ?? 'default', policy };
   }
   let draftJob = $state<Job | undefined>(untrack(() => job));
+  let initialMonitor = $state(untrack(() => initialMonitorState(job)));
+  let monitorSourceLabel = $derived(
+    draftJob?.monitor?.source === 'explicit' ? 'Configured explicitly for this job.' :
+    draftJob?.monitor?.source === 'tag' ? 'Inherited from the monitor tag. Saving changed thresholds stores an explicit setting.' :
+    draftJob?.monitor?.source === 'legacy' ? 'Inherited from a legacy monitor record. Saving changed thresholds stores an explicit setting.' :
+    'Not configured for this job yet.');
   let form = $state(untrack(() => initialFor(job)));
   function initialRequestFor(source: Job | undefined): RequestConfig {
     if (!source) return structuredClone(defaultRequest);
@@ -145,6 +157,7 @@
   function resetFrom(source: Job | undefined) {
     draftJob = source;
     baseRevision = source?.revision;
+    initialMonitor = initialMonitorState(source);
     form = initialFor(source);
     request = initialRequestFor(source);
     const timings = initialTimings(source);
@@ -257,6 +270,11 @@
       const draft: JobInput = { name: form.name, description: form.description, tags: form.tags.split(',').map(tag => tag.trim()).filter(Boolean),
         enabled: form.enabled, schedule: readSchedule(), missed: form.missed, revision: draftJob ? baseRevision : undefined,
         notificationMode: form.notificationMode, ...$state.snapshot(form.policy) };
+      const monitorChanged = form.monitorEnabled !== initialMonitor.enabled || form.monitorFailure !== initialMonitor.failureThreshold ||
+        form.monitorRecovery !== initialMonitor.recoveryThreshold;
+      if (draftJob?.monitor?.source === 'explicit' || monitorChanged || (!draftJob && form.monitorEnabled)) {
+        draft.monitor = { enabled: form.monitorEnabled, failureThreshold: form.monitorFailure, recoveryThreshold: form.monitorRecovery };
+      }
       if (!draftJob || editingRequest) {
         const { method, timeout, follow, expected, retries, delay, exponential, idempotency, preview, retryWrites } = request;
         draft.request = { method, timeout, follow, expected, retries, delay, exponential, idempotency, preview,
@@ -293,6 +311,7 @@
   <button type="button" onclick={() => goToSection('job-basics')}>Details</button>
   <button type="button" onclick={() => goToSection('job-request')}>Request</button>
   <button type="button" onclick={() => goToSection('job-schedule')}>Schedule</button>
+  <button type="button" onclick={() => goToSection('job-monitoring')}>Monitoring</button>
   <button type="button" onclick={() => goToSection('job-notifications')}>Notifications</button>
 </nav>
 <form onsubmit={save} class="editor">
@@ -439,6 +458,17 @@
         {#if previewing}<small class="inline-progress"><LoaderCircle size={14} class="spin"/> Updating preview…</small>{/if}
       {/if}
     </div>
+  </section>
+
+  <section id="job-monitoring" class="panel section editor-section" tabindex="-1">
+    <h2>Monitoring</h2>
+    <label class="check"><input type="checkbox" bind:checked={form.monitorEnabled}/> Open private incidents and track monitor thresholds</label>
+    <p class="help">{monitorSourceLabel}</p>
+    <div class="fields">
+      <label>Failure threshold<input type="number" min="1" max="50" step="1" bind:value={form.monitorFailure} required disabled={!form.monitorEnabled}/></label>
+      <label>Recovery threshold<input type="number" min="1" max="50" step="1" bind:value={form.monitorRecovery} required disabled={!form.monitorEnabled}/></label>
+    </div>
+    <p class="help">Private incidents open after {form.monitorFailure} consecutive failed run{form.monitorFailure === 1 ? '' : 's'} and resolve after {form.monitorRecovery} consecutive successful run{form.monitorRecovery === 1 ? '' : 's'}. Notification events are configured below, and public status pages keep their own per-component thresholds.</p>
   </section>
 
   <section id="job-notifications" class="panel section editor-section" tabindex="-1">

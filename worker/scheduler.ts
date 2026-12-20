@@ -5,7 +5,7 @@ import { decrypt, encrypt, hash, randomToken, verifyEncryptionKey } from './cryp
 import { nextSchedule, scheduleInfo } from './engine';
 import type { Env } from './env';
 import { notify } from './http';
-import { Monitoring, monitorTags, objectId } from './monitoring';
+import { Monitoring, objectId } from './monitoring';
 import { publicSlug, StatusPages } from './status-pages';
 import { boundedBody, destination } from './outbound';
 import { Queue } from './queue';
@@ -89,6 +89,7 @@ export class Scheduler extends DurableObject<Env> {
   private view(job: JobRow, now: number, minInterval = job.enabled && !job.completed ? this.db.settings().minInterval : 0): Job {
     const config = this.db.config(job);
     return { ...config, id: job.id, enabled: !!job.enabled, revision: job.revision, next: job.next, last: job.last,
+      monitor: this.monitoring.jobMonitor(job.id, config),
       failures: job.failures, scheduleDescription: scheduleInfo(config.schedule, now, 0).description,
       state: this.db.jobState(job, config.schedule, minInterval, now),
       queue: this.queue.status(job, now),
@@ -120,6 +121,8 @@ export class Scheduler extends DurableObject<Env> {
     const settings = this.db.settings();
     const previous = old && this.db.config(old);
     const config = readJob(input, old ? { ...settings, minInterval: 1 } : settings, now, previous?.schedule);
+    if (input.monitor === undefined && previous?.monitor) config.monitor = previous.monitor;
+    const previousMonitor = old && previous ? this.monitoring.jobMonitor(old.id, previous) : undefined;
     const scheduleChanged = !previous || JSON.stringify(config.schedule) !== JSON.stringify(previous.schedule);
     if (old && input.revision !== old.revision) conflict('Job changed. Reload before saving.');
     const currentPayload = old && this.db.encrypted(old.id);
@@ -165,13 +168,15 @@ export class Scheduler extends DurableObject<Env> {
         conflict('Update the schedule before enabling this job');
       }
       if (old) {
-        if (previous && monitorTags(previous.tags) && !monitorTags(config.tags) && !this.monitoring.hasJobMonitor(id)) this.monitoring.closeIncident(id, now);
         if (executionChanged) this.queue.cancelUnstarted(id, now);
         this.db.write(`UPDATE jobs SET name = ?, config = ?, method = ?, origin = ?, has_auth = ?,
-          revision = revision + 1, execution_revision = execution_revision + ?, enabled = ?, next = ?, completed = ? WHERE id = ?`,
+          revision = revision + 1, execution_revision = execution_revision + ?, enabled = ?, next = ?, completed = ?,
+          pending_failure_id = CASE WHEN ? = 1 THEN NULL ELSE pending_failure_id END WHERE id = ?`,
           config.name, JSON.stringify(config), request?.method ?? old.method,
           request ? new URL(request.url).origin : old.origin, request ? Number(request.auth.type !== 'none') : old.has_auth,
-          Number(executionChanged), Number(config.enabled), next, completed, id);
+          Number(executionChanged), Number(config.enabled), next, completed,
+          executionChanged || !config.enabled ? 1 : 0, id);
+        if (previousMonitor?.enabled && !this.monitoring.jobMonitor(id, config).enabled) this.monitoring.closeIncident(id, now);
       } else {
         this.capacity();
         this.db.write('INSERT INTO jobs (id, name, config, method, origin, has_auth, revision, enabled, next) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
@@ -196,9 +201,9 @@ export class Scheduler extends DurableObject<Env> {
         this.db.write('INSERT INTO requests VALUES (?, ?)', id, this.db.encrypted(old.id)!);
       } else if (action === 'delete') {
         this.queue.cancelUnstarted(id, now);
-        if (monitorTags(this.db.config(old).tags) || this.monitoring.hasJobMonitor(id)) this.monitoring.closeIncident(id, now);
+        if (this.monitoring.hasOpenIncident(id)) this.monitoring.closeIncident(id, now);
         this.db.write('DELETE FROM job_monitors WHERE job_id = ?', id);
-        this.db.write('UPDATE jobs SET deleted = 1, enabled = 0, next = NULL, revision = revision + 1, execution_revision = execution_revision + 1 WHERE id = ?', id);
+        this.db.write('UPDATE jobs SET deleted = 1, enabled = 0, next = NULL, pending_failure_id = NULL, revision = revision + 1, execution_revision = execution_revision + 1 WHERE id = ?', id);
         this.db.write('DELETE FROM requests WHERE job_id = ?', id);
         this.db.invalidateCleanup();
         this.statusPages.invalidateHistory();
@@ -214,8 +219,9 @@ export class Scheduler extends DurableObject<Env> {
         const next = config.enabled && !old.completed ? nextSchedule(config.schedule, now) : null;
         if (config.enabled && next === null) conflict('Update the schedule before enabling this job');
         this.queue.cancelUnstarted(id, now);
-        this.db.write('UPDATE jobs SET config = ?, enabled = ?, next = ?, revision = revision + 1, execution_revision = execution_revision + 1 WHERE id = ?',
-          JSON.stringify(config), Number(config.enabled), next, id);
+        this.db.write(`UPDATE jobs SET config = ?, enabled = ?, next = ?, pending_failure_id = CASE WHEN ? = 1 THEN NULL ELSE pending_failure_id END,
+          revision = revision + 1, execution_revision = execution_revision + 1 WHERE id = ?`,
+          JSON.stringify(config), Number(config.enabled), next, config.enabled ? 0 : 1, id);
         this.statusPages.invalidateHistory();
       }
     });
@@ -225,7 +231,7 @@ export class Scheduler extends DurableObject<Env> {
     if (req.method === 'GET' && !id) return json({
       defaults: this.db.notificationDefaults(),
       targets: this.db.rows('SELECT id, name, type, topic_id AS topicId FROM notifications ORDER BY name'),
-      deliveries: this.db.rows(`SELECT d.id, d.target, n.name, d.event, d.tries, d.finished, d.error
+      deliveries: this.db.rows(`SELECT d.id, d.target, n.name, d.event, d.tries, d.finished, d.error, d.event_id AS eventId
         FROM deliveries d LEFT JOIN notifications n ON n.id = d.target ORDER BY d.due DESC LIMIT 15`),
     });
     if (id === 'defaults') {
@@ -252,6 +258,17 @@ export class Scheduler extends DurableObject<Env> {
           if (!config.notificationIds.includes(id)) continue;
           config.notificationIds = config.notificationIds.filter(target => target !== id);
           this.db.write('UPDATE jobs SET config = ? WHERE id = ?', JSON.stringify(config), job.id);
+        }
+        for (const heartbeat of this.db.rows<{ id: string; notification_policy: string }>(
+          'SELECT id, notification_policy FROM heartbeats WHERE notification_policy IS NOT NULL')) {
+          try {
+            const policy = JSON.parse(heartbeat.notification_policy) as { mode?: string; notificationIds?: unknown };
+            if (policy.mode !== 'custom' || !Array.isArray(policy.notificationIds) ||
+                !policy.notificationIds.includes(id)) continue;
+            // Preserve explicit custom intent even when the last destination is removed (M01).
+            this.db.write('UPDATE heartbeats SET notification_policy = ?, revision = revision + 1 WHERE id = ?',
+              JSON.stringify({ ...policy, notificationIds: policy.notificationIds.filter(target => target !== id) }), heartbeat.id);
+          } catch { /* Malformed legacy policy remains readable and editable. */ }
         }
       });
       return json({ ok: true });
@@ -283,7 +300,7 @@ export class Scheduler extends DurableObject<Env> {
     await this.queue.change(() => {
       try { destination(address, this.db.settings().allowlist, own); } catch { invalid('Use an approved public notification hostname'); }
       if (old) {
-        const saved = this.db.write('UPDATE notifications SET name = ?, encrypted = ?, topic_id = ? WHERE id = ? AND encrypted = ?',
+        const saved = this.db.write('UPDATE notifications SET name = ?, encrypted = ?, topic_id = ?, revision = revision + 1 WHERE id = ? AND encrypted = ?',
           config.name, payload, config.topicId ?? null, config.id, old.encrypted);
         if (!saved) conflict('Notification changed. Reload before saving.');
       } else {
@@ -323,10 +340,13 @@ export class Scheduler extends DurableObject<Env> {
     }
     const pingRoute = /^\/api\/v1\/heartbeat\/([^/]+)$/.exec(url.pathname);
     if (pingRoute && objectId.test(pingRoute[1]) && method === 'POST') {
+      const slot = await this.monitoring.guard(
+        req.headers.get('x-croncoil-client') ?? req.headers.get('cf-connecting-ip'), now);
       const digest = await this.monitoring.pingDigest(req);
-      if (this.monitoring.canPing(pingRoute[1], digest, now)) {
-        await this.queue.change(() => this.monitoring.ping(pingRoute[1], digest, Date.now()));
-      }
+      // Invalid or unknown credentials keep their rate-limit reservation; valid ignored pings release it.
+      const accepted = this.monitoring.canPing(pingRoute[1], digest, Date.now());
+      this.monitoring.release(slot);
+      if (accepted) await this.queue.change(() => this.monitoring.ping(pingRoute[1], digest, Date.now()));
       return new Response(null, { status: 204, headers: { 'cache-control': 'no-store' } });
     }
     const route = url.pathname.split('/').slice(3);
@@ -340,6 +360,13 @@ export class Scheduler extends DurableObject<Env> {
     const session = await this.auth.session(req, mutation);
     if (route.length > 3) notFound();
     if (resource === 'monitoring' && !id && method === 'GET') return json(this.monitoring.state(now));
+    if (resource === 'monitoring' && id === 'incidents' && !action && method === 'GET') {
+      const state = url.searchParams.get('state') ?? 'open';
+      if (state !== 'open' && state !== 'resolved') invalid('Choose an incident state');
+      const rawLimit = url.searchParams.get('limit');
+      const limit = rawLimit === null ? 50 : integer(Number(rawLimit), 'Limit', 1, 200);
+      return json(this.monitoring.incidentPage(url.searchParams.get('cursor') ?? undefined, state, limit));
+    }
     if (resource === 'status-pages') {
       if (!id && method === 'GET') return json(this.statusPages.list(now));
       if (!id && method === 'POST' || id && !action && method === 'PUT') {
@@ -363,8 +390,17 @@ export class Scheduler extends DurableObject<Env> {
       }
       notFound();
     }
-    if (resource === 'incidents' && id && action === 'acknowledge' && method === 'POST') {
-      return json(this.db.storage.transactionSync(() => this.monitoring.acknowledge(id, now)));
+    if (resource === 'incidents') {
+      if (!id && method === 'GET') {
+        const state = url.searchParams.get('state') ?? 'open';
+        if (state !== 'open' && state !== 'resolved') invalid('Choose an incident state');
+        const rawLimit = url.searchParams.get('limit');
+        const limit = rawLimit === null ? 50 : integer(Number(rawLimit), 'Limit', 1, 200);
+        return json(this.monitoring.incidentPage(url.searchParams.get('cursor') ?? undefined, state, limit));
+      }
+      if (id && action === 'acknowledge' && method === 'POST') {
+        return json(this.db.storage.transactionSync(() => this.monitoring.acknowledge(id, now)));
+      }
     }
     if (resource === 'maintenance') {
       if (!id && method === 'POST') {
@@ -372,7 +408,7 @@ export class Scheduler extends DurableObject<Env> {
         return json(await this.queue.change(() => this.monitoring.scheduleMaintenance(input, now)), 201);
       }
       if (id && !action && method === 'DELETE') {
-        await this.queue.change(() => this.monitoring.cancelMaintenance(id));
+        await this.queue.change(() => this.monitoring.cancelMaintenance(id, now));
         return json({ ok: true });
       }
       notFound();

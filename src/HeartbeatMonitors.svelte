@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api, message, when } from './client';
-  import type { HeartbeatEvent, HeartbeatMonitor, Notification, NotificationMode } from './model';
+  import type { HeartbeatAlertEvent, HeartbeatEvent, HeartbeatMonitor, Notification, NotificationMode, NotificationPolicy } from './model';
   import ConfirmAction from './ConfirmAction.svelte';
   import PageHeading from './PageHeading.svelte';
   import Panel from './Panel.svelte';
@@ -18,7 +18,9 @@
   let item = $state<HeartbeatMonitor>();
   let history = $state<HeartbeatEvent[]>([]);
   let channels = $state<Notification[]>([]);
-  let form = $state({ name: '', interval: 5, grace: 2, notificationMode: 'default' as NotificationMode, notificationIds: [] as string[] });
+  let defaults = $state<NotificationPolicy>();
+  let form = $state({ name: '', interval: 5, grace: 2, notificationMode: 'default' as NotificationMode,
+    notificationIds: [] as string[], notificationEvents: ['failure', 'recovery'] as HeartbeatAlertEvent[] });
   let issued = $state<{ id: string; token: string }>();
   let error = $state('');
   let feedback = $state('');
@@ -28,6 +30,9 @@
   const heartbeatUrl = (value: string) => location.origin + '/api/v1/heartbeat/' + value;
   const resource = (value: string) => 'heartbeats/' + value;
   const tone = (value: HeartbeatMonitor['state']) => value === 'healthy' ? 'success' : value === 'overdue' ? 'failure' : 'paused';
+  let defaultHeartbeatEvents = $derived((defaults?.events ?? []).filter((event): event is HeartbeatAlertEvent => event === 'failure' || event === 'recovery'));
+  let defaultWarning = $derived(!defaults ? '' : !defaults.notificationIds.length ? 'Workspace defaults have no notification destinations yet.'
+    : !defaultHeartbeatEvents.includes('failure') ? 'Workspace defaults never send failure alerts, so this monitor stays silent when its deadline passes.' : '');
 
   async function load(signal?: AbortSignal) {
     loading = true;
@@ -37,10 +42,15 @@
         const result = await api<{ monitor: HeartbeatMonitor; history: HeartbeatEvent[] }>(resource(id), 'GET', undefined, signal);
         item = result.monitor;
         history = result.history;
-        const { name, interval, grace, notificationMode, notificationIds } = item;
-        form = { name, interval, grace, notificationMode: notificationMode ?? 'default', notificationIds: notificationIds ?? [] };
+        const { name, interval, grace, notificationMode, notificationIds, notificationEvents } = item;
+        form = { name, interval, grace, notificationMode: notificationMode ?? 'default', notificationIds: notificationIds ?? [],
+          notificationEvents: notificationMode === 'custom' && notificationEvents?.length ? [...notificationEvents] : ['failure', 'recovery'] };
       } else if (!creating) list = await api<HeartbeatMonitor[]>('heartbeats', 'GET', undefined, signal);
-      if (creating || editing) channels = (await api<{ targets: Notification[] }>('notifications', 'GET', undefined, signal)).targets;
+      if (creating || editing) {
+        const loaded = await api<{ defaults: NotificationPolicy; targets: Notification[] }>('notifications', 'GET', undefined, signal);
+        channels = loaded.targets;
+        defaults = loaded.defaults;
+      }
     } catch (cause) { if (!signal?.aborted) error = message(cause); }
     finally { loading = false; }
   }
@@ -60,12 +70,18 @@
   function save(event: SubmitEvent) {
     event.preventDefault();
     void change(async () => {
+      const payload = {
+        name: form.name, interval: form.interval, grace: form.grace, notificationMode: form.notificationMode,
+        notificationIds: form.notificationMode === 'custom' ? form.notificationIds : [],
+        ...(form.notificationMode === 'custom' ? { notificationEvents: form.notificationEvents } : {}),
+        ...(item && !creating ? { revision: item.revision } : {}),
+      };
       if (creating) {
-        const { monitor, token } = await api<{ monitor: HeartbeatMonitor; token: string }>('heartbeats', 'POST', form);
+        const { monitor, token } = await api<{ monitor: HeartbeatMonitor; token: string }>('heartbeats', 'POST', payload);
         item = monitor;
         issued = { id: monitor.id, token };
       } else {
-        await api(resource(id), 'PUT', form);
+        item = await api<HeartbeatMonitor>(resource(id), 'PUT', payload);
         navigate(base + '/' + id);
       }
     }, creating ? 'Heartbeat monitor created.' : 'Heartbeat monitor saved.');
@@ -111,7 +127,8 @@
     <section class="panel table-panel"><div class="table-scroll"><table aria-label="Heartbeat monitors">
       <thead><tr><th>Name</th><th>Health</th><th>Interval and grace</th><th>Last heartbeat</th><th>Deadline</th></tr></thead>
       <tbody>{#each list as monitor (monitor.id)}<tr>
-        <td><a class="row-link" href={base + '/' + monitor.id}>{monitor.name}</a></td>
+        <td><a class="row-link" href={base + '/' + monitor.id}>{monitor.name}</a>
+          {#if monitor.notificationWarning}<small class="field-error">{monitor.notificationWarning}</small>{/if}</td>
         <td><StatusBadge label={labels[monitor.state]} tone={tone(monitor.state)}/></td>
         <td>{monitor.interval} min · {monitor.grace} min grace</td><td>{when(monitor.lastPing, timezone)}</td><td>{when(monitor.deadline, timezone)}</td>
       </tr>{/each}</tbody>
@@ -141,10 +158,21 @@
       </div>
       <label>Notifications<select bind:value={form.notificationMode}><option value="default">Use workspace defaults</option>
         <option value="custom">Select destinations</option><option value="off">Off</option></select></label>
-      {#if form.notificationMode === 'custom'}<fieldset class="operation-choices"><legend>Destinations</legend>
-        {#each channels as channel (channel.id)}<label class="check"><input type="checkbox" value={channel.id} bind:group={form.notificationIds}/> {channel.name}</label>
-        {:else}<p class="help">Add a notification destination in Settings.</p>{/each}
-      </fieldset>{/if}
+      {#if form.notificationMode === 'custom'}
+        <fieldset class="operation-choices"><legend>Destinations</legend>
+          {#each channels as channel (channel.id)}<label class="check"><input type="checkbox" value={channel.id} bind:group={form.notificationIds}/> {channel.name}</label>
+          {:else}<p class="help">Add a notification destination in Settings.</p>{/each}
+        </fieldset>
+        <fieldset class="operation-choices"><legend>Alert events</legend>
+          <label class="check"><input type="checkbox" value="failure" bind:group={form.notificationEvents}/> Failure</label>
+          <label class="check"><input type="checkbox" value="recovery" bind:group={form.notificationEvents}/> Recovery</label>
+          <small class="help">Heartbeats report failure and recovery events; repeated-failure thresholds do not apply.</small>
+        </fieldset>
+        {#if !form.notificationEvents.includes('failure')}<p class="help" role="status">Failure alerts are not selected, so this monitor stays silent when its deadline passes.</p>{/if}
+      {:else if form.notificationMode === 'default'}
+        <p class="help">Workspace defaults send the {defaultHeartbeatEvents.length ? defaultHeartbeatEvents.join(' and ') : 'no supported heartbeat'} event{defaultHeartbeatEvents.length === 1 ? '' : 's'} to {defaults?.notificationIds.length ?? 0} configured destination{defaults?.notificationIds.length === 1 ? '' : 's'}. Only Failure and Recovery apply to heartbeats.</p>
+        {#if defaultWarning}<p class="field-error" role="alert">{defaultWarning}</p>{/if}
+      {/if}
       <button class="primary" disabled={pending}>{creating ? 'Create heartbeat' : 'Save monitor'}</button>
     </form></section>
   {:else if item && !creating && !editing}
@@ -154,7 +182,10 @@
         <dt>Last heartbeat</dt><dd>{when(item.lastPing, timezone)}</dd>
         <dt>Next expected</dt><dd>{when(item.deadline === null ? null : item.deadline - item.grace * 60_000, timezone)}</dd>
         <dt>Deadline</dt><dd>{when(item.deadline, timezone)}</dd>
-        <dt>Notifications</dt><dd>{item.notificationMode === 'custom' ? 'Selected destinations' : item.notificationMode === 'off' ? 'Off' : 'Workspace defaults'}</dd></dl>
+        <dt>Notifications</dt><dd>{item.notificationMode === 'custom' ? 'Selected destinations' : item.notificationMode === 'off' ? 'Off' : 'Workspace defaults'}</dd>
+        <dt>Alert events</dt><dd>{item.effectiveEvents?.length ? item.effectiveEvents.join(', ') : 'None'}</dd></dl>
+      {#if item.notificationWarning}<p class="field-error" role="alert">{item.notificationWarning}</p>{/if}
+      {#if item.pendingRecovery}<p class="help" role="status">A failure alert is waiting for the active maintenance window to end.</p>{/if}
       <label>Heartbeat URL<input readonly value={heartbeatUrl(item.id)}/></label>
       <div class="actions"><button type="button" onclick={() => item && copy(heartbeatUrl(item.id))}>Copy URL</button>
         {#if item.state !== 'disabled'}<button type="button" disabled={pending} onclick={event => item && act(item, item.state === 'paused' ? 'resume' : 'pause', event.currentTarget)}>{item.state === 'paused' ? 'Resume' : 'Pause'}</button>{/if}

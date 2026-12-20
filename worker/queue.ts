@@ -3,7 +3,7 @@ import { decrypt } from './crypto';
 import { backoff, nextSchedule, scheduleInfo } from './engine';
 import type { Env } from './env';
 import { executeHttp, failed, notify, type Result } from './http';
-import { Monitoring, monitorTags } from './monitoring';
+import { Monitoring } from './monitoring';
 import { DAY, Store, utcDay, type DeliveryRow, type JobRow, type RunRow } from './storage';
 import { meetsMinimumInterval } from './validation';
 
@@ -99,7 +99,8 @@ export class Queue {
       'SELECT MIN(due) AS at FROM deliveries WHERE finished IS NULL AND lease IS NULL')?.at ?? null;
     const expiration = this.db.one<{ at: number | null }>(`SELECT MIN(${scheduleEnd}) AS at ${expiringRuns}`)?.at;
     const executable = next === null ? Infinity : this.remaining(settings, now) > 0 ? next : Math.max(next, utcDay(now) + DAY);
-    return Math.min(executable, notification ?? Infinity, expiration ?? Infinity, this.db.cleanupDue(settings.retention), this.monitoring.heartbeatDue());
+    return Math.min(executable, notification ?? Infinity, expiration ?? Infinity, this.db.cleanupDue(settings.retention),
+      this.monitoring.heartbeatDue(), this.monitoring.maintenanceDue(now));
   }
   async rearm() {
     const now = Date.now();
@@ -200,17 +201,57 @@ export class Queue {
       if (cost > budget) continue;
       const lease = crypto.randomUUID();
       if (item.kind === 'notification') {
-        const delivery = this.db.one<DeliveryRow & { subject: string | null }>(
+        const delivery = this.db.one<DeliveryRow & { subject: string | null; event: string }>(
           'SELECT d.*, r.job_id AS subject FROM deliveries d LEFT JOIN runs r ON r.id = d.run_id WHERE d.id = ?', item.id)!;
-        if (delivery.subject && (maintenance ??= this.monitoring.activeMaintenanceSubjects(now)).has(delivery.subject)) {
-          this.db.write("UPDATE deliveries SET finished = ?, error = 'Suppressed by maintenance' WHERE id = ?", now, item.id);
+        const suppressed = (reason: string) => {
+          this.db.write('UPDATE deliveries SET finished = ?, error = ? WHERE id = ?', now, reason, item.id);
           this.db.invalidateCleanup(now);
+        };
+        // Validate queued deliveries against the current event generation and destination identity (M06).
+        if (delivery.event_id) {
+          const transition = this.db.one<{ subject: string; kind: string; sequence: number }>(
+            'SELECT subject, kind, sequence FROM monitor_transitions WHERE id = ?', delivery.event_id);
+          if (!transition || this.db.one(
+            'SELECT 1 FROM monitor_transitions WHERE subject = ? AND sequence > ? LIMIT 1', transition.subject, transition.sequence)) {
+            suppressed('Alert superseded by a newer monitor event');
+            continue;
+          }
+          if (transition.kind === 'heartbeat') {
+            const heartbeat = this.db.one<{ state: string }>('SELECT state FROM heartbeats WHERE id = ?', transition.subject);
+            if (!heartbeat || heartbeat.state === 'disabled' || heartbeat.state === 'paused') {
+              suppressed('Heartbeat is not active');
+              continue;
+            }
+          } else if (transition.kind === 'job' && !this.db.job(transition.subject)) {
+            suppressed('Job was removed');
+            continue;
+          }
+        }
+        const target = this.db.one<{ encrypted: string; revision: number }>(
+          'SELECT encrypted, revision FROM notifications WHERE id = ?', delivery.target);
+        if (!target) {
+          suppressed('Notification removed');
           continue;
         }
-        const target = this.db.one<{ encrypted: string }>('SELECT encrypted FROM notifications WHERE id = ?', delivery.target);
-        if (!target) {
-          this.db.write('UPDATE deliveries SET finished = ?, error = ? WHERE id = ?', now, 'Notification removed', item.id);
-          this.db.invalidateCleanup(now);
+        if (delivery.target_revision != null && delivery.target_revision !== target.revision) {
+          suppressed('Notification destination changed');
+          continue;
+        }
+        if (delivery.subject && (maintenance ??= this.monitoring.activeMaintenanceSubjects(now)).has(delivery.subject)) {
+          // Preserve failed alerts suppressed by a window so maintenance end can reassess them,
+          // only when this is still the latest transition for the subject.
+          if (delivery.event_id && (delivery.event === 'failure' || delivery.event === 'repeated') &&
+              this.db.one('SELECT 1 FROM monitor_transitions WHERE id = ? AND subject = ?', delivery.event_id, delivery.subject) &&
+              this.db.one('SELECT 1 FROM monitor_transitions WHERE subject = ? AND id = ? AND sequence = (SELECT MAX(sequence) FROM monitor_transitions WHERE subject = ?)',
+                delivery.subject, delivery.event_id, delivery.subject)) {
+            if (this.db.one('SELECT 1 FROM heartbeats WHERE id = ? AND state = ?', delivery.subject, 'overdue')) {
+              this.db.write('UPDATE heartbeats SET pending_failure_id = ? WHERE id = ?', delivery.event_id, delivery.subject);
+            } else {
+              this.db.write('UPDATE jobs SET pending_failure_id = ? WHERE id = ? AND deleted = 0 AND failures > 0',
+                delivery.event_id, delivery.subject);
+            }
+          }
+          suppressed('Suppressed by maintenance');
           continue;
         }
         this.db.write('UPDATE deliveries SET lease = ?, lease_until = ?, tries = tries + 1 WHERE id = ?', lease, now + LEASE_MS, item.id);
@@ -270,7 +311,10 @@ export class Queue {
     // Ending a run can make its earlier attempts eligible for retention.
     this.db.invalidateCleanup(run.attempt > 1 ? run.scheduled : now);
     if (!current || !jobConfig || result.outcome === 'cancelled') return false;
-    const failures = result.outcome === 'success' ? 0 : job.failures + 1;
+    const succeeded = result.outcome === 'success';
+    const failures = succeeded ? 0 : job.failures + 1;
+    // Reset a stale success streak left by rollback when the previous finalized run was not a success.
+    const successes = succeeded ? (job.last === 'success' ? job.successes ?? 0 : 0) + 1 : 0;
     const once = jobConfig.schedule.kind.type === 'once';
     const complete = Number(run.source === 'scheduled' && once);
     let next = job.next;
@@ -281,30 +325,49 @@ export class Queue {
           ? nextSchedule(jobConfig.schedule, now) : null;
       }
     }
+    const clearPending = succeeded ? 1 : 0;
     if (next !== job.next) {
-      this.db.write('UPDATE jobs SET next = ?, failures = ?, last = ?, completed = MAX(completed, ?) WHERE id = ?',
-        next, failures, result.outcome, complete, job.id);
-    } else if (failures !== job.failures || result.outcome !== job.last || complete > job.completed) {
-      this.db.write('UPDATE jobs SET failures = ?, last = ?, completed = MAX(completed, ?) WHERE id = ?',
-        failures, result.outcome, complete, job.id);
+      this.db.write(`UPDATE jobs SET next = ?, failures = ?, successes = ?, last = ?, completed = MAX(completed, ?),
+        pending_failure_id = CASE WHEN ? = 1 THEN NULL ELSE pending_failure_id END WHERE id = ?`,
+        next, failures, successes, result.outcome, complete, clearPending, job.id);
+    } else if (failures !== job.failures || successes !== (job.successes ?? 0) || result.outcome !== job.last ||
+        complete > job.completed || (succeeded && job.pending_failure_id)) {
+      this.db.write(`UPDATE jobs SET failures = ?, successes = ?, last = ?, completed = MAX(completed, ?),
+        pending_failure_id = CASE WHEN ? = 1 THEN NULL ELSE pending_failure_id END WHERE id = ?`,
+        failures, successes, result.outcome, complete, clearPending, job.id);
     }
-    if ((failures >= 2 || (failures === 0 && job.failures >= 2)) &&
-        (monitorTags(jobConfig.tags) || this.monitoring.hasJobMonitor(job.id))) {
-      this.monitoring.incident(job.id, job.name, failures, job.failures, now);
-    }
-    if (jobConfig.notificationMode === 'off' || (!failures && !job.failures)) return false;
+    const monitor = this.monitoring.jobMonitor(job.id, jobConfig);
+    if (monitor.enabled) this.monitoring.incident(job.id, job.name, failures, now, monitor, successes);
+    const notifyOff = jobConfig.notificationMode === 'off';
     const policy = jobConfig.notificationMode === 'default' ? this.db.notificationDefaults() : jobConfig;
-    if (!policy.notificationIds.length) return false;
+    const recoveryThreshold = monitor.enabled ? monitor.recoveryThreshold : 1;
+    // Legacy jobs that failed before transitions existed still need one recovery transition.
+    const hadFailure = this.monitoring.transitionPending(job.id) ||
+      (!this.monitoring.hasTransitions(job.id) && job.failures > 0);
+    const recovering = succeeded && successes >= recoveryThreshold && hadFailure;
     const events: ('failure' | 'repeated' | 'recovery')[] = [];
-    if (failures) events.push('failure');
-    if (failures === policy.threshold) events.push('repeated');
-    if (!failures && job.failures) events.push('recovery');
-    if (events.length && this.monitoring.inMaintenance(job.id, now)) return false;
+    if (!notifyOff) {
+      if (failures) events.push('failure');
+      if (failures && failures === policy.threshold) events.push('repeated');
+      if (recovering) events.push('recovery');
+    }
+    const transitionEvent = failures ? 'failure' : recovering ? 'recovery' : null;
+    if (!transitionEvent) return false;
+    const deliverable = !notifyOff && !!policy.notificationIds.length && events.some(event => policy.events.includes(event));
+    const transition = this.monitoring.recordTransition(job.id, 'job', transitionEvent,
+      transitionEvent === 'recovery' ? job.name + ' recovered' : job.name + ' failed' +
+        (result.status ? ' (HTTP ' + result.status + ')' : ''), now, run.id);
+    if (deliverable && this.monitoring.inMaintenance(job.id, now)) {
+      // Evaluate suppressed alerts again when the maintenance window ends (M02/CB14).
+      if (failures) this.db.write('UPDATE jobs SET pending_failure_id = ? WHERE id = ?', transition.id, job.id);
+      return false;
+    }
+    if (!deliverable) return false;
     for (const event of events) {
       if (!policy.events.includes(event)) continue;
       const message = event === 'recovery' ? job.name + ' recovered' : event === 'repeated' ?
         job.name + ' has failed ' + failures + ' times in a row' : job.name + ' failed' + (result.status ? ' (HTTP ' + result.status + ')' : '');
-      this.monitoring.deliver(run.id, policy, event, message, now);
+      this.monitoring.deliver(run.id, policy, event, message, now, transition.id);
     }
     return false;
   }
@@ -386,6 +449,7 @@ export class Queue {
           const now = Date.now();
           const settings = this.db.settings();
           this.monitoring.expireHeartbeats(now);
+          this.monitoring.reevaluateMaintenance(now);
           for (const run of this.db.rows<RunRow>(`SELECT ${runColumns} ${expiringRuns} AND ${scheduleEnd} <= ?`, now)) {
             this.finishExpired(run, now);
           }

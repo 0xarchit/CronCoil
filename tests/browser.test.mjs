@@ -668,3 +668,79 @@ test('status page edits omit incident history and incident forms accept second-p
     assert.equal(await form.getByLabel('Public display name').inputValue(), '');
     await form.getByRole('button', { name: 'Cancel' }).click();
   });
+
+test('monitoring editor and operations surface thresholds, heartbeat events, and transition history',
+  { skip: !executablePath, timeout: 60_000 }, async t => {
+    await bundleWorker();
+    const mf = await runtime({ onFetch: request => {
+      if (new URL(request.url).pathname === '/notify') return new Response(null, { status: 204 });
+      return new Response(null, { status: 503 });
+    } });
+    t.after(() => mf.dispose());
+    const api = sessionClient(mf);
+    assert.equal((await api('login', 'POST', { token: owner })).status, 200);
+    const { result: prefs } = await api('settings');
+    assert.equal((await putSettings(api, { ...prefs, allowlist: [receiver] })).status, 200);
+    const destination = await api('notifications', 'POST', {
+      type: 'webhook', name: 'UI alerts', url: 'https://' + receiver + '/notify',
+    });
+    assert.equal(destination.status, 201);
+    const jobResponse = await api('jobs', 'POST', {
+      name: 'UI monitor job', enabled: false,
+      schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 60 } },
+      request: { url: 'https://' + receiver + '/job' },
+      monitor: { enabled: true, failureThreshold: 1, recoveryThreshold: 2 },
+    });
+    assert.equal(jobResponse.status, 201);
+    const job = jobResponse.result;
+    assert.equal((await api('jobs/' + job.id + '/run', 'POST')).status, 202);
+    await eventually(async () => (await api('jobs/' + job.id)).result.failures === 1 &&
+      (await api('incidents?state=open')).result.counts.open === 1, 5000);
+    const heartbeatResponse = await api('heartbeats', 'POST', {
+      name: 'UI heartbeat', interval: 5, grace: 1, notificationMode: 'custom',
+      notificationIds: [destination.result.id], notificationEvents: ['failure'],
+    });
+    assert.equal(heartbeatResponse.status, 201);
+    const heartbeat = heartbeatResponse.result.monitor;
+    const browser = await chromium.launch({ executablePath, headless: true });
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' });
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    const origin = (await mf.ready).origin;
+    await page.goto(origin);
+    await page.getByLabel('Owner token', { exact: true }).fill(owner);
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    await page.getByRole('link', { name: 'Jobs', exact: true }).waitFor();
+    await page.goto(origin + '/jobs/' + job.id + '/edit');
+    await page.getByRole('navigation', { name: 'Job editor sections' }).getByRole('button', { name: 'Monitoring' }).click();
+    const monitorEnabled = page.getByRole('checkbox', { name: 'Open private incidents and track monitor thresholds' });
+    assert.equal(await monitorEnabled.isChecked(), true);
+    assert.equal(await page.getByLabel('Failure threshold').inputValue(), '1');
+    assert.equal(await page.getByLabel('Recovery threshold').inputValue(), '2');
+    await page.getByLabel('Recovery threshold').fill('3');
+    await page.getByRole('button', { name: 'Save job' }).click();
+    await page.getByRole('heading', { name: 'UI monitor job', exact: true }).waitFor();
+    assert.equal((await api('jobs/' + job.id)).result.monitor.recoveryThreshold, 3);
+    await page.getByRole('link', { name: 'Operations', exact: true }).click();
+    await page.getByRole('heading', { name: 'Incidents', exact: true }).waitFor();
+    await page.getByText(/Incident after 1 failure · resolves after 3 successes · explicit/).waitFor();
+    await page.getByText(/UI monitor job failed/).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Open (1)' }).getAttribute('aria-pressed'), 'true');
+    await page.getByRole('button', { name: 'Resolved (0)' }).click();
+    await page.getByText('No resolved incidents recorded.').waitFor();
+    await page.getByRole('button', { name: 'Open (1)' }).click();
+    await page.getByRole('button', { name: 'Acknowledge' }).click();
+    await page.getByText('Incident acknowledged.').waitFor();
+    await page.goto(origin + '/heartbeats/' + heartbeat.id + '/edit');
+    const heartbeatForm = page.getByRole('form', { name: 'Heartbeat monitor settings' });
+    await heartbeatForm.getByRole('checkbox', { name: 'Failure', exact: true }).waitFor();
+    assert.equal(await heartbeatForm.getByRole('checkbox', { name: 'Failure', exact: true }).isChecked(), true);
+    assert.equal(await heartbeatForm.getByRole('checkbox', { name: 'Recovery', exact: true }).isChecked(), false);
+    await heartbeatForm.getByRole('checkbox', { name: 'Recovery', exact: true }).check();
+    await heartbeatForm.getByRole('button', { name: 'Save monitor' }).click();
+    await page.getByRole('heading', { name: 'UI heartbeat', exact: true }).waitFor();
+    assert.deepEqual((await api('heartbeats/' + heartbeat.id)).result.monitor.notificationEvents.sort(),
+      ['failure', 'recovery']);
+    assert.deepEqual(errors, []);
+  });

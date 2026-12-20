@@ -1,7 +1,13 @@
 <script lang="ts">
   import type { Notification, NotificationPolicy } from './model';
 
-  let { policy = $bindable(), targets }: { policy: NotificationPolicy; targets: Notification[] } = $props();
+  let { policy = $bindable(), targets, heartbeatHint = false }: {
+    policy: NotificationPolicy; targets: Notification[]; heartbeatHint?: boolean;
+  } = $props();
+  let heartbeatEvents = $derived(policy.events.filter(event => event === 'failure' || event === 'recovery'));
+  let heartbeatWarning = $derived(!heartbeatHint || !policy.notificationIds.length ? '' :
+    !heartbeatEvents.length ? 'Heartbeat monitors using workspace defaults receive neither Failure nor Recovery alerts because Repeated failure does not apply to heartbeats.'
+    : !heartbeatEvents.includes('failure') ? 'Heartbeat monitors using workspace defaults will not receive failure alerts because Failure is not selected.' : '');
 </script>
 
 <fieldset class="grid gap-2">
@@ -24,4 +30,8 @@
 </fieldset>
 {#if policy.events.includes('repeated')}
   <label>Consecutive failures<input type="number" min="2" max="50" bind:value={policy.threshold} required/></label>
+{/if}
+{#if heartbeatHint}
+  <p class="help">Heartbeat monitors only use Failure and Recovery events. Effective heartbeat events: {heartbeatEvents.length ? heartbeatEvents.join(', ') : 'none'}.</p>
+  {#if heartbeatWarning}<p class="field-error" role="alert">{heartbeatWarning}</p>{/if}
 {/if}

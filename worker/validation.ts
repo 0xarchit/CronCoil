@@ -1,4 +1,4 @@
-import { acceptsBody, defaultRequest, defaultSettings, effectiveRetryWrites, methods, requestBodyLimit, wakeDefaults, type Assertion, type JobInput, type NotificationPolicy, type RequestConfig, type Schedule, type Settings } from '../src/model';
+import { acceptsBody, defaultRequest, defaultSettings, effectiveRetryWrites, methods, requestBodyLimit, wakeDefaults, type Assertion, type JobInput, type JobMonitorSettings, type NotificationPolicy, type RequestConfig, type Schedule, type Settings } from '../src/model';
 import { scheduleInfo } from './engine';
 import { headerPolicyError, MAX_CONFIG_HEADERS } from './headers';
 import { destination, hostname } from './outbound';
@@ -188,9 +188,20 @@ export function readNotificationPolicy(input: Record<string, unknown>): Notifica
     threshold: integer(input.threshold ?? 3, 'Failure threshold', 2, 50),
   };
 }
+export function readMonitorPolicy(value: unknown): JobMonitorSettings | undefined {
+  if (value === undefined) return undefined;
+  const input = object(value);
+  if (typeof input.enabled !== 'boolean') invalid('Select a valid monitoring setting');
+  return {
+    enabled: input.enabled,
+    failureThreshold: integer(input.failureThreshold ?? 2, 'Monitor failure threshold', 1, 50),
+    recoveryThreshold: integer(input.recoveryThreshold ?? 1, 'Monitor recovery threshold', 1, 50),
+  };
+}
 export function readJob(input: Record<string, unknown>, settings: Settings, now: number, old?: Schedule): Omit<JobInput, 'request'> {
   const policy = readNotificationPolicy(input);
   if ('enabled' in input && typeof input.enabled !== 'boolean') invalid('Select a valid enabled value');
+  const monitor = readMonitorPolicy(input.monitor);
   return {
     name: string(input.name, 'Name', 100, 1).trim() || invalid('Enter a job name'),
     description: string(input.description ?? '', 'Description', 1000),
@@ -198,6 +209,7 @@ export function readJob(input: Record<string, unknown>, settings: Settings, now:
     enabled: input.enabled !== false,
     schedule: readSchedule(input.schedule, now, settings.minInterval, old),
     missed: choice(input.missed ?? 'skip', ['skip', 'latest'], 'Missed-run policy'),
+    ...(monitor ? { monitor } : {}),
     ...policy,
     notificationMode: choice(input.notificationMode ?? (policy.notificationIds.length ? 'custom' : 'default'),
       ['default', 'custom', 'off'], 'Notification mode'),

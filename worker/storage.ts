@@ -1,7 +1,8 @@
 import { defaultSettings, emptyNotificationDefaults, methods, type Analytics, type AnalyticsHistory, type Attempt, type HistoryRange, type Job, type JobInput, type RequestConfig, type RunEvidence, type RunHistoryPage, type RunOutcome, type Schedule, type Settings, type TimingBucket, type TimingSample, type TimingTrend } from '../src/model';
 import { meetsMinimumInterval } from './validation';
 
-const migrations = [
+type Migration = string | ((db: Store) => void);
+const migrations: Migration[] = [
   `
   CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
   CREATE TABLE sessions (digest TEXT PRIMARY KEY, csrf TEXT NOT NULL, generation TEXT NOT NULL, expires INTEGER NOT NULL);
@@ -97,17 +98,58 @@ const migrations = [
      id TEXT PRIMARY KEY, page_id TEXT NOT NULL, started INTEGER NOT NULL,
      resolved INTEGER, archived_at INTEGER NOT NULL, config TEXT NOT NULL);
    CREATE INDEX IF NOT EXISTS status_incident_archive_page ON status_incident_archive(page_id, started DESC);`,
+  (db: Store) => {
+    const ensure = (table: string, column: string, definition: string) => {
+      if (db.rows<{ name: string }>(`PRAGMA table_info(${table})`).some(item => item.name === column)) return false;
+      db.write(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+      return true;
+    };
+    ensure('notifications', 'revision', 'INTEGER NOT NULL DEFAULT 1');
+    ensure('heartbeats', 'revision', 'INTEGER NOT NULL DEFAULT 1');
+    ensure('heartbeats', 'pending_failure_id', 'TEXT');
+    ensure('deliveries', 'event_id', 'TEXT');
+    // Nullable so deliveries queued by an older Worker after rollback keep missing recipient revisions.
+    if (ensure('deliveries', 'target_revision', 'INTEGER')) {
+      db.write('UPDATE deliveries SET target_revision = 1 WHERE target_revision IS NULL');
+    }
+    // Consecutive-success streak so monitor recovery thresholds work without scanning run history.
+    ensure('jobs', 'successes', 'INTEGER NOT NULL DEFAULT 0');
+    ensure('jobs', 'pending_failure_id', 'TEXT');
+    db.write(`CREATE TABLE IF NOT EXISTS monitor_transitions (
+      id TEXT PRIMARY KEY, subject TEXT NOT NULL, kind TEXT NOT NULL, sequence INTEGER NOT NULL,
+      event TEXT NOT NULL, at INTEGER NOT NULL, batch TEXT, detail TEXT, UNIQUE(subject, sequence))`);
+    db.write('CREATE INDEX IF NOT EXISTS monitor_transitions_subject ON monitor_transitions(subject, sequence DESC)');
+    db.write('CREATE INDEX IF NOT EXISTS monitor_transitions_at ON monitor_transitions(at)');
+    db.write(`CREATE TABLE IF NOT EXISTS heartbeat_failures (
+      client TEXT PRIMARY KEY, minute INTEGER NOT NULL, count INTEGER NOT NULL)`);
+    db.write('CREATE INDEX IF NOT EXISTS heartbeat_failures_minute ON heartbeat_failures(minute)');
+    db.write('CREATE INDEX IF NOT EXISTS deliveries_event ON deliveries(event_id)');
+    // Reconcile legacy heartbeat policies that still point at removed destinations (M01).
+    for (const row of db.rows<{ id: string; notification_policy: string }>(
+      'SELECT id, notification_policy FROM heartbeats WHERE notification_policy IS NOT NULL')) {
+      try {
+        const policy = JSON.parse(row.notification_policy) as { mode?: string; notificationIds?: unknown };
+        if (policy.mode !== 'custom' || !Array.isArray(policy.notificationIds)) continue;
+        const ids = policy.notificationIds.filter((id): id is string => typeof id === 'string' &&
+          !!db.one('SELECT 1 FROM notifications WHERE id = ? LIMIT 1', id));
+        if (ids.length === policy.notificationIds.length) continue;
+        db.write('UPDATE heartbeats SET notification_policy = ?, revision = revision + 1 WHERE id = ?',
+          JSON.stringify({ ...policy, notificationIds: ids }), row.id);
+      } catch { /* Keep malformed legacy policy readable by the runtime fallbacks. */ }
+    }
+  },
 ];
 export type JobRow = {
   id: string; name: string; config: string; method: string; origin: string; has_auth: number;
   revision: number; enabled: number; next: number | null; last: string | null;
-  failures: number; completed: number; deleted: number; execution_revision: number;
+  failures: number; successes: number; pending_failure_id: string | null; completed: number; deleted: number; execution_revision: number;
 };
 export type RunRow = {
   id: string; job_id: string; job_name: string; revision: number; source: 'scheduled' | 'manual';
   scheduled: number; attempt: number; due: number; lease: string | null; lease_until: number | null;
 };
-export type DeliveryRow = { id: string; target: string; message: string; tries: number; lease: string | null };
+export type DeliveryRow = { id: string; target: string; message: string; tries: number; lease: string | null;
+  event?: string; event_id?: string | null; target_revision?: number | null };
 export const DAY = 86400000;
 export const utcDay = (now: number) => Math.floor(now / DAY) * DAY;
 function historyWindow(now: number, range: HistoryRange) {
@@ -138,7 +180,9 @@ export class Store {
       this.write('CREATE TABLE IF NOT EXISTS migrations (version INTEGER PRIMARY KEY)');
       const version = this.value('SELECT COALESCE(MAX(version), 0) AS value FROM migrations');
       for (let i = version; i < migrations.length; i++) {
-        this.write(migrations[i]);
+        const migration = migrations[i];
+        if (typeof migration === 'function') migration(this);
+        else this.write(migration);
         this.write('INSERT INTO migrations VALUES (?)', i + 1);
       }
       return version < migrations.length;
@@ -176,6 +220,15 @@ export class Store {
       ? config.notificationIds.filter(id => typeof id === 'string') : [];
     const events = Array.isArray(config.events)
       ? config.events.filter(event => event === 'failure' || event === 'repeated' || event === 'recovery') : ['failure'];
+    const rawMonitor = config.monitor && typeof config.monitor === 'object' && !Array.isArray(config.monitor)
+      ? config.monitor as Partial<JobInput['monitor']> : undefined;
+    const monitor = rawMonitor && typeof rawMonitor.enabled === 'boolean' ? {
+      enabled: rawMonitor.enabled,
+      failureThreshold: typeof rawMonitor.failureThreshold === 'number' && Number.isSafeInteger(rawMonitor.failureThreshold) &&
+        rawMonitor.failureThreshold >= 1 && rawMonitor.failureThreshold <= 50 ? rawMonitor.failureThreshold : 2,
+      recoveryThreshold: typeof rawMonitor.recoveryThreshold === 'number' && Number.isSafeInteger(rawMonitor.recoveryThreshold) &&
+        rawMonitor.recoveryThreshold >= 1 && rawMonitor.recoveryThreshold <= 50 ? rawMonitor.recoveryThreshold : 1,
+    } : undefined;
     return {
       name: typeof config.name === 'string' ? config.name : '',
       description: typeof config.description === 'string' ? config.description : '',
@@ -183,6 +236,7 @@ export class Store {
       enabled: config.enabled !== false,
       schedule: config.schedule as Schedule,
       missed: config.missed === 'latest' ? 'latest' : 'skip',
+      ...(monitor ? { monitor } : {}),
       notificationIds: [...new Set(notificationIds)],
       events: [...new Set(events.length ? events : ['failure'])] as ('failure' | 'repeated' | 'recovery')[],
       threshold: typeof config.threshold === 'number' && Number.isSafeInteger(config.threshold)
@@ -217,6 +271,7 @@ export class Store {
     const delivery = this.one<{ at: number | null }>('SELECT MIN(finished) AS at FROM deliveries')?.at;
     const monitorHistory = scope === 'all' ? this.one<{ at: number | null }>(`SELECT MIN(at) AS at FROM (
       SELECT MIN(resolved) AS at FROM incidents UNION ALL SELECT MIN(ends) FROM maintenance
+      UNION ALL SELECT MIN(at) FROM monitor_transitions
     )`)?.at : null;
     const child = Math.min(attempt ?? Infinity, delivery ?? Infinity);
     // A childless run can only move the deadline earlier than the first expiring attempt or delivery.
@@ -247,10 +302,16 @@ export class Store {
     removed += this.write(`DELETE FROM runs WHERE id IN (SELECT id FROM runs r WHERE finished <= ?
       AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.run_id = r.id)
       AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.run_id = r.id) LIMIT 100)`, cutoff);
+    removed += this.write(`DELETE FROM monitor_transitions WHERE id IN (SELECT t.id FROM monitor_transitions t
+      WHERE t.at <= ? AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.event_id = t.id AND d.finished IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM heartbeats h WHERE h.pending_failure_id = t.id)
+        AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.pending_failure_id = t.id)
+      ORDER BY t.at LIMIT 100)`, cutoff);
     removed += this.write(`DELETE FROM jobs WHERE id IN (SELECT id FROM jobs j WHERE deleted = 1
       AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.job_id = j.id) LIMIT 100)`);
     this.write('DELETE FROM daily_attempts WHERE day < ?', utcDay(now) - 30 * DAY);
     this.write('DELETE FROM sessions WHERE expires <= ?', now);
+    this.write('DELETE FROM heartbeat_failures WHERE minute < ?', Math.floor(now / 60000) - 5);
     this.set('cleanupAt', removed >= 100 ? now + 300000 : 0);
   }
   logs(filters: URLSearchParams, now: number) {
@@ -306,7 +367,7 @@ export class Store {
     return {
       attempts: this.rows(`SELECT id, started, attempt, status, outcome, duration, drift, error, readiness
         FROM attempts WHERE run_id = ? ORDER BY attempt ASC`, run),
-      deliveries: this.rows(`SELECT d.id, n.name, d.event, d.tries, d.finished, d.error
+      deliveries: this.rows(`SELECT d.id, n.name, d.event, d.tries, d.finished, d.error, d.event_id AS eventId
         FROM deliveries d LEFT JOIN notifications n ON d.target = n.id WHERE d.run_id = ? ORDER BY d.id`, run),
       run: { state: summary.state, finished: summary.finished, responseMs: summary.response_ms,
         attempts: summary.attempts ?? null, readiness: summary.readiness ?? null },
@@ -385,8 +446,10 @@ export class Store {
         (job ? ' AND id = ?' : '') + ' ORDER BY next LIMIT 6', ...args);
     return { ...counts, recent, upcoming: upcoming.map(({ config, ...row }) => {
       if (config === undefined) return row;
-      const { schedule, tags } = this.config({ config });
-      return { ...row, kind: tags.some(tag => tag.toLowerCase() === 'monitor') ? 'monitor' : schedule.kind.type };
+      const { schedule, tags, monitor } = this.config({ config });
+      const monitored = monitor ? monitor.enabled : tags.some(tag => tag.toLowerCase() === 'monitor') ||
+        !!this.one('SELECT 1 FROM job_monitors WHERE job_id = ? LIMIT 1', row.id);
+      return { ...row, kind: monitored ? 'monitor' : schedule.kind.type };
     }) };
   }
   analytics(now: number, job?: string): Analytics {

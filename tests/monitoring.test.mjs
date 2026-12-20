@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtemp, readdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -650,4 +651,803 @@ test('public health follows execution identity, interruptions, period aggregatio
   assert.match(await markupOf(fortnight.page), /No recent scheduled results/);
 
   assert.equal(await healthOf(explicitStale.page), 'Degraded Performance');
+});
+
+test('deleting notification destinations reconciles heartbeat policies and migration cleans stale references', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'monitor-destinations-'));
+  let mf = await runtime({ persist, onFetch: () => new Response(null, { status: 204 }) });
+  t.after(() => mf?.dispose());
+  let api = await login(mf);
+  const { result: prefs } = await api('settings');
+  assert.equal((await putSettings(api, { ...prefs, allowlist: [receiver] })).status, 200);
+  const createDestination = async name => {
+    const response = await api('notifications', 'POST', {
+      type: 'webhook', name, url: 'https://' + receiver + '/' + encodeURIComponent(name),
+    });
+    assert.equal(response.status, 201);
+    return response.result;
+  };
+  const alpha = await createDestination('Alpha');
+  const bravo = await createDestination('Bravo');
+  const charlie = await createDestination('Charlie');
+  assert.equal((await api('notifications/defaults', 'PUT', {
+    notificationIds: [alpha.id, bravo.id], events: ['failure', 'recovery'], threshold: 2,
+  })).status, 200);
+  const custom = await api('heartbeats', 'POST', {
+    name: 'Custom heartbeat', interval: 5, grace: 1, notificationMode: 'custom',
+    notificationIds: [alpha.id, bravo.id], notificationEvents: ['failure'],
+  });
+  assert.equal(custom.status, 201);
+  const customId = custom.result.monitor.id;
+  const customRevision = custom.result.monitor.revision;
+  const off = await api('heartbeats', 'POST', {
+    name: 'Off heartbeat', interval: 5, grace: 1, notificationMode: 'off',
+  });
+  assert.equal(off.status, 201);
+  const offId = off.result.monitor.id;
+
+  assert.equal((await api('notifications/' + alpha.id, 'DELETE')).status, 200);
+  const afterAlpha = (await api('heartbeats/' + customId)).result.monitor;
+  assert.equal(afterAlpha.notificationMode, 'custom');
+  assert.deepEqual(afterAlpha.notificationIds, [bravo.id]);
+  assert.deepEqual(afterAlpha.notificationEvents, ['failure']);
+  assert.equal(afterAlpha.notificationWarning, null);
+  assert.ok(afterAlpha.revision > customRevision);
+  assert.deepEqual((await api('notifications')).result.defaults.notificationIds, [bravo.id]);
+  const saved = await api('heartbeats/' + customId, 'PUT', {
+    name: 'Custom heartbeat', interval: 5, grace: 1, notificationMode: 'custom',
+    notificationIds: [bravo.id], notificationEvents: ['failure'], revision: afterAlpha.revision,
+  });
+  assert.equal(saved.status, 200);
+  assert.deepEqual(saved.result.notificationIds, [bravo.id]);
+
+  assert.equal((await api('notifications/' + bravo.id, 'DELETE')).status, 200);
+  const afterBravo = (await api('heartbeats/' + customId)).result.monitor;
+  assert.equal(afterBravo.notificationMode, 'custom');
+  assert.deepEqual(afterBravo.notificationIds, []);
+  assert.deepEqual(afterBravo.notificationEvents, ['failure']);
+  assert.match(afterBravo.notificationWarning, /No destinations are selected/);
+  const offAfter = (await api('heartbeats/' + offId)).result.monitor;
+  assert.equal(offAfter.notificationMode, 'off');
+  assert.deepEqual(offAfter.effectiveEvents, []);
+  assert.equal(offAfter.notificationWarning, null);
+
+  const legacy = await api('heartbeats', 'POST', {
+    name: 'Legacy policy heartbeat', interval: 5, grace: 1, notificationMode: 'custom',
+    notificationIds: [charlie.id], notificationEvents: ['recovery'],
+  });
+  assert.equal(legacy.status, 201);
+  const legacyId = legacy.result.monitor.id;
+  const legacyRevision = legacy.result.monitor.revision;
+  assert.equal((await api('heartbeats/' + customId, 'PUT', {
+    name: 'Custom heartbeat', interval: 5, grace: 1, notificationMode: 'off', revision: afterBravo.revision,
+  })).status, 200);
+  await mf.dispose();
+  mf = undefined;
+  const db = await openDatabase(persist);
+  try {
+    assert.equal(db.prepare('SELECT MAX(version) AS version FROM migrations').get().version, 20);
+    db.prepare('DELETE FROM notifications WHERE id = ?').run(charlie.id);
+    db.prepare('DELETE FROM migrations WHERE version >= 20').run();
+  } finally { db.close(); }
+  mf = await runtime({ persist, onFetch: () => new Response(null, { status: 204 }) });
+  api = await login(mf);
+  const migrated = (await api('heartbeats/' + legacyId)).result.monitor;
+  assert.equal(migrated.notificationMode, 'custom');
+  assert.deepEqual(migrated.notificationIds, []);
+  assert.deepEqual(migrated.notificationEvents, ['recovery']);
+  assert.match(migrated.notificationWarning, /No destinations are selected/);
+  assert.ok(migrated.revision > legacyRevision);
+});
+
+test('maintenance-end reevaluation alerts missed heartbeats once and respects recovery before or after the window', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'monitor-maintenance-heartbeat-'));
+  const alerts = [];
+  const onFetch = async req => {
+    if (new URL(req.url).pathname === '/notify') {
+      alerts.push(await req.text());
+      return new Response(null, { status: 204 });
+    }
+    return new Response(null, { status: 503 });
+  };
+  let mf = await runtime({ persist, onFetch });
+  t.after(() => mf?.dispose());
+  let api = await login(mf);
+  await configureAlerts(api);
+  const createHeartbeat = async name => {
+    const response = await api('heartbeats', 'POST', { name, interval: 5, grace: 0 });
+    assert.equal(response.status, 201);
+    return response.result;
+  };
+  const first = await createHeartbeat('Maintenance missed');
+  assert.equal((await api('maintenance', 'POST', {
+    name: 'Planned maintenance', subjects: [first.monitor.id], starts: Date.now() - 1000, ends: Date.now() + 2500,
+  })).status, 201);
+  const second = await createHeartbeat('Maintenance recovered');
+  const secondEnd = Date.now() + 4500;
+  assert.equal((await api('maintenance', 'POST', {
+    name: 'Planned maintenance two', subjects: [second.monitor.id], starts: Date.now() - 1000, ends: secondEnd,
+  })).status, 201);
+  await mf.dispose();
+  mf = undefined;
+  const db = await openDatabase(persist);
+  try {
+    const now = Date.now();
+    db.prepare("UPDATE heartbeats SET state = 'healthy', last_ping = ?, deadline = ? WHERE id = ?")
+      .run(now - 6 * 60_000, now + 300, first.monitor.id);
+    db.prepare("UPDATE heartbeats SET state = 'healthy', last_ping = ?, deadline = ? WHERE id = ?")
+      .run(now - 6 * 60_000, now + 450, second.monitor.id);
+  } finally { db.close(); }
+  mf = await runtime({ persist, onFetch });
+  api = await login(mf);
+  assert.equal((await api('session')).status, 200);
+  const ping = (item, token) => mf.dispatchFetch(origin + '/api/v1/heartbeat/' + item.id, {
+    method: 'POST', headers: { authorization: 'Bearer ' + token },
+  });
+  const heartbeatOf = async id => (await api('heartbeats/' + id)).result;
+  await eventually(async () => (await heartbeatOf(first.monitor.id)).monitor.state === 'overdue' &&
+    (await heartbeatOf(second.monitor.id)).monitor.state === 'overdue', 5000);
+  assert.equal(alerts.length, 0);
+  assert.equal((await ping(second.monitor, second.token)).status, 204);
+  const recoveredEarly = await heartbeatOf(second.monitor.id);
+  assert.equal(recoveredEarly.monitor.state, 'healthy');
+  assert.equal(recoveredEarly.monitor.pendingRecovery, undefined);
+  assert.equal(alerts.length, 0);
+
+  await eventually(() => alerts.length >= 1, 5000);
+  assert.match(alerts[0], /Maintenance missed missed its heartbeat deadline/);
+  await new Promise(resolve => setTimeout(resolve, 250));
+  assert.equal(alerts.length, 1);
+  assert.equal((await heartbeatOf(first.monitor.id)).monitor.pendingRecovery, undefined);
+  assert.equal((await ping(first.monitor, first.token)).status, 204);
+  await eventually(() => alerts.length === 2, 5000);
+  assert.match(alerts[1], /Maintenance missed heartbeat recovered/);
+  if (Date.now() < secondEnd + 350) await new Promise(resolve => setTimeout(resolve, secondEnd + 350 - Date.now()));
+  assert.equal(alerts.length, 2, 'A failure recovered before maintenance end must not alert afterward');
+  const transitions = (await operationState(api)).transitions.filter(item => item.subject === second.monitor.id);
+  assert.deepEqual(transitions.map(item => item.event), ['recovery', 'failure']);
+});
+
+test('maintenance suppresses job failures and reevaluates them once after the window without replaying recoveries', async t => {
+  const alerts = [];
+  let jobSucceeds = false;
+  const onFetch = async req => {
+    if (new URL(req.url).pathname === '/notify') {
+      alerts.push(await req.text());
+      return new Response(null, { status: 204 });
+    }
+    return new Response(null, { status: jobSucceeds ? 204 : 503 });
+  };
+  const mf = await runtime({ onFetch });
+  t.after(() => mf.dispose());
+  const api = await login(mf);
+  const { result: prefs } = await api('settings');
+  assert.equal((await putSettings(api, { ...prefs, allowlist: [receiver] })).status, 200);
+  const destination = await api('notifications', 'POST', {
+    type: 'webhook', name: 'Maintenance alerts', url: 'https://' + receiver + '/notify',
+  });
+  assert.equal(destination.status, 201);
+  assert.equal((await api('notifications/defaults', 'PUT', {
+    notificationIds: [destination.result.id], events: ['failure', 'repeated', 'recovery'], threshold: 2,
+  })).status, 200);
+  const created = await api('jobs', 'POST', {
+    name: 'Maintained job', enabled: false,
+    schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 60 } },
+    request: { url: 'https://' + receiver + '/job' },
+  });
+  assert.equal(created.status, 201);
+  const job = created.result;
+  const jobPath = 'jobs/' + job.id;
+  const run = async () => assert.equal((await api(jobPath + '/run', 'POST')).status, 202);
+  const waitFailures = count => eventually(async () => (await api(jobPath)).result.failures === count, 5000);
+  assert.equal((await api('maintenance', 'POST', {
+    name: 'Upgrade', subjects: [job.id], starts: Date.now() - 1000, ends: Date.now() + 1800,
+  })).status, 201);
+  await run();
+  await waitFailures(1);
+  assert.equal(alerts.length, 0);
+  await run();
+  await waitFailures(2);
+  assert.equal(alerts.length, 0);
+  await eventually(() => alerts.length >= 2, 5000);
+  assert.ok(alerts.some(body => /Maintained job failed/.test(body)));
+  assert.ok(alerts.some(body => /has failed 2 times in a row/.test(body)));
+  await new Promise(resolve => setTimeout(resolve, 250));
+  assert.equal(alerts.length, 2, 'Suppressed failures are delivered once when maintenance ends');
+
+  const secondEnd = Date.now() + 2200;
+  assert.equal((await api('maintenance', 'POST', {
+    name: 'Upgrade follow-up', subjects: [job.id], starts: Date.now() - 1000, ends: secondEnd,
+  })).status, 201);
+  await run();
+  await eventually(async () => (await api(jobPath)).result.failures === 3, 5000);
+  assert.equal(alerts.length, 2);
+  jobSucceeds = true;
+  await run();
+  await eventually(async () => {
+    const current = (await api(jobPath)).result;
+    return current.failures === 0 && current.last === 'success';
+  }, 5000);
+  assert.equal(alerts.length, 2);
+  if (Date.now() < secondEnd + 350) await new Promise(resolve => setTimeout(resolve, secondEnd + 350 - Date.now()));
+  assert.equal(alerts.length, 2, 'Failures resolved before maintenance end are not replayed');
+});
+
+test('a deadline-boundary heartbeat ping records both transitions and delivers only the recovery', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'heartbeat-boundary-'));
+  const alerts = [];
+  const onFetch = async req => {
+    if (new URL(req.url).pathname === '/notify') {
+      alerts.push(await req.text());
+      return new Response(null, { status: 204 });
+    }
+    return new Response(null, { status: 204 });
+  };
+  let mf = await runtime({ persist, onFetch });
+  t.after(() => mf?.dispose());
+  let api = await login(mf);
+  await configureAlerts(api);
+  const created = await api('heartbeats', 'POST', { name: 'Boundary task', interval: 5, grace: 0 });
+  assert.equal(created.status, 201);
+  const heartbeat = created.result.monitor;
+  const token = created.result.token;
+  await mf.dispose();
+  mf = undefined;
+  const db = await openDatabase(persist);
+  const now = Date.now();
+  try {
+    db.prepare("UPDATE heartbeats SET state = 'healthy', deadline = ?, last_ping = ?, last_recovered = ? WHERE id = ?")
+      .run(now - 1500, now - 6 * 60_000, now - 6 * 60_000, heartbeat.id);
+  } finally { db.close(); }
+  mf = await runtime({ persist, onFetch });
+  api = await login(mf);
+  const response = await mf.dispatchFetch(origin + '/api/v1/heartbeat/' + heartbeat.id, {
+    method: 'POST', headers: { authorization: 'Bearer ' + token },
+  });
+  assert.equal(response.status, 204);
+  const detail = (await api('heartbeats/' + heartbeat.id)).result;
+  assert.equal(detail.monitor.state, 'healthy');
+  assert.equal(detail.history[0].event, 'recovered');
+  assert.equal(detail.history[1].event, 'missed');
+  assert.ok(detail.history[0].id && detail.history[1].id);
+  assert.notEqual(detail.history[0].id, detail.history[1].id);
+  const state = await operationState(api);
+  const transitions = state.transitions.filter(item => item.subject === heartbeat.id);
+  assert.deepEqual(transitions.map(item => item.event), ['recovery', 'failure']);
+  assert.equal(detail.history[0].id, transitions[0].id);
+  assert.equal(detail.history[1].id, transitions[1].id);
+  assert.ok(transitions[1].sequence < transitions[0].sequence);
+  const incidents = (await api('incidents?state=resolved')).result;
+  assert.equal(incidents.counts.open, 0);
+  assert.ok(incidents.rows.some(item => item.subject === heartbeat.id && item.resolved !== null));
+  await eventually(() => alerts.length >= 1, 5000);
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.equal(alerts.length, 1, 'Superseded failure delivery is suppressed');
+  assert.match(alerts[0], /Boundary task heartbeat recovered/);
+});
+
+test('heartbeat timing edits preserve overdue health and incidents until a ping', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'heartbeat-overdue-edit-'));
+  let mf = await runtime({ persist, onFetch: () => new Response(null, { status: 204 }) });
+  t.after(() => mf?.dispose());
+  let api = await login(mf);
+  const created = await api('heartbeats', 'POST', { name: 'Overdue edit', interval: 5, grace: 0 });
+  assert.equal(created.status, 201);
+  const heartbeat = created.result;
+  const page = await api('status-pages', 'POST', {
+    title: 'Overdue service', slug: 'overdue-service', published: true,
+    components: [{ sourceType: 'heartbeat', sourceId: heartbeat.monitor.id, label: 'External task' }],
+  });
+  assert.equal(page.status, 201);
+  await mf.dispose();
+  mf = undefined;
+  const db = await openDatabase(persist);
+  const now = Date.now();
+  try {
+    db.prepare("UPDATE heartbeats SET state = 'healthy', last_ping = ?, deadline = ? WHERE id = ?")
+      .run(now - 6 * 60_000, now + 300, heartbeat.monitor.id);
+  } finally { db.close(); }
+  mf = await runtime({ persist, onFetch: () => new Response(null, { status: 204 }) });
+  api = await login(mf);
+  assert.equal((await api('session')).status, 200);
+  await eventually(async () => (await api('heartbeats/' + heartbeat.monitor.id)).result.monitor.state === 'overdue', 5000);
+  const openIncidents = (await api('incidents?state=open')).result;
+  assert.equal(openIncidents.rows.filter(item => item.subject === heartbeat.monitor.id).length, 1);
+  const current = (await api('heartbeats/' + heartbeat.monitor.id)).result;
+  const edited = await api('heartbeats/' + heartbeat.monitor.id, 'PUT', {
+    name: current.monitor.name, interval: 10, grace: 2, revision: current.monitor.revision,
+  });
+  assert.equal(edited.status, 200);
+  assert.equal(edited.result.state, 'overdue');
+  assert.ok(edited.result.deadline > Date.now());
+  assert.equal(edited.result.revision, current.monitor.revision + 1);
+  const afterEdit = (await api('heartbeats/' + heartbeat.monitor.id)).result;
+  assert.equal(afterEdit.history[0].event, 'missed');
+  const stale = await api('heartbeats/' + heartbeat.monitor.id, 'PUT', {
+    name: current.monitor.name, interval: 20, grace: 2, revision: current.monitor.revision,
+  });
+  assert.equal(stale.status, 409);
+  const statusDetail = (await api('status-pages/' + page.result.id)).result;
+  assert.equal(statusDetail.componentHealth[page.result.components[0].id], 'Major Outage');
+  assert.match(await (await mf.dispatchFetch(origin + '/status/overdue-service')).text(), /Major Outage/);
+  assert.equal((await api('incidents?state=open')).result.rows.filter(item => item.subject === heartbeat.monitor.id).length, 1);
+
+  const paused = await api('heartbeats/' + heartbeat.monitor.id + '/pause', 'POST');
+  assert.equal(paused.result.state, 'paused');
+  const resumed = await api('heartbeats/' + heartbeat.monitor.id + '/resume', 'POST');
+  assert.equal(resumed.result.state, 'waiting');
+  const ping = await mf.dispatchFetch(origin + '/api/v1/heartbeat/' + heartbeat.monitor.id, {
+    method: 'POST', headers: { authorization: 'Bearer ' + heartbeat.token },
+  });
+  assert.equal(ping.status, 204);
+  const recovered = await api('heartbeats/' + heartbeat.monitor.id);
+  assert.equal(recovered.result.monitor.state, 'healthy');
+  assert.equal(recovered.result.history[0].event, 'recovered');
+  assert.equal((await api('incidents?state=open')).result.rows.filter(item => item.subject === heartbeat.monitor.id).length, 0);
+  assert.equal((await api('incidents?state=resolved')).result.rows.filter(item => item.subject === heartbeat.monitor.id).length, 1);
+});
+
+test('explicit monitor settings and tag fallback drive incident thresholds', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'monitor-settings-'));
+  let fail = true;
+  const onFetch = () => new Response(null, { status: fail ? 503 : 204 });
+  const mf = await runtime({ persist, onFetch });
+  t.after(() => mf?.dispose());
+  const api = await login(mf);
+  const { result: prefs } = await api('settings');
+  assert.equal((await putSettings(api, { ...prefs, allowlist: [receiver] })).status, 200);
+  const schedule = { timezone: 'UTC', kind: { type: 'interval', minutes: 60 } };
+  const createJob = async (name, input = {}) => {
+    const response = await api('jobs', 'POST', {
+      name, enabled: false, schedule, request: { url: 'https://' + receiver + '/' + name.replace(/\s/g, '-') }, ...input,
+    });
+    assert.equal(response.status, 201);
+    return response.result;
+  };
+  const explicit = await createJob('Explicit thresholds', {
+    monitor: { enabled: true, failureThreshold: 3, recoveryThreshold: 2 },
+  });
+  assert.deepEqual(explicit.monitor, { enabled: true, failureThreshold: 3, recoveryThreshold: 2, source: 'explicit' });
+  const tagged = await createJob('Tagged monitor', { tags: ['MONITOR'] });
+  assert.deepEqual(tagged.monitor, { enabled: true, failureThreshold: 2, recoveryThreshold: 1, source: 'tag' });
+  const unconfigured = await createJob('Unconfigured monitor');
+  assert.deepEqual(unconfigured.monitor, { enabled: false, failureThreshold: 2, recoveryThreshold: 1, source: 'none' });
+  const jobPath = job => 'jobs/' + job.id;
+  const run = async job => assert.equal((await api(jobPath(job) + '/run', 'POST')).status, 202);
+  const waitFailures = (job, count) => eventually(async () => (await api(jobPath(job))).result.failures === count, 5000);
+  const incidentsOf = async job => (await operationState(api)).incidents.filter(item => item.subject === job.id);
+
+  fail = true;
+  await run(explicit);
+  await waitFailures(explicit, 1);
+  await run(explicit);
+  await waitFailures(explicit, 2);
+  assert.equal((await incidentsOf(explicit)).length, 0);
+  await run(explicit);
+  await waitFailures(explicit, 3);
+  let open = await incidentsOf(explicit);
+  assert.equal(open.length, 1);
+  assert.equal(open[0].resolved, null);
+  fail = false;
+  await run(explicit);
+  await eventually(async () => (await api(jobPath(explicit))).result.failures === 0, 5000);
+  open = await incidentsOf(explicit);
+  assert.equal(open.length, 1);
+  assert.equal(open[0].resolved, null);
+  await run(explicit);
+  await eventually(async () => {
+    const current = await incidentsOf(explicit);
+    return current.length === 1 && current[0].resolved > 0;
+  }, 5000);
+
+  fail = true;
+  await run(tagged);
+  await waitFailures(tagged, 1);
+  assert.equal((await incidentsOf(tagged)).length, 0);
+  await run(tagged);
+  await waitFailures(tagged, 2);
+  open = await incidentsOf(tagged);
+  assert.equal(open.length, 1);
+  assert.equal(open[0].resolved, null);
+  fail = false;
+  await run(tagged);
+  open = await eventually(async () => {
+    const current = await incidentsOf(tagged);
+    return current.length === 1 && current[0].resolved > 0 && current;
+  }, 5000);
+  assert.ok(open[0].resolved);
+});
+
+test('legacy monitor aliases remain enrolled, editable, and overridable by explicit settings', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'monitor-legacy-'));
+  let fail = true;
+  const onFetch = () => new Response(null, { status: fail ? 503 : 204 });
+  let mf = await runtime({ persist, onFetch });
+  t.after(() => mf?.dispose());
+  let api = await login(mf);
+  const { result: prefs } = await api('settings');
+  assert.equal((await putSettings(api, { ...prefs, allowlist: [receiver] })).status, 200);
+  const legacy = (await api('jobs', 'POST', {
+    name: 'Legacy alias', enabled: false,
+    schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 60 } },
+    request: { url: 'https://' + receiver + '/legacy' },
+  })).result;
+  assert.deepEqual(legacy.monitor, { enabled: false, failureThreshold: 2, recoveryThreshold: 1, source: 'none' });
+  await mf.dispose();
+  mf = undefined;
+  const db = await openDatabase(persist);
+  try {
+    db.prepare('INSERT INTO job_monitors VALUES (?, ?, ?)').run(crypto.randomUUID(), legacy.id, 'Legacy alias');
+  } finally { db.close(); }
+  mf = await runtime({ persist, onFetch });
+  api = await login(mf);
+  const jobPath = 'jobs/' + legacy.id;
+  const run = async () => assert.equal((await api(jobPath + '/run', 'POST')).status, 202);
+  const waitFailures = count => eventually(async () => (await api(jobPath)).result.failures === count, 5000);
+  const incidentsOf = async () => (await operationState(api)).incidents.filter(item => item.subject === legacy.id);
+  const migrated = (await api(jobPath)).result;
+  assert.deepEqual(migrated.monitor, { enabled: true, failureThreshold: 2, recoveryThreshold: 1, source: 'legacy' });
+  fail = true;
+  await run();
+  await waitFailures(1);
+  assert.equal((await incidentsOf()).length, 0);
+  await run();
+  await waitFailures(2);
+  let open = await incidentsOf();
+  assert.equal(open.length, 1);
+  assert.equal(open[0].resolved, null);
+  const saved = await api(jobPath, 'PUT', {
+    name: 'Legacy alias renamed', description: migrated.description, tags: migrated.tags,
+    enabled: migrated.enabled, schedule: migrated.schedule, missed: migrated.missed,
+    notificationMode: migrated.notificationMode, notificationIds: migrated.notificationIds,
+    events: migrated.events, threshold: migrated.threshold, revision: migrated.revision,
+  });
+  assert.equal(saved.status, 200);
+  assert.deepEqual(saved.result.monitor, { enabled: true, failureThreshold: 2, recoveryThreshold: 1, source: 'legacy' });
+  const disabled = await api(jobPath, 'PUT', {
+    name: saved.result.name, description: saved.result.description, tags: saved.result.tags,
+    enabled: saved.result.enabled, schedule: saved.result.schedule, missed: saved.result.missed,
+    notificationMode: saved.result.notificationMode, notificationIds: saved.result.notificationIds,
+    events: saved.result.events, threshold: saved.result.threshold, revision: saved.result.revision,
+    monitor: { enabled: false, failureThreshold: 2, recoveryThreshold: 1 },
+  });
+  assert.equal(disabled.status, 200);
+  assert.deepEqual(disabled.result.monitor, { enabled: false, failureThreshold: 2, recoveryThreshold: 1, source: 'explicit' });
+  open = await incidentsOf();
+  assert.equal(open.length, 1);
+  assert.ok(open[0].resolved);
+});
+
+test('queued failure deliveries are suppressed after recovery and destination edits', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'monitor-delivery-'));
+  let jobFails = true;
+  let notifyFails = true;
+  const notifyBodies = [];
+  const onFetch = async req => {
+    if (new URL(req.url).pathname === '/notify') {
+      if (notifyFails) {
+        notifyFails = false;
+        return new Response('busy', { status: 503 });
+      }
+      notifyBodies.push(await req.text());
+      return new Response(null, { status: 204 });
+    }
+    return new Response(null, { status: jobFails ? 503 : 204 });
+  };
+  let mf = await runtime({ persist, onFetch });
+  t.after(() => mf?.dispose());
+  let api = await login(mf);
+  await configureAlerts(api);
+  const created = await api('jobs', 'POST', {
+    name: 'Delivery job', enabled: false, schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 60 } },
+    request: { url: 'https://' + receiver + '/job' },
+  });
+  assert.equal(created.status, 201);
+  const job = created.result;
+  const jobPath = 'jobs/' + job.id;
+  assert.equal((await api(jobPath + '/run', 'POST')).status, 202);
+  await eventually(async () => (await api(jobPath)).result.failures === 1, 5000);
+  await eventually(async () => {
+    const data = (await api('notifications')).result;
+    return data.deliveries.some(item => item.event === 'failure' && item.tries === 1 && item.finished === null);
+  }, 5000);
+  jobFails = false;
+  assert.equal((await api(jobPath + '/run', 'POST')).status, 202);
+  await eventually(async () => {
+    const current = (await api(jobPath)).result;
+    return current.failures === 0 && current.last === 'success';
+  }, 5000);
+  await eventually(() => notifyBodies.length === 1, 5000);
+  assert.match(notifyBodies[0], /recovered/);
+  await mf.dispose();
+  mf = undefined;
+  const db = await openDatabase(persist);
+  try {
+    const pending = db.prepare("SELECT id, event_id AS eventId FROM deliveries WHERE event = 'failure' AND finished IS NULL").all();
+    assert.equal(pending.length, 1);
+    assert.ok(pending[0].eventId);
+    db.prepare("UPDATE deliveries SET due = ? WHERE event = 'failure' AND finished IS NULL").run(Date.now() - 1000);
+  } finally { db.close(); }
+  mf = await runtime({ persist, onFetch });
+  api = await login(mf);
+  assert.equal((await api('session')).status, 200);
+  const suppressed = await eventually(async () => {
+    const data = (await api('notifications')).result;
+    const delivery = data.deliveries.find(item => item.event === 'failure');
+    return delivery && delivery.finished && /superseded/.test(delivery.error ?? '') && delivery;
+  }, 5000);
+  assert.equal(suppressed.tries, 1);
+  await mf.dispose();
+  mf = undefined;
+  const checked = await openDatabase(persist);
+  try {
+    const delivery = checked.prepare("SELECT error, finished FROM deliveries WHERE event = 'failure'").get();
+    assert.match(delivery.error, /superseded/);
+    assert.ok(delivery.finished);
+  } finally { checked.close(); }
+  assert.equal(notifyBodies.length, 1);
+
+  const secondPersist = await mkdtemp(resolve('.wrangler', 'monitor-delivery-edit-'));
+  let destinationFails = true;
+  const destinationBodies = [];
+  const onEditFetch = async req => {
+    if (new URL(req.url).pathname === '/notify') {
+      if (destinationFails) {
+        destinationFails = false;
+        return new Response('busy', { status: 503 });
+      }
+      destinationBodies.push(await req.text());
+      return new Response(null, { status: 204 });
+    }
+    return new Response(null, { status: 503 });
+  };
+  let second = await runtime({ persist: secondPersist, onFetch: onEditFetch });
+  api = await login(second);
+  await configureAlerts(api);
+  const target = (await api('notifications')).result.targets[0];
+  const secondJob = (await api('jobs', 'POST', {
+    name: 'Destination edit job', enabled: false,
+    schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 60 } },
+    request: { url: 'https://' + receiver + '/job' },
+  })).result;
+  assert.equal((await api('jobs/' + secondJob.id + '/run', 'POST')).status, 202);
+  await eventually(async () => (await api('jobs/' + secondJob.id)).result.failures === 1, 5000);
+  await eventually(async () => {
+    const data = (await api('notifications')).result;
+    return data.deliveries.some(item => item.event === 'failure' && item.tries === 1 && item.finished === null);
+  }, 5000);
+  assert.equal((await api('notifications/' + target.id, 'PUT', { name: 'Fixture renamed' })).status, 200);
+  await second.dispose();
+  second = undefined;
+  const editDb = await openDatabase(secondPersist);
+  try {
+    editDb.prepare("UPDATE deliveries SET due = ? WHERE event = 'failure' AND finished IS NULL").run(Date.now() - 1000);
+  } finally { editDb.close(); }
+  second = await runtime({ persist: secondPersist, onFetch: onEditFetch });
+  api = await login(second);
+  assert.equal((await api('session')).status, 200);
+  await eventually(async () => {
+    const data = (await api('notifications')).result;
+    const delivery = data.deliveries.find(item => item.event === 'failure');
+    return delivery && delivery.finished && /destination changed/.test(delivery.error ?? '');
+  }, 5000);
+  assert.equal(destinationBodies.length, 0);
+  await second.dispose();
+  second = undefined;
+  const finalDb = await openDatabase(secondPersist);
+  try {
+    const delivery = finalDb.prepare("SELECT error, finished FROM deliveries WHERE event = 'failure'").get();
+    assert.match(delivery.error, /destination changed/);
+    assert.ok(delivery.finished);
+  } finally { finalDb.close(); }
+});
+
+test('maintenance suppresses an already-queued failure and re-delivers it after the window', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'monitor-maintenance-queue-'));
+  const alerts = [];
+  const onFetch = async req => {
+    if (new URL(req.url).pathname === '/notify') {
+      alerts.push(await req.text());
+      return new Response(null, { status: 204 });
+    }
+    return new Response(null, { status: 503 });
+  };
+  let mf = await runtime({ persist, onFetch });
+  t.after(() => mf?.dispose());
+  let api = await login(mf);
+  await configureAlerts(api);
+  const job = (await api('jobs', 'POST', {
+    name: 'Queued failure job', enabled: false,
+    schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 60 } },
+    request: { url: 'https://' + receiver + '/job' },
+  })).result;
+  assert.equal((await api('jobs/' + job.id + '/run', 'POST')).status, 202);
+  await eventually(async () => (await api('jobs/' + job.id)).result.failures === 1, 5000);
+  await eventually(async () => {
+    const data = (await api('notifications')).result;
+    const delivery = data.deliveries.find(item => item.event === 'failure');
+    return delivery && delivery.finished && delivery;
+  }, 5000);
+  await mf.dispose();
+  mf = undefined;
+  alerts.length = 0;
+  const db = await openDatabase(persist);
+  const now = Date.now();
+  try {
+    const delivery = db.prepare("SELECT id FROM deliveries WHERE event = 'failure' ORDER BY due DESC LIMIT 1").get();
+    assert.ok(delivery);
+    db.prepare("UPDATE deliveries SET finished = NULL, lease = NULL, lease_until = NULL, tries = 0, error = NULL, due = ? WHERE id = ?")
+      .run(now - 1000, delivery.id);
+    db.prepare('INSERT INTO maintenance (id, name, subjects, starts, ends) VALUES (?, ?, ?, ?, ?)')
+      .run(crypto.randomUUID(), 'Active window', JSON.stringify([job.id]), now - 1000, now + 2500);
+  } finally { db.close(); }
+  mf = await runtime({ persist, onFetch });
+  api = await login(mf);
+  assert.equal((await api('session')).status, 200);
+  await eventually(async () => {
+    const data = (await api('notifications')).result;
+    const delivery = data.deliveries.find(item => item.event === 'failure');
+    return delivery && delivery.finished && delivery.error === 'Suppressed by maintenance' && delivery;
+  }, 5000);
+  assert.equal(alerts.length, 0);
+  await eventually(() => alerts.length >= 1, 5000);
+  assert.match(alerts[0], /Queued failure job failed/);
+  await new Promise(resolve => setTimeout(resolve, 250));
+  assert.equal(alerts.length, 1);
+});
+
+test('repeated-only defaults expose heartbeat gaps and stay silent while other policies alert', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'monitor-repeated-'));
+  const alerts = [];
+  const onFetch = async req => {
+    if (new URL(req.url).pathname === '/notify') {
+      alerts.push(await req.text());
+      return new Response(null, { status: 204 });
+    }
+    return new Response(null, { status: 204 });
+  };
+  let mf = await runtime({ persist, onFetch });
+  t.after(() => mf?.dispose());
+  let api = await login(mf);
+  await configureAlerts(api);
+  const target = (await api('notifications')).result.targets[0];
+  assert.equal((await api('notifications/defaults', 'PUT', {
+    notificationIds: [target.id], events: ['repeated'], threshold: 2,
+  })).status, 200);
+  const silent = await api('heartbeats', 'POST', { name: 'Repeated-only default', interval: 5, grace: 0 });
+  assert.equal(silent.status, 201);
+  const silentMonitor = silent.result.monitor;
+  assert.deepEqual(silentMonitor.effectiveEvents, []);
+  assert.match(silentMonitor.notificationWarning, /never send failure alerts/);
+  const listed = (await api('heartbeats')).result.find(item => item.id === silentMonitor.id);
+  assert.match(listed.notificationWarning, /never send failure alerts/);
+  const recoveryOnly = await api('heartbeats', 'POST', {
+    name: 'Recovery-only custom', interval: 5, grace: 0, notificationMode: 'custom',
+    notificationIds: [target.id], notificationEvents: ['recovery'],
+  });
+  assert.equal(recoveryOnly.status, 201);
+  assert.deepEqual(recoveryOnly.result.monitor.effectiveEvents, ['recovery']);
+  assert.match(recoveryOnly.result.monitor.notificationWarning, /Failure alerts are not selected/);
+  const failureOnly = await api('heartbeats', 'POST', {
+    name: 'Failure-only custom', interval: 5, grace: 0, notificationMode: 'custom',
+    notificationIds: [target.id], notificationEvents: ['failure'],
+  });
+  assert.equal(failureOnly.status, 201);
+  assert.deepEqual(failureOnly.result.monitor.effectiveEvents, ['failure']);
+  assert.equal(failureOnly.result.monitor.notificationWarning, null);
+  const failureId = failureOnly.result.monitor.id;
+  const renamed = await api('heartbeats/' + recoveryOnly.result.monitor.id, 'PUT', {
+    name: 'Recovery-only renamed', interval: 5, grace: 0, revision: recoveryOnly.result.monitor.revision,
+  });
+  assert.equal(renamed.status, 200);
+  assert.deepEqual(renamed.result.notificationEvents, ['recovery']);
+  await mf.dispose();
+  mf = undefined;
+  const db = await openDatabase(persist);
+  const now = Date.now();
+  try {
+    db.prepare("UPDATE heartbeats SET state = 'healthy', last_ping = ?, deadline = ? WHERE id IN (?, ?)")
+      .run(now - 6 * 60_000, now + 300, silentMonitor.id, failureId);
+  } finally { db.close(); }
+  mf = await runtime({ persist, onFetch });
+  api = await login(mf);
+  assert.equal((await api('session')).status, 200);
+  await eventually(async () => {
+    const state = await operationState(api);
+    return state.heartbeats.find(item => item.id === silentMonitor.id).state === 'overdue' &&
+      state.heartbeats.find(item => item.id === failureId).state === 'overdue';
+  }, 5000);
+  await eventually(() => alerts.length >= 1, 5000);
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0], /Failure-only custom missed its heartbeat deadline/);
+  const state = await operationState(api);
+  assert.equal(state.heartbeats.find(item => item.id === silentMonitor.id).state, 'overdue');
+  assert.equal(state.transitions.filter(item => item.subject === silentMonitor.id).length, 1);
+});
+
+test('incident pagination reaches every open incident with stable counts and keyset cursors', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'monitor-incidents-'));
+  let mf = await runtime({ persist, onFetch: () => new Response(null, { status: 204 }) });
+  t.after(() => mf?.dispose());
+  let api = await login(mf);
+  await mf.dispose();
+  mf = undefined;
+  const db = await openDatabase(persist);
+  const base = Date.now() - 100_000;
+  try {
+    const insert = db.prepare('INSERT INTO incidents (id, subject, name, opened, acknowledged, resolved) VALUES (?, ?, ?, ?, ?, ?)');
+    db.exec('BEGIN');
+    for (let index = 0; index < 57; index++) {
+      insert.run(crypto.randomUUID(), crypto.randomUUID(), 'Open ' + index, base + index * 1000, null, null);
+    }
+    for (let index = 0; index < 2; index++) {
+      const opened = base - index * 1000;
+      insert.run(crypto.randomUUID(), crypto.randomUUID(), 'Resolved ' + index, opened, null, opened + 500);
+    }
+    db.exec('COMMIT');
+  } finally { db.close(); }
+  mf = await runtime({ persist, onFetch: () => new Response(null, { status: 204 }) });
+  api = await login(mf);
+  const first = await api('incidents?state=open');
+  assert.equal(first.status, 200);
+  assert.equal(first.result.rows.length, 50);
+  assert.ok(first.result.next);
+  assert.equal(first.result.counts.open, 57);
+  assert.equal(first.result.counts.resolved, 2);
+  const second = await api('incidents?state=open&cursor=' + encodeURIComponent(first.result.next));
+  assert.equal(second.status, 200);
+  assert.equal(second.result.rows.length, 7);
+  assert.equal(second.result.next, null);
+  const all = [...first.result.rows, ...second.result.rows];
+  assert.equal(new Set(all.map(item => item.id)).size, 57);
+  for (let index = 1; index < all.length; index++) assert.ok(all[index - 1].opened >= all[index].opened);
+  assert.equal(all[56].name, 'Open 0');
+  const acknowledged = await api('incidents/' + all[56].id + '/acknowledge', 'POST');
+  assert.equal(acknowledged.status, 200);
+  assert.ok(acknowledged.result.acknowledged);
+  const resolved = await api('incidents?state=resolved');
+  assert.equal(resolved.result.rows.length, 2);
+  assert.equal(resolved.result.counts.open, 57);
+  const legacy = (await api('monitoring')).result;
+  assert.equal(legacy.incidents.length, 50);
+  assert.equal(legacy.openCount, 57);
+  assert.equal(legacy.resolvedCount, 2);
+  assert.ok(legacy.incidentNext);
+  const alias = await api('monitoring/incidents?state=open&limit=10');
+  assert.equal(alias.status, 200);
+  assert.equal(alias.result.rows.length, 10);
+  assert.ok(alias.result.next);
+  assert.equal((await api('incidents?state=bogus')).status, 400);
+  assert.equal((await api('incidents?cursor=bogus')).status, 400);
+});
+
+test('heartbeat failures are rate limited per client IP hash without blocking other clients', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'heartbeat-limit-'));
+  let mf = await runtime({ persist, onFetch: () => new Response(null, { status: 204 }) });
+  t.after(() => mf?.dispose());
+  let api = await login(mf);
+  const created = await api('heartbeats', 'POST', { name: 'Rate limited', interval: 5, grace: 0 });
+  assert.equal(created.status, 201);
+  const id = created.result.monitor.id;
+  const token = created.result.token;
+  const wrong = 'A'.repeat(43);
+  if (Date.now() % 60_000 > 55_000) await new Promise(resolve => setTimeout(resolve, 60_000 - (Date.now() % 60_000) + 50));
+  const ping = (value, address) => mf.dispatchFetch(origin + '/api/v1/heartbeat/' + id, {
+    method: 'POST', headers: { authorization: 'Bearer ' + value, 'cf-connecting-ip': address },
+  });
+  for (let index = 0; index < 30; index++) assert.equal((await ping(wrong, '203.0.113.9')).status, 401);
+  assert.equal((await ping(wrong, '203.0.113.9')).status, 429);
+  assert.equal((await ping(wrong, '203.0.113.10')).status, 401);
+  assert.equal((await ping(token, '203.0.113.10')).status, 204);
+  assert.equal((await ping(token, '203.0.113.9')).status, 429);
+  await mf.dispose();
+  mf = undefined;
+  const db = await openDatabase(persist);
+  try {
+    const key = createHash('sha256').update('croncoil-heartbeat:203.0.113.9').digest('base64');
+    const row = db.prepare('SELECT client, count FROM heartbeat_failures WHERE client = ?').get(key);
+    assert.equal(row.count, 30);
+    assert.equal(db.prepare("SELECT COUNT(*) AS count FROM heartbeat_failures WHERE client LIKE '%203.0.113%'").get().count, 0);
+  } finally { db.close(); }
 });

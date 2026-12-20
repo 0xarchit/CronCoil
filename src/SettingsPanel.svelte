@@ -138,7 +138,7 @@
 <form class="panel section settings-defaults" aria-label="Default notifications" onsubmit={submitDefaults}>
   <h2 class="icon-heading"><Bell size={18}/> Default notifications</h2>
   <p class="help">Applies to jobs using the default policy. Clear all destinations to disable default delivery.</p>
-  <NotificationFields bind:policy {targets}/>
+  <NotificationFields bind:policy {targets} heartbeatHint/>
   <button class="primary" disabled={!!busy}>{#if busy === 'defaults'}<LoaderCircle class="spin" size={16}/>{:else}<Save size={16}/>{/if} {busy === 'defaults' ? 'Saving…' : 'Save notification defaults'}</button>
 </form>
 <section class="panel section settings-destinations">

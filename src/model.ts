@@ -84,6 +84,16 @@ export interface Delivery {
   tries: number;
   finished: number | null;
   error: string | null;
+  eventId?: string | null;
+}
+export type HeartbeatAlertEvent = 'failure' | 'recovery';
+export interface JobMonitorSettings {
+  enabled: boolean;
+  failureThreshold: number;
+  recoveryThreshold: number;
+}
+export interface JobMonitor extends JobMonitorSettings {
+  source: 'explicit' | 'tag' | 'legacy' | 'none';
 }
 export interface QueueBudget {
   dailyAttempts: number;
@@ -110,13 +120,15 @@ export interface JobInput extends NotificationPolicy {
   enabled: boolean;
   schedule: Schedule;
   missed: 'skip' | 'latest';
+  monitor?: JobMonitorSettings;
   request?: Partial<RequestConfig>;
   notificationMode: NotificationMode;
   revision?: number;
 }
-export interface Job extends Omit<JobInput, 'request' | 'revision'> {
+export interface Job extends Omit<JobInput, 'request' | 'revision' | 'monitor'> {
   id: string;
   revision: number;
+  monitor: JobMonitor;
   next: number | null;
   failures: number;
   state: 'active' | 'paused' | 'completed' | 'missed' | 'expired' | 'blocked';
@@ -199,8 +211,14 @@ export interface HeartbeatMonitor {
   state: 'waiting' | 'healthy' | 'overdue' | 'disabled' | 'paused';
   notificationMode?: NotificationMode;
   notificationIds?: string[];
+  notificationEvents?: HeartbeatAlertEvent[];
+  effectiveEvents?: HeartbeatAlertEvent[];
+  notificationWarning?: string | null;
+  revision?: number;
+  /** A failure alert is pending until the active maintenance window ends. */
+  pendingRecovery?: boolean;
 }
-export interface HeartbeatEvent { at: number; event: 'received' | 'missed' | 'recovered' | 'paused' | 'resumed' }
+export interface HeartbeatEvent { at: number; event: 'received' | 'missed' | 'recovered' | 'paused' | 'resumed'; id?: string; sequence?: number }
 export interface StatusPage { slug: string; title: string; entries: { id: string; label: string }[] }
 export type PublicHealth = 'Operational' | 'Degraded Performance' | 'Partial Outage' | 'Major Outage' | 'Under Maintenance' | 'Unknown';
 export interface StatusComponent {
@@ -231,10 +249,29 @@ export interface ManagedStatusPage extends StatusPageSummary {
   components: StatusComponent[]; groups: string[]; incidents: StatusIncident[];
   componentHealth: Record<string, PublicHealth>; incidentNext?: string | null;
 }
+export interface MonitoringIncidentPage {
+  rows: Incident[];
+  next: string | null;
+  state: 'open' | 'resolved';
+  counts: { open: number; resolved: number };
+}
+export interface MonitorTransition {
+  id: string;
+  subject: string;
+  kind: 'job' | 'heartbeat';
+  sequence?: number;
+  event: 'failure' | 'recovery';
+  at: number;
+  detail?: string | null;
+}
 export interface MonitoringState {
   incidents: Incident[];
   maintenance: MaintenanceWindow[];
   heartbeats: HeartbeatMonitor[];
+  transitions?: MonitorTransition[];
+  openCount?: number;
+  resolvedCount?: number;
+  incidentNext?: string | null;
 }
 export interface Analytics {
   total: number;
