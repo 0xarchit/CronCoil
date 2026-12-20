@@ -152,7 +152,7 @@
   {#if data.usage}
     <section class="panel section">
       <div class="section-heading"><div><h2>Scheduler usage</h2><p class="help">Bounded workspace quotas and {data.usage.retentionDays}-day retained history</p></div>
-        <a class="subtle-link" href="/settings">Settings <ArrowUpRight size={14}/></a></div>
+        <a class="subtle-link" href="/settings">Workspace quotas <ArrowUpRight size={14}/></a></div>
       <dl class="details">
         <div><dt>Jobs</dt><dd>{count(data.usage.jobs)} of {count(data.usage.maxJobs)} ({count(data.usage.activeJobs)} active)</dd></div>
         <div><dt>Heartbeats</dt><dd>{count(data.usage.heartbeats)} of {count(data.usage.maxHeartbeats)}</dd></div>
