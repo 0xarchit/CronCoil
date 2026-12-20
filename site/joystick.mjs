@@ -108,12 +108,16 @@ if (nav) {
     }
   }
 
-  function setTarget(target) {
-    if (state.target === target) return;
+  function setTarget(target, pull = 0) {
+    const changed = state.target !== target;
     state.target = target;
+    if (target) target.element.style.setProperty('--magnet', pull.toFixed(3));
+    if (!changed) return;
     for (const item of items) {
-      item.element.classList.toggle('is-active', item === target);
-      item.element.classList.toggle('is-extreme', item === target && Boolean(target.action));
+      const active = item === target;
+      item.element.classList.toggle('is-active', active);
+      item.element.classList.toggle('is-extreme', active && Boolean(target.action));
+      if (!active) item.element.style.setProperty('--magnet', '0');
     }
     nav.classList.toggle('has-target', Boolean(target));
     nav.classList.toggle('is-extreme', Boolean(target?.action));
@@ -121,27 +125,24 @@ if (nav) {
     if (target && 'vibrate' in navigator) navigator.vibrate(8);
   }
 
-  function targetFor(x, y) {
+  function magnetFor(x, y) {
     const r = radius();
-    const distance = Math.hypot(x, y) / r;
-    if (distance < 0.3) return null;
-    if (y > r * 0.2) return null;
-    const angle = ((Math.atan2(-y, x) * 180) / Math.PI + 360) % 360;
+    if (Math.hypot(x, y) < r * 0.2) return { item: null, pull: 0 };
+    if (y > r * 0.3) return { item: null, pull: 0 };
     let nearest = null;
-    let difference = Infinity;
+    let nearestDistance = Infinity;
     for (const item of items) {
-      const delta = Math.abs(item.angle - angle);
-      if (delta < difference) {
-        difference = delta;
+      const distance = Math.hypot(item.x - x, item.y - y);
+      if (distance < nearestDistance) {
+        nearestDistance = distance;
         nearest = item;
       }
     }
-    if (!nearest || difference > 32) return null;
-    if (nearest.action) {
-      const extreme = distance > 0.82 && Math.abs(y) < r * 0.32;
-      return extreme ? nearest : null;
-    }
-    return distance > 0.34 ? nearest : null;
+    if (!nearest) return { item: null, pull: 0 };
+    // A generous reach means near misses still snap; actions keep a tighter zone.
+    const reach = r * (nearest.action ? 0.36 : 0.52);
+    const pull = Math.max(0, Math.min(1, 1 - nearestDistance / reach));
+    return { item: pull > 0.12 ? nearest : null, pull };
   }
 
   function expand() {
@@ -239,12 +240,12 @@ if (nav) {
       x = (x / length) * r;
       y = (y / length) * r;
     }
-    const target = targetFor(x, y);
-    setTarget(target);
-    if (target) {
-      const pull = target.action ? 0.18 : 0.12;
-      x += (target.x - x) * pull;
-      y += (target.y - y) * pull;
+    const { item, pull } = magnetFor(x, y);
+    setTarget(item, pull);
+    if (item) {
+      const strength = Math.min(0.9, pull * (item.action ? 0.85 : 0.72));
+      x += (item.x - x) * strength;
+      y += (item.y - y) * strength;
     }
     springTo(x, y);
   });

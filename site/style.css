@@ -33,13 +33,23 @@ body {
   text-rendering: optimizeLegibility;
 }
 body, figure, p, h1, h2, h3, ol, ul, dl, dd, pre { margin: 0 }
-img { display: block; max-width: 100%; height: auto }
-a { color: inherit; text-decoration: none }
+img { display: block; max-width: 100%; height: auto; -webkit-user-drag: none }
+a { color: inherit; text-decoration: none; -webkit-user-drag: none }
 button, input { font: inherit }
 button, a[href] { cursor: pointer }
 ::selection { background: var(--mint); color: #0b1416 }
 :focus-visible { outline: 3px solid var(--amber); outline-offset: 4px; border-radius: 2px }
 [hidden] { display: none !important }
+
+@media (hover: none), (pointer: coarse) {
+  body { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none }
+  pre, .install-command, .popup-command, .terminal-preview,
+  pre *, .install-command *, .popup-command * {
+    -webkit-user-select: text;
+    user-select: text;
+    -webkit-touch-callout: default;
+  }
+}
 
 .wrap { width: min(1240px, 90%); margin-inline: auto }
 .page-top { position: absolute; top: 0; left: 0; width: 1px; height: 1px }
@@ -397,6 +407,18 @@ h3 { font-size: 1.32rem; line-height: 1.2; letter-spacing: -.03em; font-weight: 
   background: rgb(42 34 24 / 88%);
   box-shadow: 0 0 0 1px rgb(255 193 124 / 16%), 0 0 30px -8px rgb(255 193 124 / 30%), 0 22px 44px -22px #000;
 }
+.joystick-option::after {
+  content: "";
+  position: absolute;
+  inset: -7px;
+  border: 1px solid rgb(165 234 210 / 38%);
+  border-radius: 50%;
+  opacity: calc(var(--magnet, 0) * .85);
+  transform: scale(calc(.75 + var(--magnet, 0) * .45));
+  transition: opacity .18s, transform .35s var(--ease);
+  pointer-events: none;
+}
+.joystick-option.is-extreme::after { border-color: rgb(255 193 124 / 55%) }
 .option-icon { display: grid; place-items: center; transition: transform .25s var(--ease) }
 .joystick-option.is-active .option-icon, .joystick-option.is-extreme .option-icon { transform: scale(1.12) }
 .option-label {
@@ -630,8 +652,8 @@ html.has-cursor:has(dialog[open]) .cursor { display: none }
   .section-head .overline, .story-head .overline { grid-column: auto }
   .card-status { grid-template-columns: 1fr }
   .run-story { grid-template-columns: 1fr; gap: 1.1rem; margin-top: 1.8rem }
-  .trace-panel { position: relative; top: auto; z-index: 0 }
-  .trace-panel .trace-art { width: 100%; height: auto; aspect-ratio: 440 / 404; min-height: 0 }
+  .trace-panel { position: sticky; top: 86px; z-index: 2; box-shadow: 0 24px 50px -30px #000 }
+  .trace-panel .trace-art { width: 100%; height: auto; aspect-ratio: 440 / 404; max-height: min(36svh, 320px); min-height: 0 }
   .trace-label text { font-size: 14px }
   .trace-hud { padding: .5rem .7rem; font-size: .58rem; letter-spacing: .06em }
   .run-story .chapters li { min-height: 240px; padding: 24px 0 24px 26px }
@@ -651,6 +673,7 @@ html.has-cursor:has(dialog[open]) .cursor { display: none }
   .install-command code { flex: 1 1 auto }
   .product-card { padding: 1rem }
   .terminal-preview pre { font-size: .72rem }
+  .trace-panel { top: 74px }
   .footer-mark { -webkit-text-stroke-width: .8px }
 }
 @media (max-width: 460px) {

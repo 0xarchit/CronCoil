@@ -32,3 +32,17 @@ wireCopy(
   document.querySelector('#quickstart-command'),
   document.querySelector('#quickstart-status'),
 );
+
+// Long-press menus and native drags stay off the page, except on command blocks.
+const commandArea = 'pre, .install-command, .popup-command, .terminal-preview';
+let lastPointerType = 'mouse';
+window.addEventListener('pointerdown', event => { lastPointerType = event.pointerType; }, true);
+document.addEventListener('contextmenu', event => {
+  if (lastPointerType === 'mouse') return;
+  if (event.target.closest(commandArea)) return;
+  event.preventDefault();
+});
+document.addEventListener('dragstart', event => {
+  if (event.target.closest(commandArea)) return;
+  event.preventDefault();
+});
