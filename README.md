@@ -1,4 +1,21 @@
-<h1><img src="brand/croncoil-logo.svg" alt="CronCoil" width="330"></h1>
+<p align="center">
+  <img src="brand/croncoil-logo.svg" alt="CronCoil" width="330">
+</p>
+
+<div align="center">
+  <table>
+    <tr>
+      <td align="center"><strong>CronCoil · launch film</strong></td>
+    </tr>
+    <tr>
+      <td align="center">
+        <video src="brand/launch.mp4" poster="brand/croncoil-banner.png" controls playsinline width="640">
+          <a href="brand/launch.mp4">Watch the launch film</a>
+        </video>
+      </td>
+    </tr>
+  </table>
+</div>
 
 **A self-hosted scheduler for HTTP requests and uptime checks.**
 
