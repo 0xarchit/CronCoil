@@ -180,6 +180,7 @@
       <StatusBadge label={labels[item.state]} tone={tone(item.state)}/>
       <dl><dt>Expected interval</dt><dd>{item.interval} minutes</dd><dt>Grace period</dt><dd>{item.grace} minutes</dd>
         <dt>Last heartbeat</dt><dd>{when(item.lastPing, timezone)}</dd>
+        {#if item.lastStart}<dt>Last start signal</dt><dd>{when(item.lastStart, timezone)}</dd>{/if}
         <dt>Next expected</dt><dd>{when(item.deadline === null ? null : item.deadline - item.grace * 60_000, timezone)}</dd>
         <dt>Deadline</dt><dd>{when(item.deadline, timezone)}</dd>
         <dt>Notifications</dt><dd>{item.notificationMode === 'custom' ? 'Selected destinations' : item.notificationMode === 'off' ? 'Off' : 'Workspace defaults'}</dd>
@@ -187,6 +188,7 @@
       {#if item.notificationWarning}<p class="field-error" role="alert">{item.notificationWarning}</p>{/if}
       {#if item.pendingRecovery}<p class="help" role="status">A failure alert is waiting for the active maintenance window to end.</p>{/if}
       <label>Heartbeat URL<input readonly value={heartbeatUrl(item.id)}/></label>
+      <p class="help">POST to the URL for success, or append <code>/start</code>, <code>/success</code>, or <code>/fail</code>.</p>
       <div class="actions"><button type="button" onclick={() => item && copy(heartbeatUrl(item.id))}>Copy URL</button>
         {#if item.state !== 'disabled'}<button type="button" disabled={pending} onclick={event => item && act(item, item.state === 'paused' ? 'resume' : 'pause', event.currentTarget)}>{item.state === 'paused' ? 'Resume' : 'Pause'}</button>{/if}
         <button type="button" disabled={pending} onclick={event => item && act(item, 'rotate', event.currentTarget)}>{item.state === 'disabled' ? 'Generate token' : 'Rotate token'}</button>

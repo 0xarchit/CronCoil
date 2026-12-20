@@ -7,9 +7,9 @@ import { ApiError, integer, invalid, string } from './validation';
 
 const minute = 60_000;
 export const objectId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-type HeartbeatRow = Omit<HeartbeatMonitor, 'lastPing' | 'lastMissed' | 'lastRecovered'> & {
+type HeartbeatRow = Omit<HeartbeatMonitor, 'lastPing' | 'lastStart' | 'lastMissed' | 'lastRecovered'> & {
   history: string; notification_policy: string | null; pending_failure_id: string | null;
-  token_digest: string | null; last_ping: number | null; last_missed: number | null; last_recovered: number | null;
+  token_digest: string | null; last_ping: number | null; last_start?: number | null; last_missed: number | null; last_recovered: number | null;
 };
 type WindowRow = Omit<MaintenanceWindow, 'subjects'> & { subjects: string };
 type Transition = { id: string; sequence: number };
@@ -303,7 +303,7 @@ export class Monitoring {
     return this.heartbeatView(this.heartbeat(id)!);
   }
   private heartbeatView(row: HeartbeatRow, defaults = this.db.notificationDefaults()): HeartbeatMonitor {
-    const { id, name, interval, grace, last_ping: lastPing, deadline, state, last_missed: lastMissed,
+    const { id, name, interval, grace, last_ping: lastPing, last_start: lastStart = null, deadline, state, last_missed: lastMissed,
       last_recovered: lastRecovered, revision, pending_failure_id: pendingFailureId } = row;
     const custom = this.customPolicy(row);
     const mode = custom?.mode ?? 'default';
@@ -321,7 +321,7 @@ export class Monitoring {
       : !configured.includes('failure') ? (mode === 'default'
         ? 'Workspace defaults never send failure alerts, so this monitor stays silent when its deadline passes.'
         : 'Failure alerts are not selected, so this monitor stays silent when its deadline passes.') : null;
-    return { id, name, interval, grace, lastPing, deadline, state, lastMissed, lastRecovered, revision,
+    return { id, name, interval, grace, lastPing, lastStart, deadline, state, lastMissed, lastRecovered, revision,
       notificationMode: mode, notificationIds, notificationEvents: configured,
       effectiveEvents: mode === 'off' ? [] : configured, notificationWarning: warning,
       pendingRecovery: pendingFailureId ? true : undefined };
@@ -378,15 +378,35 @@ export class Monitoring {
   release(slot: { key: string; minute: number }) {
     this.db.write('UPDATE heartbeat_failures SET count = MAX(count - 1, 0) WHERE client = ? AND minute = ?', slot.key, slot.minute);
   }
-  private pingTarget(id: string, digest: string, now: number) {
+  private pingTarget(id: string, digest: string, now: number, status: 'start' | 'success' | 'fail' = 'success') {
     const row = this.heartbeat(id);
     if (!row?.token_digest || row.token_digest !== digest) throw new ApiError(401, 'heartbeat_credentials', 'Invalid heartbeat credentials');
-    return row.state !== 'paused' && (row.last_ping === null || now - row.last_ping >= row.interval * minute / 2) ? row : undefined;
+    if (row.state === 'paused') return undefined;
+    if (status === 'success' && row.last_ping !== null && now - row.last_ping < row.interval * minute / 2) return undefined;
+    return row;
   }
-  canPing(id: string, digest: string, now: number) { return !!this.pingTarget(id, digest, now); }
-  ping(id: string, digest: string, now: number) {
-    const row = this.pingTarget(id, digest, now);
+  canPing(id: string, digest: string, now: number, status: 'start' | 'success' | 'fail' = 'success') {
+    return !!this.pingTarget(id, digest, now, status);
+  }
+  ping(id: string, digest: string, now: number, report: { status?: 'start' | 'success' | 'fail'; message?: string } = {}) {
+    const status = report.status ?? 'success';
+    const row = this.pingTarget(id, digest, now, status);
     if (!row) return;
+    if (status === 'start') {
+      this.db.write('UPDATE heartbeats SET last_start = ?, history = ? WHERE id = ?',
+        now, JSON.stringify(this.history(row, [{ event: 'started', at: now }])), id);
+      return;
+    }
+    if (status === 'fail') {
+      const detail = report.message?.trim() ? row.name + ' reported failure: ' + report.message.trim().slice(0, 120)
+        : row.name + ' reported failure';
+      const failure = this.recordTransition(row.id, 'heartbeat', 'failure', detail, now, 'ping-fail');
+      this.openIncident(row.id, row.name, now);
+      this.heartbeatAlert({ ...row, state: 'overdue' }, 'failure', now, failure);
+      this.db.write(`UPDATE heartbeats SET state = 'overdue', last_missed = ?, history = ? WHERE id = ?`,
+        now, JSON.stringify(this.history(row, [{ event: 'failed', at: now, id: failure.id, sequence: failure.sequence }])), id);
+      return;
+    }
     const missed = row.state !== 'overdue' && row.deadline !== null && row.deadline <= now;
     const recovered = missed || row.state === 'overdue' || this.hasOpenIncident(row.id);
     const entries: HeartbeatEvent[] = [];
@@ -553,6 +573,8 @@ export class Monitoring {
   deliver(run: string, policy: NotificationPolicy, event: NotificationPolicy['events'][number], message: string, now: number,
       eventId?: string | null) {
     for (const target of policy.notificationIds) {
+      if (eventId && this.db.one('SELECT 1 FROM deliveries WHERE target = ? AND event_id = ? AND event = ? LIMIT 1',
+          target, eventId, event)) continue;
       const revision = this.db.one<{ revision: number }>('SELECT revision FROM notifications WHERE id = ?', target)?.revision ?? 1;
       this.db.write('INSERT OR IGNORE INTO deliveries (id, run_id, target, event, message, due, event_id, target_revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
         run + ':' + target + ':' + event, run, target, event, message, now, eventId ?? null, revision);

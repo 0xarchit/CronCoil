@@ -1,4 +1,4 @@
-import { defaultSettings, emptyNotificationDefaults, methods, type Analytics, type AnalyticsHistory, type Attempt, type Delivery, type DeliveryPage, type HistoryRange, type Job, type JobInput, type RequestConfig, type RunEvidence, type RunHistoryPage, type RunOutcome, type Schedule, type Settings, type TimingBucket, type TimingSample, type TimingTrend } from '../src/model';
+import { defaultSettings, emptyNotificationDefaults, methods, type Analytics, type AnalyticsHistory, type Attempt, type Delivery, type DeliveryPage, type HistoryRange, type Job, type JobInput, type JobUsage, type QueueBudget, type RequestConfig, type RunEvidence, type RunHistoryPage, type RunOutcome, type Schedule, type SchedulerUsage, type Settings, type TimingBucket, type TimingSample, type TimingTrend } from '../src/model';
 import { meetsMinimumInterval } from './validation';
 
 type Migration = string | ((db: Store) => void);
@@ -142,11 +142,21 @@ const migrations: Migration[] = [
   `CREATE INDEX IF NOT EXISTS attempts_outcome_time ON attempts(outcome, started DESC, id DESC);
    CREATE INDEX IF NOT EXISTS attempts_job_outcome ON attempts(job_id, outcome, started DESC, id DESC);
    CREATE INDEX IF NOT EXISTS deliveries_history ON deliveries(due DESC, id DESC);`,
+  // Additive nullable columns for webhook job triggers and heartbeat start reporting.
+  (db: Store) => {
+    const ensure = (table: string, column: string, definition: string) => {
+      if (db.rows<{ name: string }>(`PRAGMA table_info(${table})`).some(item => item.name === column)) return;
+      db.write(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    };
+    ensure('jobs', 'trigger_digest', 'TEXT');
+    ensure('heartbeats', 'last_start', 'INTEGER');
+  },
 ];
 export type JobRow = {
   id: string; name: string; config: string; method: string; origin: string; has_auth: number;
   revision: number; enabled: number; next: number | null; last: string | null;
   failures: number; successes: number; pending_failure_id: string | null; completed: number; deleted: number; execution_revision: number;
+  trigger_digest?: string | null;
 };
 export type RunRow = {
   id: string; job_id: string; job_name: string; revision: number; source: 'scheduled' | 'manual';
@@ -489,5 +499,40 @@ export class Store {
   }
   analytics(now: number, job?: string, retention = Infinity): Analytics {
     return { ...this.analyticsCurrent(job, false, now, retention), ...this.analyticsHistory(now, job, '7d', Number.isFinite(retention) ? retention : undefined).history };
+  }
+  jobUsage(jobId: string, now: number, retention: number): JobUsage {
+    const cutoff = now - retention * DAY;
+    const runs = this.one<{ total: number; successes: number; failures: number; avgDurationMs: number | null }>(`
+      SELECT COUNT(*) AS total,
+        COALESCE(SUM(state = 'success'), 0) AS successes,
+        COALESCE(SUM(state IN ('failure', 'interrupted')), 0) AS failures,
+        AVG(response_ms) AS avgDurationMs
+      FROM runs WHERE job_id = ? AND finished IS NOT NULL AND finished >= ?`, jobId, cutoff)!;
+    const attempts = this.value('SELECT COUNT(*) AS value FROM attempts WHERE job_id = ? AND started >= ?', jobId, cutoff);
+    return {
+      jobId,
+      runsInRetention: runs.total,
+      attemptsInRetention: attempts,
+      successesInRetention: runs.successes,
+      failuresInRetention: runs.failures,
+      avgDurationMs: runs.avgDurationMs === null ? null : Math.round(runs.avgDurationMs),
+    };
+  }
+  schedulerUsage(now: number, settings: Settings, budget: QueueBudget): SchedulerUsage {
+    const cutoff = now - settings.retention * DAY;
+    return {
+      jobs: this.value('SELECT COUNT(*) AS value FROM jobs WHERE deleted = 0'),
+      maxJobs: settings.maxJobs,
+      activeJobs: this.value('SELECT COUNT(*) AS value FROM jobs WHERE deleted = 0 AND enabled = 1 AND completed = 0'),
+      heartbeats: this.value('SELECT COUNT(*) AS value FROM heartbeats'),
+      maxHeartbeats: 20,
+      statusPages: this.value('SELECT COUNT(*) AS value FROM status_pages'),
+      maxStatusPages: 25,
+      retentionDays: settings.retention,
+      retainedRuns: this.value('SELECT COUNT(*) AS value FROM runs WHERE finished IS NULL OR finished >= ?', cutoff),
+      retainedAttempts: this.value('SELECT COUNT(*) AS value FROM attempts WHERE started >= ?', cutoff),
+      retainedDeliveries: this.value('SELECT COUNT(*) AS value FROM deliveries WHERE finished IS NULL OR finished >= ?', cutoff),
+      budget,
+    };
   }
 }

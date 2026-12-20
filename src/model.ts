@@ -136,6 +136,50 @@ export interface JobInput extends NotificationPolicy {
   notificationMode: NotificationMode;
   revision?: number;
 }
+export interface JobUsage {
+  jobId: string;
+  runsInRetention: number;
+  attemptsInRetention: number;
+  successesInRetention: number;
+  failuresInRetention: number;
+  avgDurationMs: number | null;
+}
+export interface SchedulerUsage {
+  jobs: number;
+  maxJobs: number;
+  activeJobs: number;
+  heartbeats: number;
+  maxHeartbeats: number;
+  statusPages: number;
+  maxStatusPages: number;
+  retentionDays: number;
+  retainedRuns: number;
+  retainedAttempts: number;
+  retainedDeliveries: number;
+  budget: QueueBudget;
+}
+export interface ReadinessReport {
+  ready: boolean;
+  encryptionKeyValid: boolean;
+  storageOk: boolean;
+  schemaVersion: number;
+  encryptedRequestsChecked: number;
+  encryptedNotificationsChecked: number;
+  jobsCount: number;
+  heartbeatsCount: number;
+  overdueHeartbeats: number;
+  pendingRuns: number;
+  pendingDeliveries: number;
+  checkedAt: number;
+}
+export interface WebhookEventPayload {
+  event: string;
+  eventId: string | null;
+  subject: string | null;
+  subjectType: 'job' | 'heartbeat' | 'test';
+  subjectName: string | null;
+  timestamp: number;
+}
 export interface Job extends Omit<JobInput, 'request' | 'revision' | 'monitor'> {
   id: string;
   revision: number;
@@ -149,6 +193,8 @@ export interface Job extends Omit<JobInput, 'request' | 'revision' | 'monitor'> 
   scheduleDescription: string;
   last: string | null;
   queue?: QueueStatus;
+  usage?: JobUsage;
+  hasTriggerToken?: boolean;
 }
 export interface Attempt {
   method?: RequestConfig['method'] | null;
@@ -217,6 +263,7 @@ export interface HeartbeatMonitor {
   interval: number;
   grace: number;
   lastPing: number | null;
+  lastStart?: number | null;
   deadline: number | null;
   lastMissed: number | null;
   lastRecovered: number | null;
@@ -230,7 +277,7 @@ export interface HeartbeatMonitor {
   /** A failure alert is pending until the active maintenance window ends. */
   pendingRecovery?: boolean;
 }
-export interface HeartbeatEvent { at: number; event: 'received' | 'missed' | 'recovered' | 'paused' | 'resumed'; id?: string; sequence?: number }
+export interface HeartbeatEvent { at: number; event: 'received' | 'started' | 'failed' | 'missed' | 'recovered' | 'paused' | 'resumed'; id?: string; sequence?: number }
 export interface StatusPage { slug: string; title: string; entries: { id: string; label: string }[] }
 export type PublicHealth = 'Operational' | 'Degraded Performance' | 'Partial Outage' | 'Major Outage' | 'Under Maintenance' | 'Unknown';
 export interface StatusComponent {
@@ -307,5 +354,6 @@ export interface Analytics {
   historyAt?: number;
   queue?: QueueSummary;
   monitoring?: MonitoringSummary;
+  usage?: SchedulerUsage;
 }
 export type AnalyticsHistory = Pick<Analytics, 'success' | 'failures' | 'latency' | 'activity'>;

@@ -1,4 +1,4 @@
-import { effectiveRetryWrites, writeRequestMethod, type Notification, type RequestConfig } from '../src/model';
+import { effectiveRetryWrites, writeRequestMethod, type Notification, type RequestConfig, type WebhookEventPayload } from '../src/model';
 import { assertions } from './engine';
 import { approvedFetch, boundedBody, DestinationError, DnsUnavailable } from './outbound';
 import { statusRanges } from './validation';
@@ -153,7 +153,8 @@ export async function executeHttp(config: RequestConfig, run: string, hosts: str
   } finally { clearTimeout(timer); }
 }
 
-export async function notify(config: Notification, message: string, hosts: string[], own: string) {
+export async function notify(config: Notification, message: string, hosts: string[], own: string,
+    context?: WebhookEventPayload) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10000);
   try {
@@ -161,7 +162,8 @@ export async function notify(config: Notification, message: string, hosts: strin
     const payload = config.type === 'telegram' ? {
       chat_id: config.chat, text: message, message_thread_id: config.topicId ?? undefined,
     } :
-      config.type === 'discord' ? { content: message, allowed_mentions: { parse: [] } } : { message };
+      config.type === 'discord' ? { content: message, allowed_mentions: { parse: [] } } :
+        { message, ...(context ?? {}) };
     const { response } = await approvedFetch(url, { method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify(payload), signal: controller.signal }, false, hosts, own);
     await response.body?.cancel().catch(() => {});

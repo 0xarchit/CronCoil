@@ -20,8 +20,9 @@ const expiringRuns = `FROM pending p CROSS JOIN runs r ON r.id = p.run_id CROSS 
   WHERE p.lease IS NULL AND r.source = 'scheduled' AND j.deleted = 0 AND r.revision = j.execution_revision`;
 const scheduleEnd = "json_extract(j.config, '$.schedule.end')";
 
+type QueuedDelivery = DeliveryRow & { subject?: string | null; subject_name?: string | null; run_state?: string | null; event?: string };
 type Work = { type: 'run'; run: RunRow; lease: string; payload: string; started: number; recorded: boolean; own: string }
-  | { type: 'notification'; delivery: DeliveryRow; lease: string; payload: string; own: string };
+  | { type: 'notification'; delivery: QueuedDelivery; lease: string; payload: string; own: string };
 
 export class Queue {
   private wake?: () => void;
@@ -201,8 +202,8 @@ export class Queue {
       if (cost > budget) continue;
       const lease = crypto.randomUUID();
       if (item.kind === 'notification') {
-        const delivery = this.db.one<DeliveryRow & { subject: string | null; event: string }>(
-          'SELECT d.*, r.job_id AS subject FROM deliveries d LEFT JOIN runs r ON r.id = d.run_id WHERE d.id = ?', item.id)!;
+        const delivery = this.db.one<QueuedDelivery & { subject: string | null; event: string }>(
+          'SELECT d.*, r.job_id AS subject, r.job_name AS subject_name, r.state AS run_state FROM deliveries d LEFT JOIN runs r ON r.id = d.run_id WHERE d.id = ?', item.id)!;
         const suppressed = (reason: string) => {
           this.db.write('UPDATE deliveries SET finished = ?, error = ? WHERE id = ?', now, reason, item.id);
           this.db.invalidateCleanup(now);
@@ -432,8 +433,14 @@ export class Queue {
       await this.change(() => this.finishAttempt(work.run, work.lease, result, Date.now(), config, work));
     } else {
       const config = await decrypt<Notification>(work.payload, this.env.CRONCOIL_ENCRYPTION_KEY).catch(() => undefined);
-      const result = config ? await notify(config, work.delivery.message, settings.allowlist, work.own) :
-        { error: 'Saved notification could not be decrypted' };
+      const result = config ? await notify(config, work.delivery.message, settings.allowlist, work.own, {
+        event: work.delivery.event ?? 'notification',
+        eventId: work.delivery.event_id ?? null,
+        subject: work.delivery.subject ?? null,
+        subjectType: work.delivery.run_state === 'heartbeat' ? 'heartbeat' : 'job',
+        subjectName: work.delivery.subject_name ?? null,
+        timestamp: Date.now(),
+      }) : { error: 'Saved notification could not be decrypted' };
       await this.change(() => this.finishDelivery(work.delivery, work.lease, result.error, Date.now()));
     }
   }

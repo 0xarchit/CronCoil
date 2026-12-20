@@ -726,7 +726,7 @@ test('deleting notification destinations reconciles heartbeat policies and migra
   mf = undefined;
   const db = await openDatabase(persist);
   try {
-    assert.equal(db.prepare('SELECT MAX(version) AS version FROM migrations').get().version, 21);
+    assert.equal(db.prepare('SELECT MAX(version) AS version FROM migrations').get().version, 22);
     db.prepare('DELETE FROM notifications WHERE id = ?').run(charlie.id);
     db.prepare('DELETE FROM migrations WHERE version >= 20').run();
   } finally { db.close(); }

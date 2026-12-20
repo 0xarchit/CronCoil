@@ -1,10 +1,10 @@
 import { DurableObject } from 'cloudflare:workers';
-import { historyRanges, effectiveRetryWrites, type Analytics, type AnalyticsHistory, type DeliveryPage, type HistoryRange, type Job, type Notification, type RequestConfig } from '../src/model';
+import { historyRanges, effectiveRetryWrites, type Analytics, type AnalyticsHistory, type DeliveryPage, type HistoryRange, type Job, type Notification, type ReadinessReport, type RequestConfig } from '../src/model';
 import { Auth, cookie, sameOrigin } from './auth';
-import { decrypt, encrypt, hash, randomToken, verifyEncryptionKey } from './crypto';
+import { decrypt, encrypt, hash, randomToken, validToken, verifyEncryptionKey } from './crypto';
 import { nextSchedule, scheduleInfo } from './engine';
 import type { Env } from './env';
-import { notify } from './http';
+import { executeHttp, notify } from './http';
 import { Monitoring, objectId } from './monitoring';
 import { publicSlug, StatusPages } from './status-pages';
 import { boundedBody, destination } from './outbound';
@@ -48,6 +48,51 @@ export class Scheduler extends DurableObject<Env> {
     });
   }
   alarm() { return this.queue.alarm(); }
+  async readinessReport(now = Date.now()): Promise<ReadinessReport> {
+    let storageOk = false;
+    let schemaVersion = 0;
+    try {
+      this.db.one('SELECT 1 FROM jobs LIMIT 1');
+      schemaVersion = this.db.one<{ version: number }>('SELECT MAX(version) AS version FROM migrations')?.version ?? 0;
+      storageOk = true;
+    } catch { /* Handled via storageOk: false */ }
+    const encryptionKeyValid = await verifyEncryptionKey(this.env.CRONCOIL_ENCRYPTION_KEY);
+    const reqRows = storageOk ? this.db.rows<{ encrypted: string }>('SELECT encrypted FROM requests LIMIT 5') : [];
+    const notifRows = storageOk ? this.db.rows<{ encrypted: string }>('SELECT encrypted FROM notifications LIMIT 5') : [];
+    let encryptedRequestsChecked = 0;
+    let encryptedNotificationsChecked = 0;
+    let decryptOk = encryptionKeyValid;
+    if (decryptOk) {
+      try {
+        for (const row of reqRows) {
+          const value = await decrypt<unknown>(row.encrypted, this.env.CRONCOIL_ENCRYPTION_KEY);
+          if (!value || typeof value !== 'object' || Array.isArray(value)) { decryptOk = false; break; }
+          encryptedRequestsChecked++;
+        }
+        if (decryptOk) {
+          for (const row of notifRows) {
+            const value = await decrypt<unknown>(row.encrypted, this.env.CRONCOIL_ENCRYPTION_KEY);
+            if (!value || typeof value !== 'object' || Array.isArray(value)) { decryptOk = false; break; }
+            encryptedNotificationsChecked++;
+          }
+        }
+      } catch { decryptOk = false; }
+    }
+    return {
+      ready: storageOk && decryptOk,
+      encryptionKeyValid,
+      storageOk,
+      schemaVersion,
+      encryptedRequestsChecked,
+      encryptedNotificationsChecked,
+      jobsCount: storageOk ? this.db.value('SELECT COUNT(*) AS value FROM jobs WHERE deleted = 0') : 0,
+      heartbeatsCount: storageOk ? this.db.value('SELECT COUNT(*) AS value FROM heartbeats') : 0,
+      overdueHeartbeats: storageOk ? this.db.value("SELECT COUNT(*) AS value FROM heartbeats WHERE state = 'overdue'") : 0,
+      pendingRuns: storageOk ? this.db.value('SELECT COUNT(*) AS value FROM runs WHERE finished IS NULL') : 0,
+      pendingDeliveries: storageOk ? this.db.value('SELECT COUNT(*) AS value FROM deliveries WHERE finished IS NULL') : 0,
+      checkedAt: now,
+    };
+  }
   async readiness() {
     this.db.one('SELECT 1 FROM jobs LIMIT 1');
     const stored = [
@@ -93,6 +138,7 @@ export class Scheduler extends DurableObject<Env> {
       failures: job.failures, scheduleDescription: scheduleInfo(config.schedule, now, 0).description,
       state: this.db.jobState(job, config.schedule, minInterval, now),
       queue: this.queue.status(job, now),
+      hasTriggerToken: !!job.trigger_digest,
       request: { method: job.method as RequestConfig['method'], origin: job.origin, hasAuth: !!job.has_auth } };
   }
   private required(id: string) { return this.db.job(id) ?? notFound(); }
@@ -103,7 +149,8 @@ export class Scheduler extends DurableObject<Env> {
     const job = this.view(this.required(id), now);
     const saved = await this.savedRequest(id);
     const { timeout, follow, expected, retries, delay, exponential, idempotency, preview, wake, } = saved;
-    return { ...job, request: { ...job.request, timeout, follow, expected, retries, delay, exponential, idempotency, preview,
+    const settings = this.db.settings();
+    return { ...job, usage: this.db.jobUsage(id, now, settings.retention), request: { ...job.request, timeout, follow, expected, retries, delay, exponential, idempotency, preview,
       retryWrites: effectiveRetryWrites(saved), proxy: saved.proxy,
       wakeCheck: wake ? (wake.readyText === null ? 'status' : 'text') : undefined } };
   }
@@ -189,43 +236,54 @@ export class Scheduler extends DurableObject<Env> {
     });
     return this.view(this.required(id), now);
   }
-  private async jobAction(id: string, action: string, now: number) {
-    await this.queue.change(() => {
-      const old = this.required(id);
-      if (action === 'duplicate') {
-        this.capacity();
-        const config = { ...this.db.config(old), enabled: false, name: old.name.slice(0, 93) + ' (copy)' };
-        id = crypto.randomUUID();
-        this.db.write('INSERT INTO jobs (id, name, config, method, origin, has_auth, revision, enabled) VALUES (?, ?, ?, ?, ?, ?, 1, 0)',
-          id, config.name, JSON.stringify(config), old.method, old.origin, old.has_auth);
-        this.db.write('INSERT INTO requests VALUES (?, ?)', id, this.db.encrypted(old.id)!);
-      } else if (action === 'delete') {
-        this.queue.cancelUnstarted(id, now);
-        if (this.monitoring.hasOpenIncident(id)) this.monitoring.closeIncident(id, now);
-        this.db.write('DELETE FROM job_monitors WHERE job_id = ?', id);
-        this.db.write('UPDATE jobs SET deleted = 1, enabled = 0, next = NULL, pending_failure_id = NULL, revision = revision + 1, execution_revision = execution_revision + 1 WHERE id = ?', id);
-        this.db.write('DELETE FROM requests WHERE job_id = ?', id);
-        this.db.invalidateCleanup();
-        this.statusPages.invalidateHistory();
-      } else {
-        const config = this.db.config(old);
-        config.enabled = action === 'resume';
-        if (!config.enabled && !old.enabled) return;
-        if (config.enabled && old.enabled && (old.next !== null || this.db.one(
-          "SELECT 1 FROM runs WHERE job_id = ? AND source = 'scheduled' AND finished IS NULL", id))) return;
-        if (config.enabled && !meetsMinimumInterval(config.schedule, this.db.settings().minInterval, now)) {
-          invalid('Update the interval to meet the installation minimum');
-        }
-        const next = config.enabled && !old.completed ? nextSchedule(config.schedule, now) : null;
-        if (config.enabled && next === null) conflict('Update the schedule before enabling this job');
-        this.queue.cancelUnstarted(id, now);
-        this.db.write(`UPDATE jobs SET config = ?, enabled = ?, next = ?, pending_failure_id = CASE WHEN ? = 1 THEN NULL ELSE pending_failure_id END,
-          revision = revision + 1, execution_revision = execution_revision + 1 WHERE id = ?`,
-          JSON.stringify(config), Number(config.enabled), next, config.enabled ? 0 : 1, id);
-        this.statusPages.invalidateHistory();
+  private applyJobAction(id: string, action: string, now: number): string {
+    const old = this.required(id);
+    if (action === 'duplicate') {
+      this.capacity();
+      const config = { ...this.db.config(old), enabled: false, name: old.name.slice(0, 93) + ' (copy)' };
+      const copyId = crypto.randomUUID();
+      this.db.write('INSERT INTO jobs (id, name, config, method, origin, has_auth, revision, enabled) VALUES (?, ?, ?, ?, ?, ?, 1, 0)',
+        copyId, config.name, JSON.stringify(config), old.method, old.origin, old.has_auth);
+      this.db.write('INSERT INTO requests VALUES (?, ?)', copyId, this.db.encrypted(old.id)!);
+      return copyId;
+    } else if (action === 'delete') {
+      this.queue.cancelUnstarted(id, now);
+      if (this.monitoring.hasOpenIncident(id)) this.monitoring.closeIncident(id, now);
+      this.db.write('DELETE FROM job_monitors WHERE job_id = ?', id);
+      this.db.write('UPDATE jobs SET deleted = 1, enabled = 0, next = NULL, pending_failure_id = NULL, trigger_digest = NULL, revision = revision + 1, execution_revision = execution_revision + 1 WHERE id = ?', id);
+      this.db.write('DELETE FROM requests WHERE job_id = ?', id);
+      this.db.invalidateCleanup();
+      this.statusPages.invalidateHistory();
+    } else {
+      const config = this.db.config(old);
+      config.enabled = action === 'resume';
+      if (!config.enabled && !old.enabled) return id;
+      if (config.enabled && old.enabled && (old.next !== null || this.db.one(
+        "SELECT 1 FROM runs WHERE job_id = ? AND source = 'scheduled' AND finished IS NULL", id))) return id;
+      if (config.enabled && !meetsMinimumInterval(config.schedule, this.db.settings().minInterval, now)) {
+        invalid('Update the interval to meet the installation minimum');
       }
-    });
-    return action === 'delete' ? json({ ok: true }) : json(this.view(this.required(id), now), action === 'duplicate' ? 201 : 200);
+      const next = config.enabled && !old.completed ? nextSchedule(config.schedule, now) : null;
+      if (config.enabled && next === null) conflict('Update the schedule before enabling this job');
+      this.queue.cancelUnstarted(id, now);
+      this.db.write(`UPDATE jobs SET config = ?, enabled = ?, next = ?, pending_failure_id = CASE WHEN ? = 1 THEN NULL ELSE pending_failure_id END,
+        revision = revision + 1, execution_revision = execution_revision + 1 WHERE id = ?`,
+        JSON.stringify(config), Number(config.enabled), next, config.enabled ? 0 : 1, id);
+      this.statusPages.invalidateHistory();
+    }
+    return id;
+  }
+  private async jobAction(id: string, action: string, now: number) {
+    let targetId = id;
+    await this.queue.change(() => { targetId = this.applyJobAction(id, action, now); });
+    return action === 'delete' ? json({ ok: true }) : json(this.view(this.required(targetId), now), action === 'duplicate' ? 201 : 200);
+  }
+  private triggerRateLimit(now: number) {
+    if (this.db.value(`SELECT COUNT(*) AS value FROM (
+      SELECT 1 FROM runs WHERE source = 'manual' AND scheduled > ? LIMIT 10
+    )`, now - 60000) >= 10) {
+      throw new ApiError(429, 'rate_limit', 'Manual run limit reached. Try again shortly.');
+    }
   }
   private monitoredJobs() {
     return this.db.rows<JobRow>('SELECT * FROM jobs WHERE deleted = 0')
@@ -347,16 +405,49 @@ export class Scheduler extends DurableObject<Env> {
       const page = this.statusPages.publicView(slug, now) ?? notFound();
       return json(page, 200, { 'x-croncoil-status-cache': 'ready' });
     }
-    const pingRoute = /^\/api\/v1\/heartbeat\/([^/]+)$/.exec(url.pathname);
+    const pingRoute = /^\/api\/v1\/heartbeat\/([^/]+)(?:\/(start|success|fail))?$/.exec(url.pathname);
     if (pingRoute && objectId.test(pingRoute[1]) && method === 'POST') {
       const slot = await this.monitoring.guard(
         req.headers.get('x-croncoil-client') ?? req.headers.get('cf-connecting-ip'), now);
       const digest = await this.monitoring.pingDigest(req);
+      let reportStatus = (pingRoute[2] ?? url.searchParams.get('status') ?? 'success') as 'start' | 'success' | 'fail';
+      let reportMessage: string | undefined;
+      if (!pingRoute[2] && req.headers.get('content-type')?.split(';', 1)[0] === 'application/json') {
+        const parsed = await body(req, 2048);
+        if (parsed.status === 'start' || parsed.status === 'success' || parsed.status === 'fail') reportStatus = parsed.status;
+        if (typeof parsed.message === 'string') reportMessage = parsed.message;
+      } else if (!['start', 'success', 'fail'].includes(reportStatus)) {
+        invalid('Invalid heartbeat status');
+      }
       // Invalid or unknown credentials keep their rate-limit reservation; valid ignored pings release it.
-      const accepted = this.monitoring.canPing(pingRoute[1], digest, Date.now());
+      const accepted = this.monitoring.canPing(pingRoute[1], digest, Date.now(), reportStatus);
       this.monitoring.release(slot);
-      if (accepted) await this.queue.change(() => this.monitoring.ping(pingRoute[1], digest, Date.now()));
+      if (accepted) {
+        await this.queue.change(() => this.monitoring.ping(pingRoute[1], digest, Date.now(),
+          { status: reportStatus, message: reportMessage }));
+      }
       return new Response(null, { status: 204, headers: { 'cache-control': 'no-store' } });
+    }
+    const triggerRoute = /^\/api\/v1\/trigger\/([^/]+)$/.exec(url.pathname);
+    if (triggerRoute && objectId.test(triggerRoute[1]) && method === 'POST') {
+      const bearer = req.headers.get('authorization')?.match(/^Bearer ([\w-]+)$/i)?.[1]
+        ?? req.headers.get('x-croncoil-trigger')
+        ?? url.searchParams.get('token');
+      if (!validToken(bearer)) throw new ApiError(401, 'trigger_credentials', 'Invalid trigger credentials');
+      const digest = await hash(bearer);
+      const job = this.db.job(triggerRoute[1]);
+      if (!job?.trigger_digest || job.trigger_digest !== digest) {
+        throw new ApiError(401, 'trigger_credentials', 'Invalid trigger credentials');
+      }
+      const run = await this.queue.change(() => {
+        const current = this.required(triggerRoute[1]);
+        if (this.db.one('SELECT 1 FROM runs WHERE job_id = ? AND finished IS NULL', current.id)) {
+          conflict('A run is already outstanding');
+        }
+        this.triggerRateLimit(Date.now());
+        return this.queue.enqueue(current, 'manual', now, now);
+      });
+      return json({ id: run, queue: this.queue.status(this.required(triggerRoute[1]), Date.now()) }, 202);
     }
     const route = url.pathname.split('/').slice(3);
     const [resource, id, action] = route;
@@ -368,6 +459,79 @@ export class Scheduler extends DurableObject<Env> {
     }
     const session = await this.auth.session(req, mutation);
     if (route.length > 3) notFound();
+    if (resource === 'readiness' && !id && method === 'GET') return json(await this.readinessReport(now));
+    if (resource === 'usage' && !id && method === 'GET') {
+      const jobId = url.searchParams.get('job');
+      const settings = this.db.settings();
+      if (jobId) {
+        if (!this.db.anyJob(jobId)) notFound();
+        return json(this.db.jobUsage(jobId, now, settings.retention));
+      }
+      return json(this.db.schedulerUsage(now, settings, this.queue.summary(now).budget));
+    }
+    if (resource === 'export' && !id && method === 'GET') {
+      const settings = this.db.settings();
+      const jobs = this.db.rows<JobRow>('SELECT * FROM jobs WHERE deleted = 0 ORDER BY name').map(row => {
+        const config = this.db.config(row);
+        return { ...config, method: row.method, url: row.origin };
+      });
+      const heartbeats = this.monitoring.heartbeats().map(item => ({
+        name: item.name, interval: item.interval, grace: item.grace,
+        notificationMode: item.notificationMode ?? 'default',
+        notificationIds: item.notificationIds ?? [],
+        notificationEvents: item.notificationEvents ?? ['failure', 'recovery'],
+      }));
+      return json({
+        version: 1,
+        exportedAt: now,
+        settings: {
+          timezone: settings.timezone, allowlist: settings.allowlist, retention: settings.retention,
+          minInterval: settings.minInterval, saveWriteMode: settings.saveWriteMode,
+        },
+        notificationDefaults: this.db.notificationDefaults(),
+        jobs,
+        heartbeats,
+      });
+    }
+    if (resource === 'import' && !id && method === 'POST') {
+      const input = await body(req, 512 * 1024);
+      const rawJobs = Array.isArray(input.jobs) ? input.jobs : [];
+      const rawHeartbeats = Array.isArray(input.heartbeats) ? input.heartbeats : [];
+      if (rawJobs.length > 100 || rawHeartbeats.length > 20) invalid('Import exceeds workspace limits');
+      const settings = this.db.settings();
+      let importedJobs = 0;
+      let skippedJobs = 0;
+      let importedHeartbeats = 0;
+      let skippedHeartbeats = 0;
+      const errors: string[] = [];
+      for (const item of rawJobs) {
+        try {
+          const entry = object(item);
+          const payload = entry.request && typeof entry.request === 'object' ? entry : {
+            ...entry,
+            request: { method: typeof entry.method === 'string' ? entry.method : 'GET', url: typeof entry.url === 'string' ? entry.url : '' },
+          };
+          await this.save({ ...payload, enabled: false }, url.hostname, now);
+          importedJobs++;
+        } catch (err) {
+          skippedJobs++;
+          errors.push(err instanceof Error ? err.message : 'Skipped invalid job');
+        }
+      }
+      for (const item of rawHeartbeats) {
+        try {
+          const entry = object(item);
+          const token = randomToken();
+          const digest = await hash(token);
+          await this.queue.change(() => this.monitoring.createHeartbeat(entry, digest, Date.now(), url.hostname));
+          importedHeartbeats++;
+        } catch (err) {
+          skippedHeartbeats++;
+          errors.push(err instanceof Error ? err.message : 'Skipped invalid heartbeat');
+        }
+      }
+      return json({ importedJobs, skippedJobs, importedHeartbeats, skippedHeartbeats, errors: errors.slice(0, 20) });
+    }
     if (resource === 'monitoring' && !id && method === 'GET') return json(this.monitoring.state(now));
     if (resource === 'monitoring' && id === 'incidents' && !action && method === 'GET') {
       const state = url.searchParams.get('state') ?? 'open';
@@ -537,10 +701,13 @@ export class Scheduler extends DurableObject<Env> {
       }
       if (url.searchParams.get('dashboard') === '1') {
         const { history, at } = this.historySnapshot(now, job, refresh, '7d', activityOnly);
+        const settings = this.db.settings();
+        const queue = this.queue.summary(now);
         const stats = { ...this.db.analyticsCurrent(job, true, now, retention), ...history, historyAt: at,
-          ...(job ? {} : { queue: this.queue.summary(now),
-            monitoring: { ...this.monitoring.summary(now), monitoredJobs: this.monitoredJobs() } }) } satisfies Analytics;
-        return json(url.searchParams.get('settings') === '1' ? { ...stats, settings: this.db.settings() } : stats);
+          ...(job ? {} : { queue,
+            monitoring: { ...this.monitoring.summary(now), monitoredJobs: this.monitoredJobs() },
+            usage: this.db.schedulerUsage(now, settings, queue.budget) }) } satisfies Analytics;
+        return json(url.searchParams.get('settings') === '1' ? { ...stats, settings } : stats);
       }
       return json({ ...this.db.analytics(now, job, retention), ...(job ? {} : { queue: this.queue.summary(now) }) });
     }
@@ -561,7 +728,9 @@ export class Scheduler extends DurableObject<Env> {
       if (id && action === 'test' && method === 'POST') {
         const target = this.db.one<{ encrypted: string }>('SELECT encrypted FROM notifications WHERE id = ?', id) ?? notFound();
         const config = await decrypt<Notification>(target.encrypted, this.env.CRONCOIL_ENCRYPTION_KEY);
-        const result = await notify(config, 'CronCoil test notification', this.db.settings().allowlist, url.hostname);
+        const result = await notify(config, 'CronCoil test notification', this.db.settings().allowlist, url.hostname, {
+          event: 'test', eventId: null, subject: id, subjectType: 'test', subjectName: config.name, timestamp: now,
+        });
         if (result.error) throw new ApiError(422, 'notification_test_failed', result.error);
         return json({ ok: true });
       }
@@ -573,6 +742,67 @@ export class Scheduler extends DurableObject<Env> {
       return json(this.db.rows<JobRow>('SELECT * FROM jobs WHERE deleted = 0 ORDER BY name').map(row => this.view(row, now, minInterval)));
     }
     if (!id && method === 'POST') return json(await this.save(await body(req), url.hostname, now), 201);
+    if (id === 'bulk' && !action && method === 'POST') {
+      const input = await body(req);
+      const bulkAction = string(input.action, 'Action', 20, 1);
+      if (!['pause', 'resume', 'delete', 'run'].includes(bulkAction)) invalid('Choose pause, resume, delete, or run');
+      if (!Array.isArray(input.ids) || !input.ids.length || input.ids.length > 100 ||
+          !input.ids.every((item): item is string => typeof item === 'string')) {
+        invalid('Select between 1 and 100 jobs');
+      }
+      const ids = [...new Set(input.ids)];
+      let updated = 0;
+      let skipped = 0;
+      const errors: { id: string; message: string }[] = [];
+      for (const jobId of ids) {
+        try {
+          if (bulkAction === 'run') {
+            await this.queue.change(() => {
+              const job = this.required(jobId);
+              if (this.db.one('SELECT 1 FROM runs WHERE job_id = ? AND finished IS NULL', jobId)) conflict('A run is already outstanding');
+              this.triggerRateLimit(Date.now());
+              this.queue.enqueue(job, 'manual', now, now);
+            });
+          } else {
+            await this.queue.change(() => this.applyJobAction(jobId, bulkAction, now));
+          }
+          updated++;
+        } catch (err) {
+          skipped++;
+          errors.push({ id: jobId, message: err instanceof Error ? err.message : 'Skipped' });
+        }
+      }
+      return json({ updated, skipped, errors });
+    }
+    if ((id === 'test' && !action || id && action === 'test') && method === 'POST') {
+      const input = await body(req);
+      const targetJob = id !== 'test' ? this.required(id) : undefined;
+      const saved = targetJob ? await this.savedRequest(targetJob.id) : undefined;
+      const settings = this.db.settings();
+      const request = readRequest(input.request ?? input, saved, settings.allowlist, url.hostname);
+      if (request.proxy && (!this.env.CRONCOIL_PROXY_RELAY_URL || !this.env.CRONCOIL_PROXY_RELAY_TOKEN)) {
+        invalid('Configure the HTTP proxy relay on this Worker before using a proxy');
+      }
+      try { destination(request.url, settings.allowlist, url.hostname); }
+      catch { invalid('Approve the destination hostname in Settings before testing'); }
+      if (request.proxy) {
+        try { destination(this.env.CRONCOIL_PROXY_RELAY_URL!, settings.allowlist, url.hostname); }
+        catch { invalid('Approve the HTTP proxy relay HTTPS hostname in Settings'); }
+      }
+      const started = Date.now();
+      const endpoint = this.env.CRONCOIL_PROXY_RELAY_URL;
+      const token = this.env.CRONCOIL_PROXY_RELAY_TOKEN;
+      const result = await executeHttp({ ...request, retries: 0 }, 'test-' + crypto.randomUUID(),
+        settings.allowlist, url.hostname, endpoint && token ? { endpoint, token } : undefined);
+      return json({
+        ok: result.outcome === 'success',
+        status: result.status,
+        duration: Date.now() - started,
+        outcome: result.outcome,
+        error: result.error,
+        preview: result.preview,
+      });
+    }
     if (!id) notFound();
     if (action === 'runs' && method === 'GET') {
       // Authorized retained-history lookup also covers soft-deleted jobs until retention removes their runs (D04).
@@ -593,15 +823,26 @@ export class Scheduler extends DurableObject<Env> {
       return json({ readyText });
     }
     if (method === 'POST' && action && ['pause', 'resume', 'duplicate'].includes(action)) return this.jobAction(id, action, now);
+    if (action === 'trigger-token' && (method === 'POST' || method === 'DELETE')) {
+      this.required(id);
+      if (method === 'DELETE') {
+        await this.queue.change(() => {
+          this.db.write('UPDATE jobs SET trigger_digest = NULL, revision = revision + 1 WHERE id = ? AND deleted = 0', id);
+        });
+        return json({ ok: true });
+      }
+      const token = randomToken();
+      const digest = await hash(token);
+      await this.queue.change(() => {
+        this.db.write('UPDATE jobs SET trigger_digest = ?, revision = revision + 1 WHERE id = ? AND deleted = 0', digest, id);
+      });
+      return json({ token, url: url.origin + '/api/v1/trigger/' + id });
+    }
     if (method === 'POST' && action === 'run') {
       const run = await this.queue.change(() => {
         const job = this.required(id);
         if (this.db.one('SELECT 1 FROM runs WHERE job_id = ? AND finished IS NULL', id)) conflict('A run is already outstanding');
-        if (this.db.value(`SELECT COUNT(*) AS value FROM (
-          SELECT 1 FROM runs WHERE source = 'manual' AND scheduled > ? LIMIT 10
-        )`, now - 60000) >= 10) {
-          throw new ApiError(429, 'rate_limit', 'Manual run limit reached. Try again shortly.');
-        }
+        this.triggerRateLimit(now);
         return this.queue.enqueue(job, 'manual', now, now);
       });
       return json({ id: run, queue: this.queue.status(this.required(id), Date.now()) }, 202);

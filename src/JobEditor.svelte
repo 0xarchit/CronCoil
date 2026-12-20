@@ -2,6 +2,7 @@
   import { onMount, untrack } from 'svelte';
   import { CalendarClock, ChevronLeft, LoaderCircle, Save } from '@lucide/svelte';
   import { api, localTime, message, parseLocal, when } from './client';
+  import { parseCurl } from './curl';
   import { clearDraft, mergeTyped, readDraft, saveDraft } from './drafts';
   import DestinationApproval from './DestinationApproval.svelte';
   import NotificationFields from './NotificationFields.svelte';
@@ -308,6 +309,76 @@
     } catch (error) { issue = message(error); }
     finally { loadingReadyText = false; }
   }
+  function buildRequestPayload(): Partial<RequestConfig> {
+    const { method, timeout, follow, expected, retries, delay, exponential, idempotency, preview, retryWrites } = request;
+    const req: Partial<RequestConfig> = {
+      method, timeout, follow, expected, retries, delay, exponential, idempotency, preview,
+      retryWrites: retryWrites ?? false, proxy: proxy.trim() || null,
+    };
+    if (destinationChanged && carryDestination) req.confirmDestinationChange = true;
+    if (wakeCheck) {
+      req.method = 'GET';
+      req.body = { type: 'none', value: '' };
+      if (wakeCheck === 'status') req.wake = { readyText: null };
+      else if (readyText.trim()) req.wake = { readyText: readyText.trim() };
+      else if (savedCheck() !== 'text') throw new Error('Enter the text that signals readiness');
+    } else {
+      req.wake = null;
+      if (!draftJob || replaceBody) {
+        req.body = bodyAllowed && request.body.type !== 'none' ? $state.snapshot(request.body) : { type: 'none', value: '' };
+      }
+      if (!draftJob || replaceRules) req.assertions = rules.trim() ? JSON.parse(rules) as Assertion[] : [];
+    }
+    if (!draftJob || url.trim()) req.url = url.trim();
+    if (!draftJob || replaceHeaders) req.headers = pairs(headers, ':', 'Header');
+    if (!draftJob || replaceQuery) req.query = pairs(params, '=', 'Query parameter');
+    if (!draftJob || replaceAuth) req.auth = $state.snapshot(request.auth);
+    return req;
+  }
+  let curlOpen = $state(false);
+  let curlInput = $state('');
+  let curlError = $state('');
+  function applyCurl() {
+    curlError = '';
+    try {
+      const parsed = parseCurl(curlInput);
+      editingRequest = true;
+      wakeCheck = '';
+      request.method = parsed.method;
+      url = parsed.url;
+      headers = parsed.headers.map(([k, v]) => `${k}: ${v}`).join('\n');
+      replaceHeaders = true;
+      params = parsed.query.map(([k, v]) => `${k}=${v}`).join('\n');
+      replaceQuery = true;
+      request.body = parsed.body;
+      replaceBody = true;
+      request.auth = parsed.auth;
+      replaceAuth = true;
+      if (parsed.follow !== undefined) request.follow = parsed.follow;
+      if (parsed.timeout !== undefined) request.timeout = parsed.timeout;
+      curlOpen = false;
+      curlInput = '';
+    } catch (err) {
+      curlError = message(err);
+    }
+  }
+  let testingRequest = $state(false);
+  let testResult = $state<{ ok: boolean; status: number | null; duration: number; outcome: string; error: string | null; preview: string | null }>();
+  async function runTestRequest() {
+    if (testingRequest || approvingHost) return;
+    testingRequest = true;
+    testResult = undefined;
+    issue = '';
+    try {
+      const payload = !draftJob || editingRequest ? buildRequestPayload() : {};
+      const endpoint = draftJob ? `jobs/${draftJob.id}/test` : 'jobs/test';
+      testResult = await api(endpoint, 'POST', { request: payload });
+    } catch (err) {
+      issue = message(err);
+    } finally {
+      testingRequest = false;
+    }
+  }
   async function save(event: SubmitEvent) {
     event.preventDefault();
     if (waiting || approvingHost) return;
@@ -327,29 +398,7 @@
       if (draftJob?.monitor?.source === 'explicit' || monitorChanged || (!draftJob && form.monitorEnabled)) {
         draft.monitor = { enabled: form.monitorEnabled, failureThreshold: form.monitorFailure, recoveryThreshold: form.monitorRecovery };
       }
-      if (!draftJob || editingRequest) {
-        const { method, timeout, follow, expected, retries, delay, exponential, idempotency, preview, retryWrites } = request;
-        draft.request = { method, timeout, follow, expected, retries, delay, exponential, idempotency, preview,
-          retryWrites: retryWrites ?? false, proxy: proxy.trim() || null };
-        if (destinationChanged && carryDestination) draft.request.confirmDestinationChange = true;
-        if (wakeCheck) {
-          draft.request.method = 'GET';
-          draft.request.body = { type: 'none', value: '' };
-          if (wakeCheck === 'status') draft.request.wake = { readyText: null };
-          else if (readyText.trim()) draft.request.wake = { readyText: readyText.trim() };
-          else if (savedCheck() !== 'text') throw new Error('Enter the text that signals readiness');
-        } else {
-          draft.request.wake = null;
-          if (!draftJob || replaceBody) {
-            draft.request.body = bodyAllowed && request.body.type !== 'none' ? $state.snapshot(request.body) : { type: 'none', value: '' };
-          }
-          if (!draftJob || replaceRules) draft.request.assertions = rules.trim() ? JSON.parse(rules) as Assertion[] : [];
-        }
-        if (!draftJob || url.trim()) draft.request.url = url.trim();
-        if (!draftJob || replaceHeaders) draft.request.headers = pairs(headers, ':', 'Header');
-        if (!draftJob || replaceQuery) draft.request.query = pairs(params, '=', 'Query parameter');
-        if (!draftJob || replaceAuth) draft.request.auth = $state.snapshot(request.auth);
-      }
+      if (!draftJob || editingRequest) draft.request = buildRequestPayload();
       const result = await api<Job>(draftJob ? 'jobs/' + draftJob.id : 'jobs', draftJob ? 'PUT' : 'POST', draft);
       clearDraft(draftKey);
       if (mounted) saved(result);
@@ -382,8 +431,26 @@
 
   <section id="job-request" class="panel section editor-section" tabindex="-1">
     <div class="section-heading"><h2>HTTP request</h2>
-      {#if draftJob}<label class="check"><input type="checkbox" disabled={approvingHost} bind:checked={editingRequest}/> Edit request</label>{/if}
+      <div class="actions">
+        <button type="button" onclick={() => { curlOpen = !curlOpen; curlError = ''; }}>{curlOpen ? 'Close cURL' : 'Import cURL'}</button>
+        <button type="button" disabled={testingRequest || approvingHost} onclick={runTestRequest}>{testingRequest ? 'Testing…' : 'Test request'}</button>
+        {#if draftJob}<label class="check"><input type="checkbox" disabled={approvingHost} bind:checked={editingRequest}/> Edit request</label>{/if}
+      </div>
     </div>
+    {#if curlOpen}
+      <div class="stack">
+        <label>Paste cURL command<textarea bind:value={curlInput} rows="3" placeholder="curl -X POST https://api.example.com/hook -H 'Authorization: Bearer ...'"></textarea></label>
+        {#if curlError}<p class="field-error" role="alert">{curlError}</p>{/if}
+        <div class="actions"><button type="button" onclick={applyCurl}>Apply cURL</button></div>
+      </div>
+    {/if}
+    {#if testResult}
+      <div class={testResult.ok ? 'notice' : 'error'} role="status">
+        <strong>{testResult.ok ? 'Test succeeded' : 'Test failed'}</strong> · HTTP {testResult.status ?? '—'} · {testResult.duration} ms
+        {#if testResult.error}<span> · {testResult.error}</span>{/if}
+        {#if testResult.preview}<pre>{testResult.preview}</pre>{/if}
+      </div>
+    {/if}
     {#if draftJob && !editingRequest}
       <p class="mono">{draftJob.request.method} · {draftJob.request.origin}{draftJob.request.wakeCheck ? ' · Wake & Verify' : ''}</p>
       {#if draftJob.request.wakeCheck === 'text'}<p class="help">Saved ready-text check is active.</p>{/if}

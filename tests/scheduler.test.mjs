@@ -359,7 +359,10 @@ test('webhook validation rejects bad URLs and can test delivery as the owner', a
   const failed = await api(`notifications/${bad}/test`, 'POST');
   assert.equal(failed.status, 422);
   assert.match(failed.result.message, /HTTP 410/);
-  assert.deepEqual(sent, [{ message: 'CronCoil test notification' }, { message: 'CronCoil test notification' }]);
+  assert.deepEqual(sent.map(({ message, event, subjectType, subjectName }) => ({ message, event, subjectType, subjectName })), [
+    { message: 'CronCoil test notification', event: 'test', subjectType: 'test', subjectName: 'good' },
+    { message: 'CronCoil test notification', event: 'test', subjectType: 'test', subjectName: 'bad' },
+  ]);
   assert.deepEqual((await api('notifications')).result.deliveries, []);
 });
 

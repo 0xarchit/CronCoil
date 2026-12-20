@@ -4,7 +4,7 @@
   import { api, message, when } from './client';
   import { clearDraft, mergeTyped, readDraft, saveDraft } from './drafts';
   import NotificationFields from './NotificationFields.svelte';
-  import type { Delivery, Notification, NotificationPolicy, Settings } from './model';
+  import type { Delivery, Notification, NotificationPolicy, ReadinessReport, Settings } from './model';
   let { settings, targets, defaults, deliveries, deliveryNext, deliveryIssue, deliveryLoading, refreshDeliveries, loadMoreDeliveries, savePreferences, saveDefaults, saveTarget, removeTarget, revoke }: {
     settings: Settings; targets: Notification[]; deliveries: Delivery[];
     deliveryNext: string | null; deliveryIssue: string; deliveryLoading: boolean;
@@ -42,8 +42,11 @@
   let issue = $state('');
   let info = $state('');
   let deliveryTest = $state<{ id: string; text: string; failed?: boolean }>();
-  type Action = 'settings' | 'defaults' | 'target' | 'test' | 'remove' | 'revoke';
+  type Action = 'settings' | 'defaults' | 'target' | 'test' | 'remove' | 'revoke' | 'readiness' | 'export' | 'import';
   let busy = $state<Action>();
+  let readiness = $state<ReadinessReport>();
+  let importText = $state('');
+  let importResult = $state<{ importedJobs: number; skippedJobs: number; importedHeartbeats: number; skippedHeartbeats: number; errors: string[] }>();
   let appliedSettings: Settings | undefined;
   let appliedDefaults: NotificationPolicy | undefined;
 
@@ -145,6 +148,32 @@
       removeTarget(item.id);
     }, 'Destination removed.');
   }
+  function checkReadiness() {
+    return act('readiness', async () => {
+      readiness = await api<ReadinessReport>('readiness');
+    });
+  }
+  function exportWorkspace() {
+    return act('export', async () => {
+      const data = await api<unknown>('export');
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const href = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = href;
+      link.download = 'croncoil-export.json';
+      link.click();
+      URL.revokeObjectURL(href);
+    }, 'Workspace exported.');
+  }
+  function importWorkspace(event: SubmitEvent) {
+    event.preventDefault();
+    return act('import', async () => {
+      let parsed: unknown;
+      try { parsed = JSON.parse(importText); } catch { throw new Error('Paste valid JSON to import'); }
+      importResult = await api('import', 'POST', parsed);
+      importText = '';
+    }, 'Import completed.');
+  }
 </script>
 
 {#if issue}<p class="error" role="alert">{issue}</p>{/if}
@@ -232,5 +261,33 @@
   <h2 class="icon-heading"><Shield size={18}/> Owner access</h2>
   <p class="help">To rotate your owner token, replace the CRONCOIL_OWNER_TOKEN Worker secret.</p>
   <button class="danger" disabled={!!busy} onclick={() => { if (confirm('Sign out of CronCoil on all devices?')) void act('revoke', revoke); }}>{#if busy === 'revoke'}<LoaderCircle class="spin" size={16}/> Revoking…{:else}Revoke all sessions{/if}</button>
+</section>
+<section class="panel section">
+  <h2>System readiness</h2>
+  <p class="help">Verify SQLite storage, schema version, and encrypted credentials without exposing secrets.</p>
+  <button type="button" disabled={!!busy} onclick={checkReadiness}>{busy === 'readiness' ? 'Checking…' : 'Run readiness check'}</button>
+  {#if readiness}
+    <dl class="details">
+      <div><dt>Status</dt><dd>{readiness.ready ? 'Ready' : 'Degraded'}</dd></div>
+      <div><dt>Schema version</dt><dd>{readiness.schemaVersion}</dd></div>
+      <div><dt>Encryption key</dt><dd>{readiness.encryptionKeyValid ? 'Valid' : 'Invalid'}</dd></div>
+      <div><dt>Checked secrets</dt><dd>{readiness.encryptedRequestsChecked} requests · {readiness.encryptedNotificationsChecked} notifications</dd></div>
+      <div><dt>Active workload</dt><dd>{readiness.jobsCount} jobs · {readiness.heartbeatsCount} heartbeats ({readiness.overdueHeartbeats} overdue)</dd></div>
+      <div><dt>Pending queue</dt><dd>{readiness.pendingRuns} runs · {readiness.pendingDeliveries} deliveries</dd></div>
+    </dl>
+  {/if}
+</section>
+<section class="panel section">
+  <h2>Import and export</h2>
+  <p class="help">Export jobs, heartbeat monitors, and non-secret workspace settings as JSON. Secrets and tokens are omitted.</p>
+  <div class="actions"><button type="button" disabled={!!busy} onclick={exportWorkspace}>{busy === 'export' ? 'Exporting…' : 'Export workspace JSON'}</button></div>
+  <form onsubmit={importWorkspace} class="stack">
+    <label>Import JSON<textarea bind:value={importText} rows="4" placeholder={'{"jobs":[],"heartbeats":[]}'}></textarea></label>
+    <button type="submit" disabled={!!busy || !importText.trim()}>{busy === 'import' ? 'Importing…' : 'Import JSON'}</button>
+  </form>
+  {#if importResult}
+    <p class="help" role="status">Imported {importResult.importedJobs} jobs ({importResult.skippedJobs} skipped) and {importResult.importedHeartbeats} heartbeats ({importResult.skippedHeartbeats} skipped).</p>
+    {#if importResult.errors.length}<ul class="plain-list">{#each importResult.errors as msg}<li class="field-error">{msg}</li>{/each}</ul>{/if}
+  {/if}
 </section>
 </div>

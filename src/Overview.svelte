@@ -149,4 +149,17 @@
       </dl>
     </section>
   {/if}
+  {#if data.usage}
+    <section class="panel section">
+      <div class="section-heading"><div><h2>Scheduler usage</h2><p class="help">Bounded workspace quotas and {data.usage.retentionDays}-day retained history</p></div>
+        <a class="subtle-link" href="/settings">Settings <ArrowUpRight size={14}/></a></div>
+      <dl class="details">
+        <div><dt>Jobs</dt><dd>{count(data.usage.jobs)} of {count(data.usage.maxJobs)} ({count(data.usage.activeJobs)} active)</dd></div>
+        <div><dt>Heartbeats</dt><dd>{count(data.usage.heartbeats)} of {count(data.usage.maxHeartbeats)}</dd></div>
+        <div><dt>Status pages</dt><dd>{count(data.usage.statusPages)} of {count(data.usage.maxStatusPages)}</dd></div>
+        <div><dt>Daily attempts</dt><dd>{count(data.usage.budget.attemptsToday)} of {count(data.usage.budget.dailyAttempts)}</dd></div>
+        <div><dt>Retained runs</dt><dd>{count(data.usage.retainedRuns)} runs · {count(data.usage.retainedAttempts)} attempts · {count(data.usage.retainedDeliveries)} deliveries</dd></div>
+      </dl>
+    </section>
+  {/if}
 </div>

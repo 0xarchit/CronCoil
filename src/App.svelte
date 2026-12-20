@@ -444,6 +444,64 @@
     } catch (error) { if (generation === sessionGeneration && page === route) issue = message(error); }
     finally { if (generation === sessionGeneration) delete jobActions[job.id]; }
   }
+  let selectedJobIds = $state<string[]>([]);
+  let bulkBusy = $state(false);
+  function toggleSelectAll() {
+    if (shown.length && shown.every(j => selectedJobIds.includes(j.id))) {
+      selectedJobIds = selectedJobIds.filter(id => !shown.some(j => j.id === id));
+    } else {
+      selectedJobIds = [...new Set([...selectedJobIds, ...shown.map(j => j.id)])];
+    }
+  }
+  function toggleJobSelection(id: string) {
+    selectedJobIds = selectedJobIds.includes(id)
+      ? selectedJobIds.filter(item => item !== id)
+      : [...selectedJobIds, id];
+  }
+  async function runBulk(command: 'pause' | 'resume' | 'run' | 'delete') {
+    if (bulkBusy || !selectedJobIds.length) return;
+    if (command === 'delete' && !confirm(`Delete ${selectedJobIds.length} selected job${selectedJobIds.length === 1 ? '' : 's'}?`)) return;
+    bulkBusy = true;
+    issue = '';
+    info = '';
+    try {
+      const res = await api<{ updated: number; skipped: number }>('jobs/bulk', 'POST', { ids: selectedJobIds, action: command });
+      selectedJobIds = [];
+      await refresh();
+      info = `Bulk ${command}: ${res.updated} updated${res.skipped ? `, ${res.skipped} skipped` : ''}.`;
+    } catch (error) {
+      issue = message(error);
+    } finally {
+      bulkBusy = false;
+    }
+  }
+  let triggerBusy = $state(false);
+  let issuedTrigger = $state<{ jobId: string; token: string; url: string }>();
+  async function generateTrigger(job: Job) {
+    if (triggerBusy) return;
+    triggerBusy = true;
+    issue = '';
+    try {
+      const res = await api<{ token: string; url: string }>(`jobs/${job.id}/trigger-token`, 'POST');
+      issuedTrigger = { jobId: job.id, ...res };
+      updateJob({ ...job, hasTriggerToken: true });
+      if (jobDetails[job.id]) jobDetails[job.id] = { ...jobDetails[job.id], hasTriggerToken: true };
+    } catch (error) { issue = message(error); }
+    finally { triggerBusy = false; }
+  }
+  async function revokeTrigger(job: Job) {
+    if (triggerBusy) return;
+    triggerBusy = true;
+    issue = '';
+    try {
+      await api(`jobs/${job.id}/trigger-token`, 'DELETE');
+      if (issuedTrigger?.jobId === job.id) issuedTrigger = undefined;
+      updateJob({ ...job, hasTriggerToken: false });
+      if (jobDetails[job.id]) jobDetails[job.id] = { ...jobDetails[job.id], hasTriggerToken: false };
+      info = 'Webhook trigger revoked.';
+    } catch (error) { issue = message(error); }
+    finally { triggerBusy = false; }
+  }
 </script>
 
 <svelte:window onclick={intercept} onkeydown={handleKeydown} onpopstate={() => syncRoute()}
@@ -525,6 +583,16 @@
             <select aria-label="Sort jobs" bind:value={sort}><option value="next">Next run</option><option value="name">Name</option></select>
             <span class="toolbar-count" aria-live="polite">{shown.length === listed.length ? listed.length : shown.length + ' of ' + listed.length} {listed.length === 1 ? 'job' : 'jobs'}</span>
           </div>
+          {#if selectedJobIds.length}
+            <div class="actions" role="region" aria-label="Bulk job actions">
+              <span>{selectedJobIds.length} selected</span>
+              <button type="button" disabled={bulkBusy} onclick={() => runBulk('resume')}>Resume</button>
+              <button type="button" disabled={bulkBusy} onclick={() => runBulk('pause')}>Pause</button>
+              <button type="button" disabled={bulkBusy} onclick={() => runBulk('run')}>Run now</button>
+              <button type="button" class="danger" disabled={bulkBusy} onclick={() => runBulk('delete')}>Delete</button>
+              <button type="button" disabled={bulkBusy} onclick={() => selectedJobIds = []}>Clear</button>
+            </div>
+          {/if}
           {#if !shown.length}
             <div class="empty"><span class="empty-icon"><CalendarClock size={23}/></span>
               <h2>{listed.length ? 'No matching jobs' : 'No jobs yet'}</h2>
@@ -534,11 +602,14 @@
           {:else}
             <!-- svelte-ignore a11y_no_redundant_roles (Preserve table semantics when mobile rows use CSS grid.) -->
             <div class="table-scroll"><table class="jobs-table" role="table" aria-label="Scheduled jobs">
-              <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Job</th><th role="columnheader" scope="col">Schedule state</th>
+              <thead role="rowgroup"><tr role="row">
+                <th role="columnheader" scope="col"><input type="checkbox" aria-label="Select all visible jobs" checked={shown.length > 0 && shown.every(j => selectedJobIds.includes(j.id))} onchange={toggleSelectAll}/></th>
+                <th role="columnheader" scope="col">Job</th><th role="columnheader" scope="col">Schedule state</th>
                 <th role="columnheader" scope="col">Next run</th><th role="columnheader" scope="col">Last result</th><th role="columnheader" scope="col">Actions</th>
               </tr></thead>
               <tbody role="rowgroup">{#each shown as job (job.id)}
                 <tr role="row">
+                  <td role="cell"><input type="checkbox" aria-label={'Select ' + job.name} checked={selectedJobIds.includes(job.id)} onchange={() => toggleJobSelection(job.id)}/></td>
                   <td class="job-identity" role="cell"><a class="row-link" href={'/jobs/' + job.id}>{job.name}</a>
                     <small class="job-summary"><span class="method">{job.request.method}</span><span title={job.scheduleDescription}>{job.scheduleDescription}</span></small>
                   </td>
@@ -602,7 +673,25 @@
                 {:else}Idle{/if}
                 <small>Daily attempts used: {details.queue.budget.attemptsToday} of {details.queue.budget.dailyAttempts}</small></dd></div>
             {/if}
+            {#if details.usage}
+              <div><dt>Usage ({settings.retention}d)</dt><dd>{details.usage.runsInRetention} runs ({details.usage.successesInRetention} succeeded · {details.usage.failuresInRetention} failed) · {details.usage.attemptsInRetention} attempts{details.usage.avgDurationMs !== null ? ` · avg ${details.usage.avgDurationMs} ms` : ''}</dd></div>
+            {/if}
           </dl>
+          <div class="stack">
+            <strong>Webhook trigger</strong>
+            <p class="help">Trigger this job externally via <code>POST /api/v1/trigger/{details.id}</code> with a Bearer token.</p>
+            {#if issuedTrigger?.jobId === details.id}
+              <div class="notice" role="status">
+                <p>Save this trigger token now — it will not be shown again.</p>
+                <label>Trigger URL<input readonly value={issuedTrigger.url}/></label>
+                <label>Trigger token<input readonly value={issuedTrigger.token}/></label>
+              </div>
+            {/if}
+            <div class="actions">
+              <button type="button" disabled={triggerBusy} onclick={() => generateTrigger(details!)}>{details.hasTriggerToken ? 'Rotate trigger token' : 'Generate trigger token'}</button>
+              {#if details.hasTriggerToken}<button type="button" class="danger" disabled={triggerBusy} onclick={() => revokeTrigger(details!)}>Revoke trigger</button>{/if}
+            </div>
+          </div>
           {#key details.id}<UpcomingRuns job={details}/>{/key}
           <div class="actions">
             {#if details.state === 'active' || details.state === 'paused' || details.state === 'blocked'}
