@@ -62,6 +62,11 @@ test('usage views, readiness report, test requests, bulk controls, import/export
   assert.equal(readiness.result.encryptionKeyValid, true);
   assert.equal(readiness.result.storageOk, true);
   assert.equal(readiness.result.schemaVersion, 22);
+  const leanOverview = await api('analytics?dashboard=1&activity=1&usage=0');
+  assert.equal(leanOverview.status, 200);
+  assert.equal(leanOverview.result.usage, undefined);
+  assert.ok(leanOverview.result.monitoring);
+  assert.ok((await api('analytics?dashboard=1&activity=1')).result.usage);
 
   // Test request (unsaved draft) does not create runs
   const draftTest = await api('jobs/test', 'POST', {

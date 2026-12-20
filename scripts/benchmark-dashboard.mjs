@@ -249,7 +249,7 @@ if (!values.legacy && !values.baseline) {
     assert.ok(logs.readRows <= 100, `${fixture}: unfiltered Logs read ${logs.readRows} rows`);
     assert.ok(filteredLogs.readRows <= runs + 150, `${fixture}: unsuccessful Logs filter read ${filteredLogs.readRows} rows`);
     if (logging === 'healthy') {
-      assert.equal(filteredLogs.data.rows.length, 0, `${fixture}: all-success fixture has no failures`);
+      assert.equal(filteredLogs.resultRows, 0, `${fixture}: all-success fixture has no failures`);
       assert.ok(filteredLogs.readRows <= 10, `${fixture}: empty unsuccessful filter read ${filteredLogs.readRows} rows`);
     }
     assert.ok(history.readRows <= 150, `${fixture}: one history page read ${history.readRows} rows`);
