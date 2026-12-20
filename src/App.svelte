@@ -244,7 +244,7 @@
     const id = match && page !== '/jobs/new' ? match[1] : undefined;
     const historyPage = match?.[2] === '/history';
     const isEditor = page === '/jobs/new' || match?.[2] === '/edit';
-    const analyticsQuery = new URLSearchParams({ dashboard: '1', activity: '1' });
+    const analyticsQuery = new URLSearchParams({ dashboard: '1', activity: '1', usage: '0' });
     if (page === '/' && !settingsLoaded) analyticsQuery.set('settings', '1');
     if (force) analyticsQuery.set('refresh', 'fresh');
     const fetchSettings = page === '/settings' || (page !== '/' && !settingsLoaded);

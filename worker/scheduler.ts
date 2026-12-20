@@ -703,7 +703,7 @@ export class Scheduler extends DurableObject<Env> {
         const stats = { ...this.db.analyticsCurrent(job, true, now, retention), ...history, historyAt: at,
           ...(job ? {} : { queue,
             monitoring: { ...this.monitoring.summary(now), monitoredJobs: this.monitoredJobs() },
-            usage: this.db.schedulerUsage(now, settings, queue.budget) }) } satisfies Analytics;
+            ...(url.searchParams.get('usage') === '0' ? {} : { usage: this.db.schedulerUsage(now, settings, queue.budget) }) }) } satisfies Analytics;
         return json(url.searchParams.get('settings') === '1' ? { ...stats, settings } : stats);
       }
       return json({ ...this.db.analytics(now, job, retention), ...(job ? {} : { queue: this.queue.summary(now) }) });

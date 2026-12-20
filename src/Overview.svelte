@@ -2,7 +2,7 @@
   import { Activity, ArrowUpRight, CalendarClock, CheckCircle2, Clock3, TriangleAlert } from '@lucide/svelte';
   import { onDestroy } from 'svelte';
   import { api, message, when } from './client';
-  import type { Analytics, AnalyticsHistory, HistoryRange } from './model';
+  import type { Analytics, AnalyticsHistory, HistoryRange, SchedulerUsage } from './model';
   import RangePicker from './RangePicker.svelte';
   let { data, timezone, now, retention }: {
     data: Analytics; timezone: string; now?: number; retention: number;
@@ -28,6 +28,11 @@
   let pending = $state(false);
   let rangeIssue = $state('');
   let request: AbortController | undefined;
+  let loadedUsage = $state<SchedulerUsage>();
+  let usage = $derived(loadedUsage ?? data.usage);
+  let usagePending = $state(false);
+  let usageError = $state('');
+  let usageRequest: AbortController | undefined;
   let snapshot = $derived(range === '7d' ? { ...data, at: data.historyAt } : history[range]);
   let activity = $derived(snapshot?.activity ?? []);
   let selected = $derived(activity.find(day => day.day === selectedDate) ?? activity.at(-1));
@@ -35,7 +40,16 @@
   let scale = $derived(Math.max(4, Math.ceil(Math.max(0, ...activity.map(day => day.success + day.failures)) / 4) * 4));
   let ticks = $derived([scale, scale * .75, scale / 2, scale * .25, 0]);
   let rangeLabel = $derived(range === '24h' ? '24 UTC hours' : range === '30d' ? '30 UTC days' : '7 UTC days');
-  onDestroy(() => request?.abort());
+  onDestroy(() => { request?.abort(); usageRequest?.abort(); });
+  async function loadUsage() {
+    const controller = new AbortController();
+    usageRequest = controller;
+    usagePending = true;
+    usageError = '';
+    try { loadedUsage = await api<SchedulerUsage>('usage', 'GET', undefined, controller.signal); }
+    catch (error) { if (!controller.signal.aborted) usageError = message(error); }
+    finally { if (!controller.signal.aborted) usagePending = false; }
+  }
   async function selectRange(value: HistoryRange, force = false) {
     range = value;
     rangeIssue = '';
@@ -149,17 +163,20 @@
       </dl>
     </section>
   {/if}
-  {#if data.usage}
+
     <section class="panel section">
-      <div class="section-heading"><div><h2>Scheduler usage</h2><p class="help">Bounded workspace quotas and {data.usage.retentionDays}-day retained history</p></div>
+      <div class="section-heading"><div><h2>Scheduler usage</h2><p class="help">Bounded workspace quotas and retained history</p></div>
         <a class="subtle-link" href="/settings">Workspace quotas <ArrowUpRight size={14}/></a></div>
+      <button type="button" disabled={usagePending} onclick={loadUsage}>{usagePending ? 'Loading usage…' : usage ? 'Refresh usage' : 'Load usage'}</button>
+      {#if usageError}<p class="error" role="alert">{usageError}</p>{/if}
+      {#if usage}
       <dl class="details">
-        <div><dt>Jobs</dt><dd>{count(data.usage.jobs)} of {count(data.usage.maxJobs)} ({count(data.usage.activeJobs)} active)</dd></div>
-        <div><dt>Heartbeats</dt><dd>{count(data.usage.heartbeats)} of {count(data.usage.maxHeartbeats)}</dd></div>
-        <div><dt>Status pages</dt><dd>{count(data.usage.statusPages)} of {count(data.usage.maxStatusPages)}</dd></div>
-        <div><dt>Daily attempts</dt><dd>{count(data.usage.budget.attemptsToday)} of {count(data.usage.budget.dailyAttempts)}</dd></div>
-        <div><dt>Retained runs</dt><dd>{count(data.usage.retainedRuns)} runs · {count(data.usage.retainedAttempts)} attempts · {count(data.usage.retainedDeliveries)} deliveries</dd></div>
+        <div><dt>Jobs</dt><dd>{count(usage.jobs)} of {count(usage.maxJobs)} ({count(usage.activeJobs)} active)</dd></div>
+        <div><dt>Heartbeats</dt><dd>{count(usage.heartbeats)} of {count(usage.maxHeartbeats)}</dd></div>
+        <div><dt>Status pages</dt><dd>{count(usage.statusPages)} of {count(usage.maxStatusPages)}</dd></div>
+        <div><dt>Daily attempts</dt><dd>{count(usage.budget.attemptsToday)} of {count(usage.budget.dailyAttempts)}</dd></div>
+        <div><dt>Retained runs</dt><dd>{count(usage.retainedRuns)} runs · {count(usage.retainedAttempts)} attempts · {count(usage.retainedDeliveries)} deliveries</dd></div>
       </dl>
+      {/if}
     </section>
-  {/if}
 </div>

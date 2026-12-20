@@ -60,9 +60,10 @@ class MeasuredScheduler extends Scheduler {
       return Response.json(this.statusPages.publicView('benchmark-service', Date.now() + 31_000));
     }
     if (path.startsWith('/api/v1/fixture-alarm')) {
-      if (path.endsWith('-due')) this.db.write('UPDATE jobs SET next = ? WHERE id IN (SELECT id FROM jobs ORDER BY name LIMIT 3)', Date.now());
+      const dueAt = Date.now();
+      if (path.endsWith('-due')) this.db.write("UPDATE jobs SET next = ?, config = json_set(config, '$.schedule.start', ?, '$.schedule.kind.anchor', ?) WHERE id IN (SELECT id FROM jobs ORDER BY name LIMIT 3)", dueAt, dueAt, dueAt);
       const retry = path.endsWith('-retry');
-      if (retry) this.db.write("UPDATE jobs SET next = ? WHERE name = 'Retry fixture'", Date.now());
+      if (retry) this.db.write("UPDATE jobs SET next = ?, config = json_set(config, '$.schedule.start', ?, '$.schedule.kind.anchor', ?) WHERE name = 'Retry fixture'", dueAt, dueAt, dueAt);
       if (path.endsWith('-expired')) {
         const job = this.db.one("SELECT * FROM jobs WHERE name = 'Expired fixture'");
         const now = Date.now();
@@ -156,7 +157,7 @@ async function workload(count, logging) {
       return { readRows: after.reads - before.reads, writtenRows: after.writes - before.writes,
         setAlarms: after.alarmSets - before.alarmSets, elapsedMs, data: response.result };
     };
-    const analytics = values.legacy ? 'analytics?' : 'analytics?dashboard=1&';
+    const analytics = values.legacy ? 'analytics?' : 'analytics?dashboard=1&usage=0&';
     const overview = await get(analytics);
     const background = await get(analytics);
     const job = jobs[0].id;
@@ -166,7 +167,7 @@ async function workload(count, logging) {
     const older = history.data.next ? await get('jobs/' + job + '/runs?cursor=' + history.data.next) : null;
     const logs = await get('logs');
     const filteredLogs = await get('logs?outcome=unsuccessful');
-    const activity = values.legacy ? null : await get('analytics?dashboard=1&activity=1');
+    const activity = values.legacy ? null : await get('analytics?dashboard=1&usage=0&activity=1');
     const range = values.legacy ? null : await get('analytics?range=24h&activity=1');
     const warmRange = values.legacy ? null : await get('analytics?range=24h&activity=1');
     const snapshot = { runs: count, logging, overview, background, detail, history, older, timings, logs, filteredLogs, activity, range, warmRange };
@@ -193,7 +194,7 @@ async function workload(count, logging) {
       for (const slug of ['benchmark-service', 'benchmark-head']) {
         const page = await live('status-pages', 'POST', {
           title: 'Benchmark service', slug, published: true,
-          components: jobs.slice(0, 3).map(job => ({ sourceType: 'job', sourceId: job.id })),
+          components: jobs.slice(0, 3).map(job => ({ sourceType: 'job', sourceId: job.id, label: job.name })),
         });
         assert.equal(page.status, 201);
       }
