@@ -1,0 +1,366 @@
+const THREE_URL = './assets/vendor/three.module.min.js';
+const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+
+/**
+ * Paints a slow, luminous double helix behind the hero.
+ * Returns a stop() function; fails silently when WebGL is unavailable.
+ */
+export async function startCoil(canvas, host) {
+  if (reduced.matches) return () => {};
+  let THREE;
+  try {
+    THREE = await import(THREE_URL);
+  } catch {
+    return () => {};
+  }
+
+  let renderer;
+  try {
+    renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, powerPreference: 'low-power' });
+  } catch {
+    return () => {};
+  }
+  renderer.setClearAlpha(0);
+
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(42, 1, 0.1, 80);
+  camera.position.set(0, 0, 15);
+
+  scene.add(new THREE.AmbientLight('#33544d', 1.2));
+  const keyLight = new THREE.DirectionalLight('#a5ead2', 3.2);
+  keyLight.position.set(5, 6, 8);
+  const rimLight = new THREE.DirectionalLight('#ffc17c', 2);
+  rimLight.position.set(-6, -2, 4);
+  scene.add(keyLight, rimLight);
+
+  const group = new THREE.Group();
+  scene.add(group);
+
+  const mint = new THREE.Color('#a5ead2');
+  const amber = new THREE.Color('#ffc17c');
+  const teal = new THREE.Color('#3f8a75');
+  const color = new THREE.Color();
+
+  const compact = matchMedia('(max-width: 760px)').matches;
+  const coilCount = compact ? 640 : 1400;
+  const turns = 3.6;
+  const positions = new Float32Array(coilCount * 3);
+  const colors = new Float32Array(coilCount * 3);
+  for (let i = 0; i < coilCount; i++) {
+    const t = i / (coilCount - 1);
+    const strand = i % 2;
+    const angle = t * Math.PI * 2 * turns + strand * Math.PI;
+    const radius = 2.9 * (0.7 + 0.3 * Math.sin(t * Math.PI));
+    positions[i * 3] = Math.cos(angle) * radius + (Math.random() - 0.5) * 0.14;
+    positions[i * 3 + 1] = (t - 0.5) * 8.6 + (Math.random() - 0.5) * 0.14;
+    positions[i * 3 + 2] = Math.sin(angle) * radius * 0.8 + (Math.random() - 0.5) * 0.14;
+    color.copy(strand ? amber : teal).lerp(strand ? mint : mint, strand ? 0.35 + t * 0.4 : 0.45 + t * 0.55);
+    colors[i * 3] = color.r;
+    colors[i * 3 + 1] = color.g;
+    colors[i * 3 + 2] = color.b;
+  }
+  const coilGeometry = new THREE.BufferGeometry();
+  coilGeometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  coilGeometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  const coilMaterial = new THREE.PointsMaterial({
+    size: compact ? 0.09 : 0.065,
+    vertexColors: true,
+    transparent: true,
+    opacity: 0.92,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    sizeAttenuation: true,
+  });
+  group.add(new THREE.Points(coilGeometry, coilMaterial));
+
+  // A lit knot gives the hero a real shaded 3D anchor, with a whisper of wireframe on top.
+  const knotGroup = new THREE.Group();
+  const knotGeometry = new THREE.TorusKnotGeometry(2.0, 0.5, compact ? 120 : 200, compact ? 14 : 22, 2, 3);
+  knotGroup.add(new THREE.Mesh(knotGeometry, new THREE.MeshStandardMaterial({
+    color: '#266b5d',
+    roughness: 0.34,
+    metalness: 0.5,
+    transparent: true,
+    opacity: 0.92,
+  })));
+  const knotWire = new THREE.Mesh(knotGeometry, new THREE.MeshBasicMaterial({
+    color: '#8fe3c7',
+    wireframe: true,
+    transparent: true,
+    opacity: 0.05,
+  }));
+  knotWire.scale.setScalar(1.012);
+  knotGroup.add(knotWire);
+  knotGroup.rotation.set(0.55, 0.2, 0);
+  group.add(knotGroup);
+
+  // Two small bodies orbit the helix so the hero is visibly alive.
+  const orbiter = new THREE.Mesh(
+    new THREE.SphereGeometry(0.07, 12, 12),
+    new THREE.MeshBasicMaterial({ color: '#ffc17c', transparent: true, opacity: 0.9 }),
+  );
+  const orbiterSmall = new THREE.Mesh(
+    new THREE.SphereGeometry(0.045, 10, 10),
+    new THREE.MeshBasicMaterial({ color: '#a5ead2', transparent: true, opacity: 0.75 }),
+  );
+  group.add(orbiter, orbiterSmall);
+
+  // A faint clock ring orbiting the coil.
+  const ringCount = 120;
+  const ringPositions = new Float32Array(ringCount * 3);
+  for (let i = 0; i < ringCount; i++) {
+    const angle = (i / ringCount) * Math.PI * 2;
+    const radius = 5.4;
+    ringPositions[i * 3] = Math.cos(angle) * radius;
+    ringPositions[i * 3 + 1] = Math.sin(angle) * radius * 0.62;
+    ringPositions[i * 3 + 2] = Math.sin(angle) * 1.1;
+  }
+  const ringGeometry = new THREE.BufferGeometry();
+  ringGeometry.setAttribute('position', new THREE.BufferAttribute(ringPositions, 3));
+  const ring = new THREE.Points(ringGeometry, new THREE.PointsMaterial({
+    color: '#7fb9a7',
+    size: 0.045,
+    transparent: true,
+    opacity: 0.5,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    sizeAttenuation: true,
+  }));
+  ring.rotation.z = 0.35;
+  group.add(ring);
+
+  // Dust so the space around the coil does not feel empty.
+  const dustCount = compact ? 90 : 190;
+  const dustPositions = new Float32Array(dustCount * 3);
+  for (let i = 0; i < dustCount * 3; i += 3) {
+    dustPositions[i] = (Math.random() - 0.5) * 16;
+    dustPositions[i + 1] = (Math.random() - 0.5) * 11;
+    dustPositions[i + 2] = (Math.random() - 0.5) * 8 - 2;
+  }
+  const dustGeometry = new THREE.BufferGeometry();
+  dustGeometry.setAttribute('position', new THREE.BufferAttribute(dustPositions, 3));
+  group.add(new THREE.Points(dustGeometry, new THREE.PointsMaterial({
+    color: '#5e9484',
+    size: 0.03,
+    transparent: true,
+    opacity: 0.32,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    sizeAttenuation: true,
+  })));
+
+  const pointer = { x: 0, y: 0, tx: 0, ty: 0 };
+  const onPointer = event => {
+    pointer.tx = (event.clientX / window.innerWidth - 0.5) * 2;
+    pointer.ty = (event.clientY / window.innerHeight - 0.5) * 2;
+  };
+  window.addEventListener('pointermove', onPointer, { passive: true });
+
+  let scrollShift = 0;
+  const onScroll = () => { scrollShift = Math.min(1, window.scrollY / Math.max(1, window.innerHeight)); };
+  window.addEventListener('scroll', onScroll, { passive: true });
+
+  function resize() {
+    const width = host.clientWidth;
+    const height = host.clientHeight;
+    if (!width || !height) return;
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+    renderer.setSize(width, height, false);
+    camera.aspect = width / height;
+    camera.updateProjectionMatrix();
+  }
+  const resizer = new ResizeObserver(resize);
+  resizer.observe(host);
+  resize();
+
+  let raf = 0;
+  let running = false;
+  let elapsed = 0;
+  const clock = new THREE.Clock();
+
+  function paint() {
+    if (!running) return;
+    elapsed += Math.min(0.05, clock.getDelta());
+    pointer.x += (pointer.tx - pointer.x) * 0.045;
+    pointer.y += (pointer.ty - pointer.y) * 0.045;
+    group.rotation.y = elapsed * 0.14 + pointer.x * 0.42;
+    group.rotation.x = -0.1 + pointer.y * 0.2;
+    group.rotation.z = Math.sin(elapsed * 0.18) * 0.05;
+    group.position.y = -scrollShift * 0.8;
+    knotGroup.rotation.y = elapsed * 0.09;
+    knotGroup.rotation.x = 0.55 + Math.sin(elapsed * 0.12) * 0.18;
+    ring.rotation.z = 0.35 + elapsed * 0.05;
+    orbiter.position.set(Math.cos(elapsed * 0.5) * 5.4, Math.sin(elapsed * 0.5) * 3.35, Math.sin(elapsed * 0.5) * 1.1);
+    orbiterSmall.position.set(Math.cos(-elapsed * 0.32 + 2) * 4.2, Math.sin(-elapsed * 0.32 + 2) * 2.6, Math.cos(elapsed * 0.4) * 1.4);
+    camera.position.x = pointer.x * 0.7;
+    camera.position.y = -pointer.y * 0.35;
+    camera.position.z = 15 - scrollShift * 1.4;
+    camera.lookAt(0, 0, 0);
+    renderer.render(scene, camera);
+    raf = requestAnimationFrame(paint);
+  }
+
+  function start() {
+    if (running || reduced.matches) return;
+    running = true;
+    clock.start();
+    raf = requestAnimationFrame(paint);
+  }
+  function stop() {
+    running = false;
+    cancelAnimationFrame(raf);
+  }
+
+  const viewport = new IntersectionObserver(entries => {
+    if (entries.some(entry => entry.isIntersecting)) start();
+    else stop();
+  }, { rootMargin: '120px' });
+  viewport.observe(host);
+
+  const onVisibility = () => { if (document.hidden) stop(); else start(); };
+  document.addEventListener('visibilitychange', onVisibility);
+  const onReduced = () => { if (reduced.matches) stop(); else start(); };
+  reduced.addEventListener('change', onReduced);
+
+  return () => {
+    stop();
+    viewport.disconnect();
+    resizer.disconnect();
+    window.removeEventListener('pointermove', onPointer);
+    window.removeEventListener('scroll', onScroll);
+    document.removeEventListener('visibilitychange', onVisibility);
+    reduced.removeEventListener('change', onReduced);
+    renderer.dispose();
+  };
+}
+
+/**
+ * Replaces the native scrollbar with a small three.js rail.
+ * Hidden entirely when reduced motion is requested or WebGL is unavailable.
+ */
+export async function startScrollRail(canvas) {
+  if (!canvas || reduced.matches) return () => {};
+  let THREE;
+  try {
+    THREE = await import(THREE_URL);
+  } catch {
+    return () => {};
+  }
+  let renderer;
+  try {
+    renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, powerPreference: 'low-power' });
+  } catch {
+    return () => {};
+  }
+  renderer.setClearAlpha(0);
+
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(35, 1, 0.1, 50);
+  camera.position.z = 10;
+
+  const track = [];
+  for (let i = 0; i <= 64; i++) track.push(0, 3 - (i / 64) * 6, 0);
+  const trackGeometry = new THREE.BufferGeometry();
+  trackGeometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(track), 3));
+  scene.add(new THREE.Points(trackGeometry, new THREE.PointsMaterial({
+    color: '#4f7f73', size: 0.016, transparent: true, opacity: 0.6, depthWrite: false,
+  })));
+
+  const ticks = [];
+  for (let i = 0; i <= 8; i++) ticks.push(-0.05, 3 - i * 0.75, 0, 0.05, 3 - i * 0.75, 0);
+  const tickGeometry = new THREE.BufferGeometry();
+  tickGeometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(ticks), 3));
+  scene.add(new THREE.LineSegments(tickGeometry, new THREE.LineBasicMaterial({
+    color: '#668f83', transparent: true, opacity: 0.35,
+  })));
+
+  const spine = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.003, 0.003, 6, 5),
+    new THREE.MeshBasicMaterial({ color: '#3e6f63', transparent: true, opacity: 0.4 }),
+  );
+  scene.add(spine);
+
+  const thumb = new THREE.Group();
+  const gem = new THREE.Mesh(new THREE.OctahedronGeometry(0.075, 0), new THREE.MeshBasicMaterial({ color: '#ffc17c' }));
+  const halo = new THREE.Mesh(new THREE.TorusGeometry(0.1, 0.006, 6, 28), new THREE.MeshBasicMaterial({
+    color: '#a5ead2', transparent: true, opacity: 0.55,
+  }));
+  thumb.add(gem, halo);
+  scene.add(thumb);
+
+  const progress = () => {
+    const max = document.documentElement.scrollHeight - window.innerHeight;
+    return max > 0 ? Math.min(1, Math.max(0, window.scrollY / max)) : 0;
+  };
+  let target = progress();
+  let shown = target;
+  let frame = 0;
+  let running = false;
+
+  function paint() {
+    running = false;
+    const delta = target - shown;
+    if (Math.abs(delta) > 0.0004) {
+      shown += delta * 0.2;
+      thumb.position.y = (0.5 - shown) * 6;
+      gem.rotation.y += 0.08;
+      gem.rotation.x += 0.04;
+      halo.rotation.z += 0.03;
+      renderer.render(scene, camera);
+      running = true;
+      frame = requestAnimationFrame(paint);
+    } else {
+      shown = target;
+      thumb.position.y = (0.5 - shown) * 6;
+      renderer.render(scene, camera);
+    }
+  }
+
+  function kick() {
+    target = progress();
+    if (!running) {
+      running = true;
+      frame = requestAnimationFrame(paint);
+    }
+  }
+
+  function resize() {
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(rect.width, rect.height, false);
+    camera.aspect = rect.width / rect.height;
+    camera.updateProjectionMatrix();
+    kick();
+  }
+  const resizer = new ResizeObserver(resize);
+  resizer.observe(canvas);
+  resize();
+  document.documentElement.classList.add('has-rail');
+
+  window.addEventListener('scroll', kick, { passive: true });
+  window.addEventListener('resize', resize);
+
+  function drag(event) {
+    const rect = canvas.getBoundingClientRect();
+    const ratio = Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height));
+    window.scrollTo({ top: ratio * (document.documentElement.scrollHeight - window.innerHeight), behavior: 'instant' });
+    kick();
+  }
+  canvas.addEventListener('pointerdown', event => {
+    canvas.setPointerCapture(event.pointerId);
+    drag(event);
+  });
+  canvas.addEventListener('pointermove', event => {
+    if (canvas.hasPointerCapture(event.pointerId)) drag(event);
+  });
+
+  return () => {
+    cancelAnimationFrame(frame);
+    resizer.disconnect();
+    window.removeEventListener('scroll', kick);
+    window.removeEventListener('resize', resize);
+    document.documentElement.classList.remove('has-rail');
+    renderer.dispose();
+  };
+}

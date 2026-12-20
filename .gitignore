@@ -11,3 +11,9 @@ dist/
 !.dev.vars.example
 worker-configuration.d.ts
 __local__
+.archify
+tasks
+.agents
+skills-lock.json
+.codegraph
+AGENTS.md

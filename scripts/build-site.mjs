@@ -1,9 +1,10 @@
-import { cp, lstat, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { copyFile, cp, lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { normalizeRepository } from '../site/setup.mjs';
 
 const source = fileURLToPath(new URL('../site/', import.meta.url));
+const threeBuild = fileURLToPath(new URL('../node_modules/three/build/', import.meta.url));
 
 export async function buildSite(output, repositoryUrl) {
   const repository = normalizeRepository(repositoryUrl);
@@ -26,6 +27,12 @@ export async function buildSite(output, repositoryUrl) {
   const repoLinks = /href="https:\/\/github\.com\/0xarchit\/CronCoil(?=["#/])/g;
   if (!repoLinks.test(html)) throw new Error('Missing repository links in site/index.html.');
   await writeFile(index, html.replace(repoLinks, 'href="' + repository));
+  // three.js stays a package dependency; only its two runtime modules ship with the static site.
+  const vendor = resolve(directory, 'assets/vendor');
+  await mkdir(vendor, { recursive: true });
+  for (const file of ['three.module.min.js', 'three.core.min.js']) {
+    await copyFile(resolve(threeBuild, file), resolve(vendor, file));
+  }
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {

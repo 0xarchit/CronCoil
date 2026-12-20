@@ -1,9 +1,14 @@
 import { createServer } from 'node:http';
-import { readFile } from 'node:fs/promises';
+import { access, readFile } from 'node:fs/promises';
 import { extname, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const source = fileURLToPath(new URL('../site/', import.meta.url));
+const threeBuild = fileURLToPath(new URL('../node_modules/three/build/', import.meta.url));
+const vendor = new Map([
+  ['/assets/vendor/three.module.min.js', 'three.module.min.js'],
+  ['/assets/vendor/three.core.min.js', 'three.core.min.js'],
+]);
 const types = new Map([
   ['.html', 'text/html;charset=utf-8'],
   ['.css', 'text/css;charset=utf-8'],
@@ -24,9 +29,19 @@ export function createSiteServer(directory = source) {
     }
     try {
       const path = decodeURIComponent(new URL(request.url, 'http://localhost').pathname);
-      const file = resolve(root, path === '/' ? 'index.html' : '.' + path);
+      let file = resolve(root, path === '/' ? 'index.html' : '.' + path);
+      let allowed = root;
+      const dependency = vendor.get(path);
+      if (dependency) {
+        try {
+          await access(file);
+        } catch {
+          file = resolve(threeBuild, dependency);
+          allowed = resolve(threeBuild);
+        }
+      }
       const type = types.get(extname(file));
-      if (!file.startsWith(root + sep) || !type) throw new Error('File is outside the landing site.');
+      if (!file.startsWith(allowed + sep) || !type) throw new Error('File is outside the landing site.');
       const body = await readFile(file);
       response.writeHead(200, { 'content-type': type, 'cache-control': 'no-store' });
       response.end(request.method === 'HEAD' ? undefined : body);
