@@ -87,8 +87,26 @@ jobs:
           printf '%s\n' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' > "$npmrc"
           NPM_CONFIG_USERCONFIG="$npmrc" npm stage publish ".wrangler/cli-release/croncoil-$RELEASE_VERSION.tgz" \
             --registry=https://registry.npmjs.org --access public --tag latest --ignore-scripts
-  mirror:
+  public-npm:
     needs: stage
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Check out release
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node
+        uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Gate the GitHub mirror on public npm visibility
+        env:
+          RELEASE_VERSION: ${{ needs.stage.outputs.version }}
+        run: node scripts/check-public-npm.mjs --version "$RELEASE_VERSION" --timeout-ms 600000 --interval-ms 15000
+  mirror:
+    needs: [stage, public-npm]
     permissions:
       contents: read
       packages: write

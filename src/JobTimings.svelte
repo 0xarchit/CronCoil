@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
-  import { LoaderCircle } from '@lucide/svelte';
+  import { LoaderCircle, RefreshCw } from '@lucide/svelte';
   import { api, message, when } from './client';
   import type { HistoryRange, TimingSample, TimingTrend } from './model';
   import TimingChart from './TimingChart.svelte';
@@ -9,6 +9,7 @@
   let { job, timezone, saveWriteMode }: { job: string; timezone: string; saveWriteMode: boolean } = $props();
   let open = $state(false);
   let data = $state<TimingSample[]>();
+  let loadedAt = $state<number>();
   let issue = $state('');
   let loading = $state(false);
   let request: AbortController | undefined;
@@ -25,39 +26,42 @@
   let runMaximum = $derived(Math.max(1, ...(trend?.runs?.map(bucket => bucket.average ?? 0) ?? [])));
   onDestroy(() => { request?.abort(); trendRequest?.abort(); });
 
-  async function load() {
-    if (loading) return;
-    request = new AbortController();
-    const signal = request.signal;
+  async function load(force = false) {
+    request?.abort();
+    const controller = new AbortController();
+    request = controller;
     loading = true;
     issue = '';
     try {
-      const samples = await api<TimingSample[]>('jobs/' + encodeURIComponent(job) + '/runs?timings=1', 'GET', undefined, signal);
-      if (!signal.aborted) data = samples;
+      const samples = await api<TimingSample[]>('jobs/' + encodeURIComponent(job) + '/runs?timings=1' + (force ? '&refresh=fresh' : ''), 'GET', undefined, controller.signal);
+      if (!controller.signal.aborted) {
+        data = samples;
+        loadedAt = Date.now();
+      }
     } catch (error) {
-      if (!signal.aborted) issue = message(error);
+      if (!controller.signal.aborted) issue = message(error);
     } finally {
-      if (!signal.aborted) loading = false;
+      if (request === controller && !controller.signal.aborted) loading = false;
     }
   }
   function toggle() {
     open = !open;
     if (open && !data) void load();
   }
-  async function loadTrend(range: HistoryRange) {
+  async function loadTrend(range: HistoryRange, force = false) {
     trendRange = range;
     trendRequest?.abort();
     trendIssue = '';
     trendLoading = false;
-    if (trends[range]) return;
-    trendRequest = new AbortController();
-    const signal = trendRequest.signal;
+    if (trends[range] && !force) return;
+    const controller = new AbortController();
+    trendRequest = controller;
     trendLoading = true;
     try {
-      const result = await api<TimingTrend>('jobs/' + encodeURIComponent(job) + '/runs?trend=' + range, 'GET', undefined, signal);
-      if (!signal.aborted) trends[range] = result;
-    } catch (error) { if (!signal.aborted) trendIssue = message(error); }
-    finally { if (!signal.aborted) trendLoading = false; }
+      const result = await api<TimingTrend>('jobs/' + encodeURIComponent(job) + '/runs?trend=' + range + (force ? '&refresh=fresh' : ''), 'GET', undefined, controller.signal);
+      if (!controller.signal.aborted) trends[range] = result;
+    } catch (error) { if (!controller.signal.aborted) trendIssue = message(error); }
+    finally { if (trendRequest === controller && !controller.signal.aborted) trendLoading = false; }
   }
 </script>
 
@@ -72,7 +76,8 @@
     {#if open}
       <p class="help">Up to 30 recent attempts. {saveWriteMode ? 'Save Write Mode keeps detailed records for failed attempts.' : 'History depends on your retention settings.'}</p>
       {#if loading}<p class="inline-progress" role="status"><LoaderCircle size={15} class="spin"/> Loading timing samples…</p>{/if}
-      {#if issue}<p class="error" role="alert">{issue}<button type="button" onclick={load}>Retry</button></p>{/if}
+      {#if loadedAt}<p class="help">Timing samples refreshed {when(loadedAt, timezone)} <button type="button" disabled={loading} onclick={() => load(true)}><RefreshCw size={14} class={loading ? 'spin' : ''}/> Refresh timings</button></p>{/if}
+      {#if issue}<p class="error" role="alert">{issue}<button type="button" onclick={() => load(true)}>Retry</button></p>{/if}
       {#if data}
         <div class="timing-charts">
           <TimingChart title="Recorded attempt duration" samples={data} {timezone} field="duration" empty="No completed attempts with recorded duration."/>
@@ -80,9 +85,10 @@
         </div>
       {/if}
       <div class="trend">
-        <div class="section-heading"><h3>Latency trend</h3><RangePicker value={trendRange} label="Latency trend range" select={loadTrend}/></div>
+        <div class="section-heading"><h3>Latency trend</h3><RangePicker value={trendRange} label="Latency trend range" select={range => loadTrend(range)}/></div>
         {#if trendLoading}<p class="help" role="status">Loading retained latency…</p>{/if}
-        {#if trendIssue}<p class="error" role="alert">{trendIssue}<button type="button" onclick={() => loadTrend(trendRange)}>Retry</button></p>{/if}
+        {#if trend?.at}<p class="help">Trend refreshed {when(trend.at, timezone)} <button type="button" disabled={trendLoading} onclick={() => loadTrend(trendRange, true)}><RefreshCw size={14} class={trendLoading ? 'spin' : ''}/> Refresh trend</button></p>{/if}
+        {#if trendIssue}<p class="error" role="alert">{trendIssue}<button type="button" onclick={() => loadTrend(trendRange, true)}>Retry</button></p>{/if}
         {#if trend}
           <p class="help">{sampleCount} retained HTTP {sampleCount === 1 ? 'sample' : 'samples'} · window starts {when(trend.since, 'UTC')}</p>
           {#if sampleCount}

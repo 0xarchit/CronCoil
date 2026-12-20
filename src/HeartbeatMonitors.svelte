@@ -47,7 +47,7 @@
           notificationEvents: notificationMode === 'custom' && notificationEvents?.length ? [...notificationEvents] : ['failure', 'recovery'] };
       } else if (!creating) list = await api<HeartbeatMonitor[]>('heartbeats', 'GET', undefined, signal);
       if (creating || editing) {
-        const loaded = await api<{ defaults: NotificationPolicy; targets: Notification[] }>('notifications', 'GET', undefined, signal);
+        const loaded = await api<{ defaults: NotificationPolicy; targets: Notification[] }>('notifications/targets', 'GET', undefined, signal);
         channels = loaded.targets;
         defaults = loaded.defaults;
       }

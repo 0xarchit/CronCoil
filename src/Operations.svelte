@@ -29,6 +29,8 @@
   let feedback = $state('');
   let failure = $state<{ section: string; text: string }>();
   let loadIssue = $state('');
+  let jobsIssue = $state('');
+  let incidentsIssue = $state('');
   let fetching = $state(true);
   let maintenanceName = $state('');
   let subjects = $state<string[]>([]);
@@ -41,6 +43,14 @@
   let rows = $derived(incidentView === 'open' ? openIncidents : resolvedIncidents);
   let nextCursor = $derived(incidentView === 'open' ? openNext : resolvedNext);
   let monitoredJobs = $derived(jobs.filter(job => job.monitor?.enabled));
+  let deliveryGroups = $derived.by(() => {
+    const recent = workspace?.deliveries?.recent ?? [];
+    return [
+      { key: 'pending', label: 'Pending', items: recent.filter(item => item.finished == null) },
+      { key: 'failed', label: 'Failed', items: recent.filter(item => item.finished != null && item.error != null) },
+      { key: 'delivered', label: 'Delivered', items: recent.filter(item => item.finished != null && item.error == null) },
+    ].filter(group => group.items.length);
+  });
   const monitorSources: Record<string, string> = {
     explicit: 'explicit', tag: 'monitor tag', legacy: 'legacy record', none: 'not configured',
   };
@@ -48,6 +58,7 @@
   async function loadIncidents(state: 'open' | 'resolved', append: boolean, signal = controller?.signal) {
     if (signal?.aborted) return;
     loadingIncidents = true;
+    incidentsIssue = '';
     try {
       const cursor = append ? (state === 'open' ? openNext : resolvedNext) : null;
       const page = await api<MonitoringIncidentPage>('incidents?state=' + state +
@@ -62,7 +73,7 @@
         resolvedIncidents = append ? [...resolvedIncidents, ...page.rows] : page.rows;
         resolvedNext = page.next;
       }
-    } catch (error) { if (!signal?.aborted) loadIssue = message(error); }
+    } catch (error) { if (!signal?.aborted) incidentsIssue = message(error); }
     finally { if (!signal?.aborted) loadingIncidents = false; }
   }
   async function refresh(includeJobs = false) {
@@ -71,16 +82,25 @@
     const signal = controller.signal;
     fetching = true;
     loadIssue = '';
+    if (includeJobs) jobsIssue = '';
     try {
-      const [next, list] = await Promise.all([
+      // Monitoring and the job prerequisite load independently so one failure keeps the other section usable (M13).
+      const [next, list] = await Promise.allSettled([
         api<MonitoringState>('monitoring', 'GET', undefined, signal),
-        includeJobs ? api<Job[]>('jobs', 'GET', undefined, signal) : undefined,
+        includeJobs ? api<Job[]>('jobs', 'GET', undefined, signal) : Promise.resolve(undefined),
       ]);
       if (signal.aborted) return;
-      workspace = next;
-      if (list) jobs = list;
-      clock = Date.now();
-      await loadIncidents(incidentView, false, signal);
+      if (next.status === 'fulfilled') {
+        workspace = next.value;
+        clock = Date.now();
+      } else loadIssue = message(next.reason);
+      if (includeJobs) {
+        if (list.status === 'fulfilled') {
+          if (list.value) jobs = list.value;
+          jobsIssue = '';
+        } else jobsIssue = message(list.reason);
+      }
+      if (next.status === 'fulfilled') await loadIncidents(incidentView, false, signal);
     } catch (error) { if (!signal.aborted) loadIssue = message(error); }
     finally { if (!signal.aborted) fetching = false; }
   }
@@ -127,6 +147,7 @@
 {#if workspace}<div class="operations-grid">
     <Panel title="Incidents" description="Monitored jobs open an incident at their failure threshold and resolve at their recovery threshold. Heartbeat monitors open one when overdue and resolve on the next ping.">
       {@render issue('incidents')}
+      {#if incidentsIssue}<p class="error" role="alert">Incident history unavailable: {incidentsIssue}<button type="button" onclick={() => loadIncidents(incidentView, false)}>Retry history</button></p>{/if}
       <div class="actions" role="group" aria-label="Incident history">
         <button type="button" aria-pressed={incidentView === 'open'} disabled={loadingIncidents}
           onclick={() => switchIncidents('open')}>Open ({openCount})</button>
@@ -134,7 +155,7 @@
           onclick={() => switchIncidents('resolved')}>Resolved ({resolvedCount})</button>
       </div>
       {#if loadingIncidents && !rows.length}<p class="help" role="status">Loading incidents…</p>
-      {:else if !rows.length}<EmptyState text={incidentView === 'open' ? 'No open incidents.' : 'No resolved incidents recorded.'}/>
+      {:else if !rows.length && incidentsIssue}{:else if !rows.length}<EmptyState text={incidentView === 'open' ? 'No open incidents.' : 'No resolved incidents recorded.'}/>
       {:else}
         <ul class="plain-list operations-list">{#each rows as item (item.id)}
           <li><div><strong>{item.name}</strong><small>Opened {when(item.opened, timezone)}</small>
@@ -151,7 +172,8 @@
 
     <Panel title="Monitoring policy" description="Private incidents, alert events and public status thresholds are configured independently.">
       <h3>Jobs</h3>
-      {#if monitoredJobs.length}<ul class="plain-list operations-list">{#each monitoredJobs as job (job.id)}
+      {#if jobsIssue}<p class="error" role="alert">Job policy unavailable: {jobsIssue}<button type="button" onclick={() => refresh(true)}>Retry jobs</button></p>
+      {:else if monitoredJobs.length}<ul class="plain-list operations-list">{#each monitoredJobs as job (job.id)}
         <li><div><strong>{job.name}</strong><small>Incident after {job.monitor.failureThreshold} failure{job.monitor.failureThreshold === 1 ? '' : 's'} · resolves after {job.monitor.recoveryThreshold} success{job.monitor.recoveryThreshold === 1 ? '' : 'es'} · {monitorSources[job.monitor.source] ?? job.monitor.source}</small>
           <small>Alerts: {job.notificationMode === 'off' ? 'off' : job.notificationMode === 'custom' ? 'custom events: ' + job.events.join(', ') : 'workspace defaults'}</small></div></li>
       {/each}</ul>{:else}<p class="help">No jobs are monitored for private incidents.</p>{/if}
@@ -183,12 +205,31 @@
           <div class="fields"><label>Starts ({timezone})<input required type="datetime-local" bind:value={starts}/></label>
             <label>Ends ({timezone})<input required type="datetime-local" bind:value={ends}/></label></div>
           <fieldset class="operation-choices"><legend>Jobs and heartbeats</legend>
+            {#if jobsIssue}<p class="error" role="alert">Reload jobs before choosing subjects for a maintenance window.</p>{/if}
             {#each choices as choice (choice.id)}<label class="check"><input type="checkbox" value={choice.id} bind:group={subjects}/> {choice.name}</label>
             {:else}<p class="help">Create a monitor first.</p>{/each}
           </fieldset>
-          <div class="actions"><button class="primary" disabled={!!pending || !subjects.length}>Save window</button></div>
+          <div class="actions"><button class="primary" disabled={!!pending || !subjects.length || !!jobsIssue}>Save window</button></div>
         </form>
       </details>
+    </Panel>
+
+    <Panel title="Alert deliveries" description="Recent notification delivery states from monitoring alerts. Pending deliveries remain until delivered, superseded, or removed.">
+      {#if workspace.deliveries}
+        <p class="help">Pending: {workspace.deliveries.pending} · Delivered: {workspace.deliveries.delivered} · Failed: {workspace.deliveries.failed}</p>
+        {#if deliveryGroups.length}
+          {#each deliveryGroups as group (group.key)}
+            <h3>{group.label} ({group.items.length})</h3>
+            <ul class="plain-list operations-list">{#each group.items as delivery (delivery.id)}
+              <li><div><strong>{delivery.name ?? 'Removed destination'}</strong>
+                <small>{delivery.event} · {delivery.tries} {delivery.tries === 1 ? 'try' : 'tries'}{#if delivery.finished != null} · {when(delivery.finished, timezone)}{/if}</small>
+                {#if delivery.error}<small class="field-error">{delivery.error}</small>{/if}</div>
+                <StatusBadge label={delivery.finished == null ? 'Pending' : delivery.error ? 'Failed' : 'Delivered'}
+                  tone={delivery.finished == null ? 'paused' : delivery.error ? 'failure' : 'success'}/></li>
+            {/each}</ul>
+          {/each}
+        {:else}<p class="help">No recent notification deliveries.</p>{/if}
+      {:else}<p class="help">Delivery summary is unavailable. Refresh operations to try again.</p>{/if}
     </Panel>
 
     <Panel title="Transition history" description="Ordered failure and recovery transitions recorded for jobs and heartbeat monitors.">

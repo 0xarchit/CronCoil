@@ -27,7 +27,7 @@ node --experimental-strip-types scripts/capture-site-demo.mjs --version VERSION
 
 The captures are written to `.wrangler/site-demo/`. Encode `overview.png`, `monitor.png`, `run-history.png`, and `status-page.png` as lossless WebP for the corresponding images under `site/assets/`. Use `operations.png` to review the private dashboard. Match the image dimensions in `site/index.html` if they change. Use only demo accounts, paths, and endpoints in product material.
 
-Run `node scripts/serve-site.mjs` to preview the site. Site changes on the default branch trigger the Pages workflow. Merge those changes once the Worker release and the commands shown in the examples are available.
+Run `node scripts/serve-site.mjs` to preview the site. Site changes on the default branch trigger the Pages workflow. Merge those changes once the Worker release and the commands shown in the examples are available. `scripts/build-site.mjs` replaces a reused output directory cleanly; pass the repository URL explicitly when invoking it as a library, or set `GITHUB_REPOSITORY` for the CLI entry point.
 
 ## Prepare and test a Worker release
 
@@ -47,7 +47,7 @@ Use these checks for the canary:
 
 For the first GitHub-backed release with a fresh-install baseline, verify a live deploy and an already-current update check. Rehearse the first live forward upgrade when publishing the next supported release.
 
-Each supported release carries schema `1` metadata with `version`, `minCli`, `minSource`, and `rollbackCompatible`. New bundles advertise `schedulerHealth`. The candidate CLI checks the live dashboard and scheduler for those bundles. Older bundles keep their existing dashboard probe. Set the minimum CLI to a release with scheduler checks when making them mandatory for this Worker release. The CLI checks GitHub's SHA-256 digests for both assets. GitHub Releases is the approval source. Historical releases and the signed artifacts used by CLI 0.2.1 remain in the repository history.
+Each supported release carries schema `1` metadata with `version`, `minCli`, `minSource`, and `rollbackCompatible`. New bundles advertise `schedulerHealth`. The candidate CLI checks the live dashboard and scheduler for those bundles. Older bundles keep their existing dashboard probe. Set the minimum CLI to a release with scheduler checks when making them mandatory for this Worker release. The CLI checks GitHub's SHA-256 digests for both assets, and the candidate version checks preserve the baseline compatibility flags and required exports (for example `PublicStatus` with cache enabled when `statusEdgeCache` is declared) before promotion. GitHub Releases is the approval source. Historical releases and the signed artifacts used by CLI 0.2.1 remain in the repository history. Local tooling counts SQLite rows read and written once per executed statement; benchmark values are row totals, not request counts.
 
 Deep scheduler readiness (`/.well-known/croncoil?check=scheduler`) stays bounded to checking the jobs table and decrypting at most one stored request row and one notification row with `CRONCOIL_ENCRYPTION_KEY`; an empty store performs an encrypt/decrypt round trip with the configured key. It reports only booleans and keeps storage details out of the public response. Legacy encrypted rows remain readable, and a wrong or malformed encryption key returns `503` with `schedulerReady: false`. The CLI treats missing scheduler evidence as inconclusive rather than a confirmed failure.
 
@@ -71,8 +71,9 @@ When rolling back to `0.2.2`, the previous code can continue HTTP scheduling aga
 
 1. Update the version in `cli/package.json` and `cli/package-lock.json` for a new CLI release.
 2. Run [Stage CronCoil CLI on npm](workflows/publish-npm.yml) on `main`. The workflow checks the tarball against the current Latest Worker release and stages it using the repository's `NPM_TOKEN` secret.
-3. After staging succeeds, the same run verifies the staged tarball's checksum and publishes that build as `@0xarchit/croncoil` to GitHub Packages. To retry the mirror, re-run failed jobs in the staging workflow.
-4. Review the staged `croncoil` version on npmjs.com under **Staged Packages**. The package owner completes the 2FA approval to publish. [npm staged publishing](https://docs.npmjs.com/staged-publishing/)
+3. npm staging does not make the version public; the package owner completes the 2FA approval under **Staged Packages** on npmjs.com. [npm staged publishing](https://docs.npmjs.com/staged-publishing/)
+4. The `public-npm` job polls `https://registry.npmjs.org/croncoil/VERSION` until that exact version is publicly visible. The GitHub Packages mirror job depends on this gate and only publishes after public npm visibility is confirmed, so the mirror normally does not lead public npm approval. If approval takes longer than the ten-minute gate or the gate is re-run manually, re-run the failed `public-npm` and `mirror` jobs after approving. Treat the npm registry as the publication source of truth; the mirror can still lead public npm if the gate is bypassed or a public npm version is later unpublished.
+5. After the gate passes, the same run verifies the staged tarball's checksum and publishes that build as `@0xarchit/croncoil` to GitHub Packages. To retry the mirror, re-run failed jobs in the staging workflow; the visibility gate is checked again.
 
 Legacy Git-connected installs stay on their existing deployment flow. Keep their Worker name, SQLite Scheduler identity, and encryption key when redeploying. Keep CLI-managed Workers separate from Git deployments.
 

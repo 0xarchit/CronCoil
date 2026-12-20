@@ -45,6 +45,7 @@ function fixture(opts = {}) {
   const yes = value => Response.json({ success: true, result: value });
   const error = status => Response.json({ success: false, errors: [{ code: 1000 }] }, { status });
   const staged = new Map();
+  const stagedExports = new Map();
   const state = {
     readRecord: async (id, name) => records.get(id + name),
     lock: async (id, name, scope) => scope({
@@ -152,6 +153,7 @@ function fixture(opts = {}) {
         const next = bindings(release);
         if (opts.bindingChanged) next.SCHEDULER.namespace_id = 'other-namespace';
         staged.set(version, next);
+        if (payload.exports) stagedExports.set(version, payload.exports);
         if (opts.concurrent) { deployment = 'external-deployment'; current = 'external'; }
         return yes({ id: version });
       }
@@ -160,7 +162,11 @@ function fixture(opts = {}) {
         const version = path.split('/').at(-1);
         const source = staged.get(version) ?? bindings(version === 'first' ? release : original, uuidOnWorker);
         if (opts.unmanaged) delete source.CRONCOIL_INSTALL_ID;
-        return yes({ bindings: Object.entries(source).map(([name, value]) => ({ name, ...value })), compatibility_flags: [] });
+        return yes({
+          bindings: Object.entries(source).map(([name, value]) => ({ name, ...value })),
+          compatibility_flags: [],
+          ...(stagedExports.has(version) ? { exports: stagedExports.get(version) } : {}),
+        });
       }
       if (path.endsWith('/deployments')) {
         if (init.method === 'POST') {

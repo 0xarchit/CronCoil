@@ -14,6 +14,8 @@
   let loadingEvidence = $state(false);
   let issue = $state('');
   let evidenceIssue = $state('');
+  let loadedAt = $state<number>();
+  let evidenceAt = $state<number>();
   let pageRequest: AbortController | undefined;
   let evidenceRequest: AbortController | undefined;
   let failedCursor: string | null = null;
@@ -28,6 +30,8 @@
     page = undefined;
     selected = undefined;
     evidence = undefined;
+    evidenceIssue = '';
+    loadingEvidence = false;
     evidenceRequest?.abort();
     void loadRuns(null);
   }
@@ -35,7 +39,7 @@
     open = !open;
     if (open && !page && !loading) void loadRuns(null);
   }
-  async function loadRuns(cursor: string | null) {
+  async function loadRuns(cursor: string | null, refreshEvidence = false) {
     pageRequest?.abort();
     const request = new AbortController();
     pageRequest = request;
@@ -48,9 +52,18 @@
       const incoming = await api<RunHistoryPage>(endpoint() + query, 'GET', undefined, request.signal);
       if (request.signal.aborted) return;
       page = { rows: cursor ? [...(page?.rows ?? []), ...incoming.rows] : incoming.rows, next: incoming.next };
-      if (selected && !page.rows.some(run => run.id === selected?.id)) {
+      loadedAt = Date.now();
+      const selectedRow = selected && page.rows.find(run => run.id === selected?.id);
+      if (selected && !selectedRow) {
         selected = undefined;
+        evidence = undefined;
+        evidenceAt = undefined;
+        evidenceIssue = '';
+        loadingEvidence = false;
         evidenceRequest?.abort();
+      } else if (selectedRow) {
+        selected = selectedRow;
+        if (cursor === null && refreshEvidence) await loadEvidence(selectedRow.id);
       }
     } catch (error) {
       if (!request.signal.aborted) issue = message(error);
@@ -58,9 +71,14 @@
       if (!request.signal.aborted) loading = false;
     }
   }
+  function refreshHistory() { void loadRuns(null, true); }
   function select(run: RunOutcome, reveal = false) {
     if (selected?.id === run.id) {
       selected = undefined;
+      evidence = undefined;
+      evidenceAt = undefined;
+      evidenceIssue = '';
+      loadingEvidence = false;
       evidenceRequest?.abort();
       return;
     }
@@ -74,14 +92,18 @@
     evidenceRequest = request;
     evidence = undefined;
     evidenceIssue = '';
+    evidenceAt = undefined;
     loadingEvidence = true;
     try {
       const incoming = await api<RunEvidence>(endpoint() + new URLSearchParams({ run }), 'GET', undefined, request.signal);
-      if (!request.signal.aborted) evidence = incoming;
+      if (!request.signal.aborted) {
+        evidence = incoming;
+        evidenceAt = Date.now();
+      }
     } catch (error) {
       if (!request.signal.aborted) evidenceIssue = message(error);
     } finally {
-      if (!request.signal.aborted) loadingEvidence = false;
+      if (evidenceRequest === request && !request.signal.aborted) loadingEvidence = false;
     }
   }
 </script>
@@ -99,7 +121,8 @@
         <label>Run source<select value={source} onchange={event => changeSource(event.currentTarget.value)}>
           <option value="">All runs</option><option value="scheduled">Scheduled runs</option><option value="manual">Manual runs</option>
         </select></label>
-        <button type="button" disabled={loading} onclick={() => loadRuns(null)}>Refresh history</button>
+        <button type="button" disabled={loading} onclick={refreshHistory}>{loading ? 'Refreshing…' : 'Refresh history'}</button>
+        {#if loadedAt}<span class="help">History refreshed {when(loadedAt, timezone)}</span>{/if}
         {#if loading}<span class="inline-progress" role="status"><LoaderCircle size={15} class="spin"/> Loading history…</span>{/if}
       </div>
       {#if issue}<p class="error" role="alert">{issue}<button type="button" onclick={() => loadRuns(failedCursor)}>Retry</button></p>{/if}
@@ -137,8 +160,9 @@
 
 {#snippet inspection(selected: RunOutcome)}
   <section class="run-evidence" aria-labelledby="selected-run-title">
-    <div class="section-heading"><h3 id="selected-run-title" tabindex="-1">Selected run</h3><span class={'badge ' + selected.state}>{outcomeText[selected.state]}</span></div>
-    <p class="help">Scheduled for {when(selected.scheduled, timezone)} · Finished {when(selected.finished, timezone)}</p>
+    <div class="section-heading"><h3 id="selected-run-title" tabindex="-1">Selected run</h3><div class="actions"><span class={'badge ' + selected.state}>{outcomeText[selected.state]}</span>
+      <button type="button" disabled={loadingEvidence} onclick={() => loadEvidence(selected.id)}>{loadingEvidence ? 'Refreshing…' : 'Refresh selected run'}</button></div></div>
+    <p class="help">Scheduled for {when(selected.scheduled, timezone)} · Finished {when(selected.finished, timezone)}{#if evidenceAt} · Evidence refreshed {when(evidenceAt, timezone)}{/if}</p>
     {#if evidence?.run}
       <h3>Run result</h3>
       <p class="help"><span class={'badge ' + evidence.run.state}>{outcomeText[evidence.run.state]}</span>

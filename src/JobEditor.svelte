@@ -2,6 +2,7 @@
   import { onMount, untrack } from 'svelte';
   import { CalendarClock, ChevronLeft, LoaderCircle, Save } from '@lucide/svelte';
   import { api, localTime, message, parseLocal, when } from './client';
+  import { clearDraft, mergeTyped, readDraft, saveDraft } from './drafts';
   import DestinationApproval from './DestinationApproval.svelte';
   import NotificationFields from './NotificationFields.svelte';
   import RequestBodyEditor from './RequestBodyEditor.svelte';
@@ -38,13 +39,55 @@
       notificationMode: source?.notificationMode ?? 'default', policy };
   }
   let draftJob = $state<Job | undefined>(untrack(() => job));
+  const draftKey = untrack(() => 'job-editor:' + (job?.id ?? 'new'));
   let initialMonitor = $state(untrack(() => initialMonitorState(job)));
   let monitorSourceLabel = $derived(
     draftJob?.monitor?.source === 'explicit' ? 'Configured explicitly for this job.' :
     draftJob?.monitor?.source === 'tag' ? 'Inherited from the monitor tag. Saving changed thresholds stores an explicit setting.' :
     draftJob?.monitor?.source === 'legacy' ? 'Inherited from a legacy monitor record. Saving changed thresholds stores an explicit setting.' :
     'Not configured for this job yet.');
-  let form = $state(untrack(() => initialFor(job)));
+  function restoreForm(source: Job | undefined) {
+    const base = initialFor(source);
+    const saved = readDraft<Record<string, unknown>>(draftKey);
+    if (!saved) return { form: base, restored: false };
+    if (source && typeof saved.revision === 'number' && saved.revision !== source.revision) return { form: base, restored: false };
+    const merged = mergeTyped(base, saved);
+    // Draft values are user input, so only known safe choices survive the restore.
+    if (!['interval', 'random', 'cron', 'once'].includes(merged.kind)) merged.kind = base.kind;
+    if (!['skip', 'latest'].includes(merged.missed)) merged.missed = base.missed;
+    if (!['default', 'custom', 'off'].includes(merged.notificationMode)) merged.notificationMode = base.notificationMode;
+    const rawPolicy = saved.policy;
+    if (rawPolicy && typeof rawPolicy === 'object' && !Array.isArray(rawPolicy)) {
+      const policy = rawPolicy as Record<string, unknown>;
+      const ids = Array.isArray(policy.notificationIds)
+        ? policy.notificationIds.filter((id): id is string => typeof id === 'string') : base.policy.notificationIds;
+      const events = Array.isArray(policy.events)
+        ? policy.events.filter((event): event is NotificationPolicy['events'][number] =>
+          event === 'failure' || event === 'repeated' || event === 'recovery') : base.policy.events;
+      const threshold = typeof policy.threshold === 'number' && Number.isFinite(policy.threshold)
+        ? policy.threshold : base.policy.threshold;
+      merged.policy = { notificationIds: ids, events: events.length ? events : base.policy.events, threshold };
+    }
+    return { form: merged, restored: true };
+  }
+  const restoredDraft = untrack(() => restoreForm(job));
+  let form = $state(untrack(() => restoredDraft.form));
+  let draftRestored = $state(untrack(() => restoredDraft.restored));
+  function safeDraft() {
+    return {
+      name: form.name, description: form.description, tags: form.tags, zone: form.zone, kind: form.kind,
+      interval: form.interval, minMinutes: form.minMinutes, maxMinutes: form.maxMinutes, cron: form.cron,
+      start: form.start, end: form.end, once: form.once, enabled: form.enabled, missed: form.missed,
+      monitorEnabled: form.monitorEnabled, monitorFailure: form.monitorFailure,
+      monitorRecovery: form.monitorRecovery, notificationMode: form.notificationMode,
+      policy: { notificationIds: [...form.policy.notificationIds], events: [...form.policy.events], threshold: form.policy.threshold },
+    };
+  }
+  function discardDraft() {
+    clearDraft(draftKey);
+    resetFrom(job);
+    draftRestored = false;
+  }
   function initialRequestFor(source: Job | undefined): RequestConfig {
     if (!source) return structuredClone(defaultRequest);
     const { method, timeout, follow, expected, retries, delay, exponential, idempotency, preview, retryWrites } = source.request;
@@ -154,11 +197,20 @@
     mounted = true;
     return () => { mounted = false; };
   });
+  $effect(() => {
+    const value = safeDraft();
+    const current = draftJob;
+    if (!formReady || !mounted) return;
+    const snapshot = stateSnapshot();
+    if (snapshot === baseline) return;
+    saveDraft(draftKey, { ...value, revision: current?.revision });
+  });
   function resetFrom(source: Job | undefined) {
     draftJob = source;
     baseRevision = source?.revision;
     initialMonitor = initialMonitorState(source);
     form = initialFor(source);
+    draftRestored = false;
     request = initialRequestFor(source);
     const timings = initialTimings(source);
     ordinaryTimings = timings.ordinary;
@@ -299,6 +351,7 @@
         if (!draftJob || replaceAuth) draft.request.auth = $state.snapshot(request.auth);
       }
       const result = await api<Job>(draftJob ? 'jobs/' + draftJob.id : 'jobs', draftJob ? 'PUT' : 'POST', draft);
+      clearDraft(draftKey);
       if (mounted) saved(result);
     } catch (error) { issue = message(error); }
     finally { waiting = false; }
@@ -315,6 +368,7 @@
   <button type="button" onclick={() => goToSection('job-notifications')}>Notifications</button>
 </nav>
 <form onsubmit={save} class="editor">
+  {#if draftRestored}<p class="notice" role="status">Restored unsaved changes from this tab. <button type="button" onclick={discardDraft}>Discard draft</button></p>{/if}
   {#if issue}<p class="error" role="alert">{issue}</p>{/if}
   <section id="job-basics" class="panel section editor-section" tabindex="-1">
     <h2>Job details</h2>

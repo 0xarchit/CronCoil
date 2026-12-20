@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { createInterface } from 'node:readline/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
-import { checkBindings, cloudflare, installId } from './cloudflare.mjs';
+import { checkBindings, checkCandidateExports, cloudflare, installId } from './cloudflare.mjs';
 import { authenticate, copyOwnerToken, deployWithWrangler, installSignalHandlers, localState } from './local.mjs';
 import { compare, latestReleaseVersion, loadBundle, loadRelease, stableVersion } from './release.mjs';
 import { stageOutput } from './terminal.mjs';
@@ -327,20 +327,31 @@ async function update(options, ctx) {
   let worker;
   if (name) worker = workers.find(item => item.id === name);
   else {
+    const skipped = [];
     const installs = await io.stage('Inspecting 0/' + workers.length + ' Workers for CronCoil.', async progress => {
       let inspected = 0;
       const found = [];
       const batchSize = 4;
       for (let i = 0; i < workers.length; i += batchSize) {
         const batch = await Promise.all(workers.slice(i, i + batchSize).map(async item => {
-          const active = await api.active(account.id, item);
-          progress('Inspected ' + (++inspected) + '/' + workers.length + ' Workers.');
-          return active?.managed ? { ...item, release: active.release } : null;
+          const position = ++inspected;
+          try {
+            const active = await api.active(account.id, item);
+            return active?.managed ? { ...item, release: active.release } : null;
+          } catch (error) {
+            // One unrelated Worker error must not abort discovery for other installations.
+            skipped.push(item.id);
+            return null;
+          } finally {
+            progress('Inspected ' + position + '/' + workers.length + ' Workers.');
+          }
         }));
         found.push(...batch.filter(Boolean));
       }
       return found;
     });
+    if (skipped.length) io.print('Skipped ' + skipped.length + ' Worker' + (skipped.length === 1 ? '' : 's') + ' that could not be inspected.');
+    if (!installs.length && skipped.length) throw new Error('No CronCoil installation could be inspected in this account');
     io.print('Found ' + installs.length + ' CronCoil installation' + (installs.length === 1 ? '' : 's') + ' among ' + workers.length + ' Workers.');
     worker = await choose(installs, 'Worker', item => item.id + ' (' + item.release + ', ' + item.tag?.slice(-8) + ')', io);
   }
@@ -408,8 +419,9 @@ async function update(options, ctx) {
     }
     await requireBaseline();
     const candidate = await io.stage('Uploading a candidate version while the current version stays live.', () => api.stage(account.id, worker, baseline, bundle));
-    const { bindings, flags } = await api.version(account.id, worker.id, candidate);
+    const { bindings, flags, exports } = await api.version(account.id, worker.id, candidate);
     checkBindings(bindings, baseline);
+    checkCandidateExports(exports, bundle);
     if (bindings.CRONCOIL_RELEASE?.text !== release.version ||
         JSON.stringify([...flags].sort()) !== JSON.stringify([...baseline.flags].sort())) {
       throw new Error('Candidate release or runtime flags do not match the update');

@@ -1,4 +1,4 @@
-import { defaultSettings, emptyNotificationDefaults, methods, type Analytics, type AnalyticsHistory, type Attempt, type HistoryRange, type Job, type JobInput, type RequestConfig, type RunEvidence, type RunHistoryPage, type RunOutcome, type Schedule, type Settings, type TimingBucket, type TimingSample, type TimingTrend } from '../src/model';
+import { defaultSettings, emptyNotificationDefaults, methods, type Analytics, type AnalyticsHistory, type Attempt, type Delivery, type DeliveryPage, type HistoryRange, type Job, type JobInput, type RequestConfig, type RunEvidence, type RunHistoryPage, type RunOutcome, type Schedule, type Settings, type TimingBucket, type TimingSample, type TimingTrend } from '../src/model';
 import { meetsMinimumInterval } from './validation';
 
 type Migration = string | ((db: Store) => void);
@@ -138,6 +138,10 @@ const migrations: Migration[] = [
       } catch { /* Keep malformed legacy policy readable by the runtime fallbacks. */ }
     }
   },
+  // Read-path indexes for the failure filter and paginated delivery history (R02/R04).
+  `CREATE INDEX IF NOT EXISTS attempts_outcome_time ON attempts(outcome, started DESC, id DESC);
+   CREATE INDEX IF NOT EXISTS attempts_job_outcome ON attempts(job_id, outcome, started DESC, id DESC);
+   CREATE INDEX IF NOT EXISTS deliveries_history ON deliveries(due DESC, id DESC);`,
 ];
 export type JobRow = {
   id: string; name: string; config: string; method: string; origin: string; has_auth: number;
@@ -204,6 +208,8 @@ export class Store {
   }
   notificationDefaults() { return this.get('notificationDefaults', emptyNotificationDefaults); }
   job(id: string) { return this.one<JobRow>('SELECT * FROM jobs WHERE id = ? AND deleted = 0', id); }
+  /** Includes soft-deleted rows so retained run history stays readable until retention removes it (D04). */
+  anyJob(id: string) { return this.one<JobRow>('SELECT * FROM jobs WHERE id = ?', id); }
   jobState(job: JobRow, schedule: Schedule, minimum: number, now: number): Job['state'] {
     if (job.completed) {
       return this.one("SELECT 1 AS found FROM runs WHERE job_id = ? AND state = 'missed' AND revision = ? LIMIT 1",
@@ -314,7 +320,7 @@ export class Store {
     this.write('DELETE FROM heartbeat_failures WHERE minute < ?', Math.floor(now / 60000) - 5);
     this.set('cleanupAt', removed >= 100 ? now + 300000 : 0);
   }
-  logs(filters: URLSearchParams, now: number) {
+  logs(filters: URLSearchParams, now: number, retention = Infinity) {
     const rawCursor = filters.get('cursor');
     const [startedText, cursorId] = rawCursor?.split('.', 2) ?? [];
     const cursorStarted = startedText ? Number(startedText) : NaN;
@@ -325,8 +331,10 @@ export class Store {
     const search = (filters.get('q') ?? '').slice(0, 100).toLowerCase();
     const where: string[] = [];
     const values: SqlStorageValue[] = [];
+    const cutoff = now - retention * DAY;
+    if (Number.isFinite(retention)) { where.push('a.started >= ?'); values.push(cutoff); }
     if (job) { where.push('a.job_id = ?'); values.push(job); }
-    if (outcome === 'unsuccessful') where.push("a.outcome IN ('failure', 'interrupted')");
+    if (outcome === 'unsuccessful') { /* Handled as one bounded index range per unsuccessful outcome below. */ }
     else if (outcome) { where.push('a.outcome = ?'); values.push(outcome); }
     if (method === 'unknown') where.push('a.method IS NULL');
     else if (methods.includes(method as RequestConfig['method'])) { where.push('a.method = ?'); values.push(method); }
@@ -336,9 +344,15 @@ export class Store {
       where.push('(a.started, a.id) < (?, ?)');
       values.push(cursorStarted, cursorId);
     }
-    const rows = this.rows<Attempt>(`SELECT a.*, r.state AS run_state FROM attempts a LEFT JOIN runs r ON r.id = a.run_id
-      ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
-      ORDER BY a.started DESC, a.id DESC LIMIT 26`, ...values);
+    const rows = outcome === 'unsuccessful'
+      ? this.rows<Attempt>(['failure', 'interrupted'].map(kind => `SELECT * FROM (
+          SELECT a.*, r.state AS run_state FROM attempts a LEFT JOIN runs r ON r.id = a.run_id
+          WHERE ${[...where, 'a.outcome = ?'].join(' AND ')} ORDER BY a.started DESC, a.id DESC LIMIT 26)`)
+        .join(' UNION ALL ') + ' ORDER BY started DESC, id DESC LIMIT 26',
+        ...['failure', 'interrupted'].flatMap(kind => [...values, kind]))
+      : this.rows<Attempt>(`SELECT a.*, r.state AS run_state FROM attempts a LEFT JOIN runs r ON r.id = a.run_id
+        ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+        ORDER BY a.started DESC, a.id DESC LIMIT 26`, ...values);
     const page = rows.slice(0, 25);
     const last = page.at(-1);
     return { rows: page, next: rows.length > 25 && last ? `${last.started}.${last.id}` : null };
@@ -373,6 +387,26 @@ export class Store {
         attempts: summary.attempts ?? null, readiness: summary.readiness ?? null },
     };
   }
+  /**
+   * Paginated delivery history (R04). Resolved deliveries respect retention at read time;
+   * pending deliveries stay visible until they complete. Cursors use due + id descending.
+   */
+  notificationDeliveries(now: number, retention: number, cursor: string | undefined, limit: number): DeliveryPage {
+    const bound = Math.min(Math.max(Math.floor(limit) || 25, 1), 100);
+    const cutoff = now - retention * DAY;
+    const [dueText, cursorId] = cursor?.split('.', 2) ?? [];
+    const due = dueText !== undefined && dueText !== '' ? Number(dueText) : NaN;
+    const paged = Number.isSafeInteger(due) && !!cursorId && cursorId.length <= 64;
+    const where = ['(d.finished IS NULL OR d.finished >= ?)'];
+    const args: SqlStorageValue[] = [cutoff];
+    if (paged) { where.push('(d.due, d.id) < (?, ?)'); args.push(due, cursorId); }
+    const rows = this.rows<Delivery & { due: number }>(`SELECT d.id, d.target, n.name, d.event, d.tries, d.finished, d.error,
+      d.event_id AS eventId, d.due FROM deliveries d LEFT JOIN notifications n ON n.id = d.target
+      WHERE ${where.join(' AND ')} ORDER BY d.due DESC, d.id DESC LIMIT ?`, ...args, bound + 1);
+    const page = rows.slice(0, bound);
+    const last = page.at(-1);
+    return { deliveries: page, next: rows.length > bound && last ? `${last.due}.${last.id}` : null };
+  }
   timings(job: string, since: number) {
     return this.rows<TimingSample>(`SELECT id, started, source, attempt, outcome, duration, drift
       FROM attempts WHERE job_id = ? AND started >= ? ORDER BY started DESC, id DESC LIMIT 30`, job, since);
@@ -394,7 +428,7 @@ export class Store {
         const at = start + i * width;
         return map.get(at) ?? { at, samples: 0, average: null };
       });
-    return { since, buckets: rangeBuckets(byTime), runs: rangeBuckets(runsByTime) };
+    return { since, buckets: rangeBuckets(byTime), runs: rangeBuckets(runsByTime), at: now };
   }
   analyticsHistory(now: number, job?: string, range: HistoryRange = '7d', retention?: number, includeLatency = true): { history: AnalyticsHistory; reads: number } {
     const { start, width, buckets } = historyWindow(now, range);
@@ -429,18 +463,19 @@ export class Store {
     return { reads, history: { latency, activity, success: activity.reduce((sum, row) => sum + row.success, 0),
       failures: activity.reduce((sum, row) => sum + row.failures, 0) } };
   }
-  analyticsCurrent(job?: string, dashboard = false): Omit<Analytics, keyof AnalyticsHistory> {
+  analyticsCurrent(job?: string, dashboard = false, now = Date.now(), retention = Infinity): Omit<Analytics, keyof AnalyticsHistory> {
     const args = job ? [job] : [];
     const scope = job ? ' AND job_id = ?' : '';
+    const cutoff = now - retention * DAY;
     const counts = this.one<{ total: number; active: number; paused: number }>(`
       SELECT COUNT(*) AS total, COALESCE(SUM(enabled = 1 AND completed = 0 AND
         (next IS NOT NULL OR EXISTS (SELECT 1 FROM runs WHERE job_id = jobs.id AND finished IS NULL))), 0) AS active,
         COALESCE(SUM(enabled = 0 AND completed = 0), 0) AS paused FROM jobs WHERE deleted = 0${job ? ' AND id = ?' : ''}`, ...args)!;
+    // Recent failures read the outcome indexes directly so an all-success workspace scans no successes (R02).
     const recent = dashboard
-      ? this.rows<Attempt>(`SELECT * FROM (
-          SELECT * FROM attempts ${job ? 'WHERE job_id = ?' : ''} ORDER BY started DESC, id DESC LIMIT 50
-        ) WHERE outcome IN ('failure','interrupted') ORDER BY started DESC, id DESC LIMIT 6`, ...args)
-      : this.rows<Attempt>("SELECT * FROM attempts WHERE outcome IN ('failure','interrupted')" + scope + ' ORDER BY started DESC LIMIT 6', ...args);
+      ? this.rows<Attempt>(`SELECT * FROM attempts WHERE started >= ?${job ? ' AND job_id = ?' : ''}
+          AND outcome IN ('failure','interrupted') ORDER BY started DESC, id DESC LIMIT 6`, cutoff, ...args)
+      : this.rows<Attempt>("SELECT * FROM attempts WHERE outcome IN ('failure','interrupted') AND started >= ?" + scope + ' ORDER BY started DESC, id DESC LIMIT 6', cutoff, ...args);
     const upcoming = this.rows<Analytics['upcoming'][number] & { config?: string }>(
       `SELECT id, name, next${dashboard ? ', config' : ''} FROM jobs WHERE enabled = 1 AND deleted = 0 AND next IS NOT NULL` +
         (job ? ' AND id = ?' : '') + ' ORDER BY next LIMIT 6', ...args);
@@ -452,7 +487,7 @@ export class Store {
       return { ...row, kind: monitored ? 'monitor' : schedule.kind.type };
     }) };
   }
-  analytics(now: number, job?: string): Analytics {
-    return { ...this.analyticsCurrent(job), ...this.analyticsHistory(now, job).history };
+  analytics(now: number, job?: string, retention = Infinity): Analytics {
+    return { ...this.analyticsCurrent(job, false, now, retention), ...this.analyticsHistory(now, job, '7d', Number.isFinite(retention) ? retention : undefined).history };
   }
 }

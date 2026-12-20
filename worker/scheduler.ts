@@ -1,5 +1,5 @@
 import { DurableObject } from 'cloudflare:workers';
-import { historyRanges, effectiveRetryWrites, type Analytics, type AnalyticsHistory, type HistoryRange, type Job, type Notification, type RequestConfig } from '../src/model';
+import { historyRanges, effectiveRetryWrites, type Analytics, type AnalyticsHistory, type DeliveryPage, type HistoryRange, type Job, type Notification, type RequestConfig } from '../src/model';
 import { Auth, cookie, sameOrigin } from './auth';
 import { decrypt, encrypt, hash, randomToken, verifyEncryptionKey } from './crypto';
 import { nextSchedule, scheduleInfo } from './engine';
@@ -71,7 +71,7 @@ export class Scheduler extends DurableObject<Env> {
     const bucket = range === '24h' ? DAY / 24 : DAY;
     if (refresh || !entry || Math.floor(now / bucket) !== Math.floor(entry.at / bucket) ||
         now >= (activityOnly ? entry.at + 300_000 : Math.max(entry.at + 30_000, this.historyRefreshAt))) {
-      const { history, reads } = this.db.analyticsHistory(now, job, range, activityOnly ? this.db.settings().retention : undefined, !activityOnly);
+      const { history, reads } = this.db.analyticsHistory(now, job, range, this.db.settings().retention, !activityOnly);
       entry = { history, at: now };
       if (!this.analyticsCache.has(key) && this.analyticsCache.size >= 32) {
         this.analyticsCache.delete(this.analyticsCache.keys().next().value!);
@@ -227,13 +227,22 @@ export class Scheduler extends DurableObject<Env> {
     });
     return action === 'delete' ? json({ ok: true }) : json(this.view(this.required(id), now), action === 'duplicate' ? 201 : 200);
   }
+  private monitoredJobs() {
+    return this.db.rows<JobRow>('SELECT * FROM jobs WHERE deleted = 0')
+      .filter(row => this.monitoring.jobMonitor(row.id, this.db.config(row)).enabled).length;
+  }
   private async notifications(req: Request, id: string | undefined, now: number, own: string) {
-    if (req.method === 'GET' && !id) return json({
-      defaults: this.db.notificationDefaults(),
-      targets: this.db.rows('SELECT id, name, type, topic_id AS topicId FROM notifications ORDER BY name'),
-      deliveries: this.db.rows(`SELECT d.id, d.target, n.name, d.event, d.tries, d.finished, d.error, d.event_id AS eventId
-        FROM deliveries d LEFT JOIN notifications n ON n.id = d.target ORDER BY d.due DESC LIMIT 15`),
-    });
+    if (req.method === 'GET' && !id) {
+      const retention = this.db.settings().retention;
+      const page = this.db.notificationDeliveries(now, retention, undefined, 15);
+      return json({
+        defaults: this.db.notificationDefaults(),
+        targets: this.db.rows('SELECT id, name, type, topic_id AS topicId FROM notifications ORDER BY name'),
+        // Backward-compatible recent deliveries plus additive pagination cursor (R04).
+        deliveries: page.deliveries,
+        deliveryNext: page.next,
+      });
+    }
     if (id === 'defaults') {
       if (req.method !== 'PUT') notFound();
       const defaults = readNotificationPolicy(await body(req));
@@ -365,7 +374,7 @@ export class Scheduler extends DurableObject<Env> {
       if (state !== 'open' && state !== 'resolved') invalid('Choose an incident state');
       const rawLimit = url.searchParams.get('limit');
       const limit = rawLimit === null ? 50 : integer(Number(rawLimit), 'Limit', 1, 200);
-      return json(this.monitoring.incidentPage(url.searchParams.get('cursor') ?? undefined, state, limit));
+      return json(this.monitoring.incidentPage(url.searchParams.get('cursor') ?? undefined, state, limit, now));
     }
     if (resource === 'status-pages') {
       if (!id && method === 'GET') return json(this.statusPages.list(now));
@@ -396,7 +405,7 @@ export class Scheduler extends DurableObject<Env> {
         if (state !== 'open' && state !== 'resolved') invalid('Choose an incident state');
         const rawLimit = url.searchParams.get('limit');
         const limit = rawLimit === null ? 50 : integer(Number(rawLimit), 'Limit', 1, 200);
-        return json(this.monitoring.incidentPage(url.searchParams.get('cursor') ?? undefined, state, limit));
+        return json(this.monitoring.incidentPage(url.searchParams.get('cursor') ?? undefined, state, limit, now));
       }
       if (id && action === 'acknowledge' && method === 'POST') {
         return json(this.db.storage.transactionSync(() => this.monitoring.acknowledge(id, now)));
@@ -510,29 +519,44 @@ export class Scheduler extends DurableObject<Env> {
       }
     }
     if (resource === 'logs' && !id && method === 'GET') {
-      this.db.storage.transactionSync(() => this.db.cleanup(now, this.db.settings().retention, 'logs'));
-      return json(this.db.logs(url.searchParams, now));
+      const retention = this.db.settings().retention;
+      this.db.storage.transactionSync(() => this.db.cleanup(now, retention, 'logs'));
+      return json(this.db.logs(url.searchParams, now, retention));
     }
     if (resource === 'analytics' && !id && method === 'GET') {
       const job = url.searchParams.get('job') || undefined;
       const range = url.searchParams.get('range');
       const activityOnly = url.searchParams.get('activity') === '1';
       const refresh = url.searchParams.get('refresh') === 'fresh';
+      const retention = this.db.settings().retention;
       if (range !== null) {
         const selected = this.historyRange(range);
         const snapshot = activityOnly ? this.historySnapshot(now, job, refresh, selected, true) :
-          { history: this.db.analyticsHistory(now, job, selected, this.db.settings().retention).history, at: now };
+          { history: this.db.analyticsHistory(now, job, selected, retention).history, at: now };
         return json({ ...snapshot.history, at: snapshot.at });
       }
       if (url.searchParams.get('dashboard') === '1') {
         const { history, at } = this.historySnapshot(now, job, refresh, '7d', activityOnly);
-        const stats = { ...this.db.analyticsCurrent(job, true), ...history, historyAt: at,
-          ...(job ? {} : { queue: this.queue.summary(now) }) } satisfies Analytics;
+        const stats = { ...this.db.analyticsCurrent(job, true, now, retention), ...history, historyAt: at,
+          ...(job ? {} : { queue: this.queue.summary(now),
+            monitoring: { ...this.monitoring.summary(now), monitoredJobs: this.monitoredJobs() } }) } satisfies Analytics;
         return json(url.searchParams.get('settings') === '1' ? { ...stats, settings: this.db.settings() } : stats);
       }
-      return json({ ...this.db.analytics(now, job), ...(job ? {} : { queue: this.queue.summary(now) }) });
+      return json({ ...this.db.analytics(now, job, retention), ...(job ? {} : { queue: this.queue.summary(now) }) });
     }
     if (resource === 'notifications') {
+      if (id === 'targets' && !action && method === 'GET') {
+        return json({
+          defaults: this.db.notificationDefaults(),
+          targets: this.db.rows('SELECT id, name, type, topic_id AS topicId FROM notifications ORDER BY name'),
+        });
+      }
+      if (id === 'deliveries' && !action && method === 'GET') {
+        const rawLimit = url.searchParams.get('limit');
+        const limit = rawLimit === null ? 25 : integer(Number(rawLimit), 'Limit', 1, 100);
+        return json(this.db.notificationDeliveries(now, this.db.settings().retention,
+          url.searchParams.get('cursor') ?? undefined, limit));
+      }
       if (!action) return this.notifications(req, id, now, url.hostname);
       if (id && action === 'test' && method === 'POST') {
         const target = this.db.one<{ encrypted: string }>('SELECT encrypted FROM notifications WHERE id = ?', id) ?? notFound();
@@ -551,7 +575,8 @@ export class Scheduler extends DurableObject<Env> {
     if (!id && method === 'POST') return json(await this.save(await body(req), url.hostname, now), 201);
     if (!id) notFound();
     if (action === 'runs' && method === 'GET') {
-      this.required(id);
+      // Authorized retained-history lookup also covers soft-deleted jobs until retention removes their runs (D04).
+      if (!this.db.anyJob(id)) notFound();
       const since = now - this.db.settings().retention * DAY;
       const run = url.searchParams.get('run');
       if (run) return json(this.db.runEvidence(id, run, since) ?? notFound());

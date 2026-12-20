@@ -425,6 +425,7 @@ summary { cursor: pointer; font-weight: 650; }
 .boot-card { display: grid; justify-items: center; gap: .65rem; color: var(--text); }
 .boot-card strong { font-size: 1.3rem; letter-spacing: -.04em; }
 .boot-card span, .login-footer { display: flex; align-items: center; gap: .45rem; font-size: .82rem; color: var(--muted); }
+.boot-fallback .boot-card span { display: block; max-width: 24rem; text-align: center; }
 .login-footer { margin-top: 1.3rem; padding-top: .85rem; border-top: 1px solid var(--border); }
 .login-help { border-top: 0; margin-top: .8rem; color: var(--muted); overflow-wrap: anywhere; }
 .login-help summary { min-height: 2.75rem; align-content: center; }

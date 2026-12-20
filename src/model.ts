@@ -85,6 +85,17 @@ export interface Delivery {
   finished: number | null;
   error: string | null;
   eventId?: string | null;
+  due?: number;
+}
+export interface DeliveryPage {
+  deliveries: Delivery[];
+  next: string | null;
+}
+export interface DeliverySummary {
+  pending: number;
+  delivered: number;
+  failed: number;
+  recent: Delivery[];
 }
 export type HeartbeatAlertEvent = 'failure' | 'recovery';
 export interface JobMonitorSettings {
@@ -189,6 +200,7 @@ export interface TimingTrend {
   since: number;
   buckets: TimingBucket[];
   runs?: TimingBucket[];
+  at?: number;
 }
 export interface Incident {
   id: string;
@@ -264,6 +276,14 @@ export interface MonitorTransition {
   at: number;
   detail?: string | null;
 }
+export interface MonitoringSummary {
+  monitoredJobs: number;
+  openIncidents: number;
+  overdueHeartbeats: number;
+  totalHeartbeats: number;
+  activeMaintenance: number;
+  pendingAlerts: number;
+}
 export interface MonitoringState {
   incidents: Incident[];
   maintenance: MaintenanceWindow[];
@@ -272,6 +292,7 @@ export interface MonitoringState {
   openCount?: number;
   resolvedCount?: number;
   incidentNext?: string | null;
+  deliveries?: DeliverySummary;
 }
 export interface Analytics {
   total: number;
@@ -285,5 +306,6 @@ export interface Analytics {
   recent: Attempt[];
   historyAt?: number;
   queue?: QueueSummary;
+  monitoring?: MonitoringSummary;
 }
 export type AnalyticsHistory = Pick<Analytics, 'success' | 'failures' | 'latency' | 'activity'>;

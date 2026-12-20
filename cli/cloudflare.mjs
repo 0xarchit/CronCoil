@@ -43,19 +43,49 @@ export function cloudflare(token, fetcher = fetch) {
   const result = async (...args) => (await request(...args)).result;
 
   async function list(path) {
+    const perPage = 50;
+    const maxPages = 100;
     const rows = [];
-    for (let page = 1; ; page++) {
-      const data = await request(path + '?per_page=50&page=' + page);
+    const seen = new Set();
+    for (let page = 1; page <= maxPages; page++) {
+      const data = await request(path + '?per_page=' + perPage + '&page=' + page);
       if (!Array.isArray(data.result)) throw new Error('Invalid Cloudflare list response');
-      rows.push(...data.result);
-      if (page >= (data.result_info?.total_pages ?? Math.ceil((data.result_info?.total_count ?? rows.length) / 50))) return rows;
+      const batch = data.result;
+      if (batch.length) {
+        const signature = batch.map(item => item && typeof item === 'object' && 'id' in item
+          ? String(item.id) : JSON.stringify(item)).join('\u0000');
+        // Stop if the API ignores paging or repeats a page; avoid duplicating rows.
+        if (seen.has(signature)) return rows;
+        seen.add(signature);
+        rows.push(...batch);
+      }
+      const totalPages = Number(data.result_info?.total_pages);
+      const totalCount = Number(data.result_info?.total_count);
+      if (Number.isInteger(totalPages) && totalPages > 0) {
+        if (page >= totalPages) return rows;
+      } else if (Number.isFinite(totalCount) && totalCount >= 0) {
+        if (rows.length >= totalCount || batch.length < perPage) return rows;
+      } else if (batch.length < perPage) {
+        // Missing pagination metadata: a short page is the terminal page.
+        return rows;
+      }
+      if (!batch.length) return rows;
     }
+    throw new Error('Cloudflare list pagination exceeded ' + maxPages + ' pages');
   }
   const workers = id => list(accountsPath(id) + '/workers/scripts');
   const versionsPath = (id, name) => accountsPath(id) + '/workers/workers/' + encodeURIComponent(name) + '/versions';
+  function exportMap(data) {
+    const exports = data?.exports ?? data?.resources?.exports;
+    if (exports === undefined) return {};
+    if (!exports || typeof exports !== 'object' || Array.isArray(exports)) {
+      throw new Error('Cloudflare did not report version exports');
+    }
+    return exports;
+  }
   const version = async (id, name, versionId) => {
     const data = await result(versionsPath(id, name) + '/' + encodeURIComponent(versionId));
-    return { bindings: bindingMap(data), flags: data.compatibility_flags ?? [] };
+    return { bindings: bindingMap(data), flags: data.compatibility_flags ?? [], exports: exportMap(data) };
   };
 
   async function active(id, worker) {
@@ -136,6 +166,30 @@ export function cloudflare(token, fetcher = fetch) {
   }
 
   return { accounts: () => list('/accounts'), workers, active, dashboard, version, stage, promote };
+}
+
+function normalizedExports(exports) {
+  if (!exports || typeof exports !== 'object' || Array.isArray(exports)) return {};
+  return Object.fromEntries(Object.entries(exports).sort(([left], [right]) => left.localeCompare(right)).map(([name, value]) => {
+    const config = value && typeof value === 'object' ? value : {};
+    const cache = config.cache;
+    return [name, { type: typeof config.type === 'string' ? config.type : 'worker',
+      cacheEnabled: cache === true || (!!cache && typeof cache === 'object' && cache.enabled === true) }];
+  }));
+}
+
+export function checkCandidateExports(exports, bundle) {
+  const actual = normalizedExports(exports);
+  const expectedNames = bundle?.statusEdgeCache === true ? ['PublicStatus'] : [];
+  for (const name of Object.keys(actual)) {
+    if (!expectedNames.includes(name)) throw new Error('Candidate Worker reported an unexpected export: ' + name);
+  }
+  const status = actual.PublicStatus;
+  if (bundle?.statusEdgeCache === true) {
+    if (!status || status.type !== 'worker' || !status.cacheEnabled) {
+      throw new Error('Candidate Worker is missing the required public status cache export');
+    }
+  }
 }
 
 export function checkBindings(bindings, baseline) {

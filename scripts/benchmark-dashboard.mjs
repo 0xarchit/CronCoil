@@ -29,7 +29,11 @@ class MeasuredScheduler extends Scheduler {
     this.db.storage = new Proxy(native, { get(target, prop) {
       if (prop === 'sql') return { exec(...args) {
         const cursor = sql.exec(...args);
+        // Count each cursor once even if SQLite consumers read several row-count getters (Muse tooling).
+        let recorded = false;
         function record() {
+          if (recorded) return;
+          recorded = true;
           counters.reads += cursor.rowsRead;
           counters.writes += cursor.rowsWritten;
           if (cursor.rowsRead) queries.set(args[0], (queries.get(args[0]) ?? 0) + cursor.rowsRead);
@@ -37,7 +41,7 @@ class MeasuredScheduler extends Scheduler {
         return {
           toArray() { const rows = cursor.toArray(); record(); return rows; },
           get rowsWritten() { record(); return cursor.rowsWritten; },
-          get rowsRead() { return cursor.rowsRead; },
+          get rowsRead() { record(); return cursor.rowsRead; },
         };
       } };
       const member = target[prop];
@@ -238,10 +242,15 @@ await mkdir(dirname(output), { recursive: true });
 await writeFile(output, JSON.stringify(result, null, 2) + '\n');
 
 if (!values.legacy && !values.baseline) {
-  for (const { runs, logging, background, logs, idleAlarm, healthyAlarm, retryAlarm, expiredAlarm, history, statusHead, statusRefresh, warmRange, ...samples } of result) {
+  for (const { runs, logging, filteredLogs, background, logs, idleAlarm, healthyAlarm, retryAlarm, expiredAlarm, history, statusHead, statusRefresh, warmRange, ...samples } of result) {
     const fixture = `${runs} retained runs, ${logging}`;
     assert.ok(background.readRows <= 100, `${fixture}: warm Overview read ${background.readRows} rows`);
     assert.ok(logs.readRows <= 100, `${fixture}: unfiltered Logs read ${logs.readRows} rows`);
+    assert.ok(filteredLogs.readRows <= runs + 150, `${fixture}: unsuccessful Logs filter read ${filteredLogs.readRows} rows`);
+    if (logging === 'healthy') {
+      assert.equal(filteredLogs.data.rows.length, 0, `${fixture}: all-success fixture has no failures`);
+      assert.ok(filteredLogs.readRows <= 10, `${fixture}: empty unsuccessful filter read ${filteredLogs.readRows} rows`);
+    }
     assert.ok(history.readRows <= 150, `${fixture}: one history page read ${history.readRows} rows`);
     assert.ok(statusHead.readRows <= 5, `${fixture}: public HEAD read ${statusHead.readRows} rows`);
     assert.ok(statusRefresh.readRows <= 250, `${fixture}: public health refresh read ${statusRefresh.readRows} rows`);
@@ -251,7 +260,7 @@ if (!values.legacy && !values.baseline) {
     assert.ok(healthyAlarm.readRows <= 500, `${fixture}: three jobs read ${healthyAlarm.readRows} rows`);
     if (retryAlarm) assert.ok(retryAlarm.readRows <= 500, `${fixture}: a retry read ${retryAlarm.readRows} rows`);
     if (expiredAlarm) assert.ok(expiredAlarm.readRows <= 250, `${fixture}: expired lease recovery read ${expiredAlarm.readRows} rows`);
-    for (const sample of [background, logs, history, statusHead, statusRefresh, warmRange, ...Object.values(samples)].filter(Boolean)) {
+    for (const sample of [background, logs, filteredLogs, history, statusHead, statusRefresh, warmRange, ...Object.values(samples)].filter(Boolean)) {
       assert.equal(sample.writtenRows, 0, `${fixture}: dashboard wrote SQLite rows`);
       assert.equal(sample.setAlarms, 0, `${fixture}: dashboard scheduled an alarm`);
     }

@@ -1,8 +1,8 @@
 import ipaddr from 'ipaddr.js';
-import type { HeartbeatAlertEvent, HeartbeatEvent, HeartbeatMonitor, Incident, JobMonitor, JobMonitorSettings,
-  MaintenanceWindow, MonitorTransition, MonitoringIncidentPage, MonitoringState, NotificationPolicy } from '../src/model';
+import type { Delivery, DeliverySummary, HeartbeatAlertEvent, HeartbeatEvent, HeartbeatMonitor, Incident, JobMonitor, JobMonitorSettings,
+  MaintenanceWindow, MonitorTransition, MonitoringIncidentPage, MonitoringState, MonitoringSummary, NotificationPolicy } from '../src/model';
 import { hash, validToken } from './crypto';
-import { Store, type JobRow } from './storage';
+import { DAY, Store, type JobRow } from './storage';
 import { ApiError, integer, invalid, string } from './validation';
 
 const minute = 60_000;
@@ -31,43 +31,80 @@ export class Monitoring {
     if (this.hasJobMonitor(jobId)) return { ...legacy, source: 'legacy' };
     return { ...legacy, enabled: false, source: 'none' };
   }
-  state(now: number): MonitoringState {
+  state(now = Date.now()): MonitoringState {
+    const cutoff = now - this.db.settings().retention * DAY;
     const open = this.db.rows<Incident>('SELECT * FROM incidents WHERE resolved IS NULL ORDER BY opened DESC, id DESC LIMIT 50');
     const resolved = open.length < 50 ? this.db.rows<Incident>(
-      'SELECT * FROM incidents WHERE resolved IS NOT NULL ORDER BY resolved DESC, id DESC LIMIT ?', 50 - open.length) : [];
+      'SELECT * FROM incidents WHERE resolved IS NOT NULL AND resolved >= ? ORDER BY resolved DESC, id DESC LIMIT ?',
+      cutoff, 50 - open.length) : [];
     return {
       incidents: [...open, ...resolved],
       maintenance: this.maintenanceWindows(now),
       heartbeats: this.heartbeats(),
-      transitions: this.transitions(20),
+      transitions: this.transitions(20, cutoff),
       openCount: this.db.value('SELECT COUNT(*) AS value FROM incidents WHERE resolved IS NULL'),
-      resolvedCount: this.db.value('SELECT COUNT(*) AS value FROM incidents WHERE resolved IS NOT NULL'),
+      resolvedCount: this.db.value('SELECT COUNT(*) AS value FROM incidents WHERE resolved IS NOT NULL AND resolved >= ?', cutoff),
       incidentNext: open.length >= 50 ? open[open.length - 1].opened + ':' + open[open.length - 1].id : null,
+      deliveries: this.deliverySummary(now),
     };
   }
   maintenanceWindows(now: number) {
     return this.db.rows<WindowRow>('SELECT * FROM maintenance WHERE ends > ? ORDER BY starts, id', now)
       .map(row => ({ ...row, subjects: JSON.parse(row.subjects) as string[] }));
   }
-  transitions(limit: number): MonitorTransition[] {
-    return this.db.rows<MonitorTransition>(
-      'SELECT id, subject, kind, sequence, event, at, detail FROM monitor_transitions ORDER BY at DESC, sequence DESC, id DESC LIMIT ?', limit);
+  transitions(limit: number, cutoff?: number): MonitorTransition[] {
+    return cutoff === undefined
+      ? this.db.rows<MonitorTransition>(
+        'SELECT id, subject, kind, sequence, event, at, detail FROM monitor_transitions ORDER BY at DESC, sequence DESC, id DESC LIMIT ?', limit)
+      : this.db.rows<MonitorTransition>(
+        'SELECT id, subject, kind, sequence, event, at, detail FROM monitor_transitions WHERE at >= ? ORDER BY at DESC, sequence DESC, id DESC LIMIT ?',
+        cutoff, limit);
   }
-  incidentPage(cursor: string | undefined, state: 'open' | 'resolved', limit = 50): MonitoringIncidentPage {
+  /** Bounded rollout summary for the Overview dashboard (CB26). */
+  summary(now: number): MonitoringSummary {
+    const heartbeats = this.heartbeats();
+    return {
+      monitoredJobs: 0,
+      openIncidents: this.db.value('SELECT COUNT(*) AS value FROM incidents WHERE resolved IS NULL'),
+      overdueHeartbeats: heartbeats.filter(item => item.state === 'overdue').length,
+      totalHeartbeats: heartbeats.length,
+      activeMaintenance: this.db.value('SELECT COUNT(*) AS value FROM maintenance WHERE starts <= ? AND ends > ?', now, now),
+      pendingAlerts: this.db.value('SELECT COUNT(*) AS value FROM heartbeats WHERE pending_failure_id IS NOT NULL') +
+        this.db.value('SELECT COUNT(*) AS value FROM jobs WHERE pending_failure_id IS NOT NULL AND deleted = 0'),
+    };
+  }
+  /** Recent alert delivery states for Operations (CB27); retained rows respect retention at read time. */
+  deliverySummary(now: number): DeliverySummary {
+    const cutoff = now - this.db.settings().retention * DAY;
+    return {
+      pending: this.db.value('SELECT COUNT(*) AS value FROM deliveries WHERE finished IS NULL'),
+      delivered: this.db.value('SELECT COUNT(*) AS value FROM deliveries WHERE finished IS NOT NULL AND finished >= ? AND error IS NULL', cutoff),
+      failed: this.db.value('SELECT COUNT(*) AS value FROM deliveries WHERE finished IS NOT NULL AND finished >= ? AND error IS NOT NULL', cutoff),
+      recent: this.db.rows<Delivery>(`SELECT d.id, d.target, n.name, d.event, d.tries, d.finished, d.error, d.event_id AS eventId, d.due
+        FROM deliveries d LEFT JOIN notifications n ON n.id = d.target
+        WHERE d.finished IS NULL OR d.finished >= ? ORDER BY d.due DESC, d.id DESC LIMIT 10`, cutoff),
+    };
+  }
+  incidentPage(cursor: string | undefined, state: 'open' | 'resolved', limit = 50, now = Date.now()): MonitoringIncidentPage {
     const bound = Math.min(Math.max(Math.floor(limit) || 50, 1), 200);
     const anchor = cursor ? /^(\d+):([0-9a-f-]{36})$/i.exec(cursor) : null;
     if (cursor && !anchor) invalid('Invalid incident cursor');
     const at = anchor ? Number(anchor[1]) : null;
     const id = anchor ? anchor[2] : null;
     const column = state === 'open' ? 'opened' : 'resolved';
-    const keyset = at === null || id === null ? '' : ` AND (${column} < ? OR ${column} = ? AND id < ?)`;
-    const args = at === null || id === null ? [] : [at, at, id];
-    const rows = this.db.rows<Incident>(`SELECT * FROM incidents WHERE resolved IS ${state === 'open' ? 'NULL' : 'NOT NULL'}${keyset}
-      ORDER BY ${column} DESC, id DESC LIMIT ?`, ...args, bound + 1);
+    const cutoff = now - this.db.settings().retention * DAY;
+    const where = [state === 'open' ? 'resolved IS NULL' : 'resolved IS NOT NULL AND resolved >= ?'];
+    const values: (number | string)[] = state === 'open' ? [] : [cutoff];
+    if (at !== null && id !== null) {
+      where.push(`(${column} < ? OR ${column} = ? AND id < ?)`);
+      values.push(at, at, id);
+    }
+    const rows = this.db.rows<Incident>(`SELECT * FROM incidents WHERE ${where.join(' AND ')}
+      ORDER BY ${column} DESC, id DESC LIMIT ?`, ...values, bound + 1);
     const last = rows[bound - 1];
     return { rows: rows.slice(0, bound), next: rows.length > bound ? last[column] + ':' + last.id : null, state,
       counts: { open: this.db.value('SELECT COUNT(*) AS value FROM incidents WHERE resolved IS NULL'),
-        resolved: this.db.value('SELECT COUNT(*) AS value FROM incidents WHERE resolved IS NOT NULL') } };
+        resolved: this.db.value('SELECT COUNT(*) AS value FROM incidents WHERE resolved IS NOT NULL AND resolved >= ?', cutoff) } };
   }
   private openIncident(subject: string, name: string, now: number) {
     if (!this.db.one('SELECT 1 FROM incidents WHERE subject = ? AND resolved IS NULL LIMIT 1', subject)) {

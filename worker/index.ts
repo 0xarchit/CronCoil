@@ -125,17 +125,26 @@ export default {
     }
     if (req.method !== 'GET' && req.method !== 'HEAD') return new Response(null, { status: 405 });
     let csrf: string | undefined;
-    if (url.pathname !== '/login' && url.pathname !== '/login/') {
-      const hasCookie = req.headers.get('cookie')?.split(';').map(value => value.trim()).some(value =>
-        value.startsWith('__Host-croncoil=') && validToken(value.slice('__Host-croncoil='.length)));
-      if (!hasCookie) return new Response(null, { status: 302, headers: { location: '/login', 'cache-control': 'no-store' } });
+    const loginPath = url.pathname === '/login' || url.pathname === '/login/';
+    const hasCookie = req.headers.get('cookie')?.split(';').map(value => value.trim()).some(value =>
+      value.startsWith('__Host-croncoil=') && validToken(value.slice('__Host-croncoil='.length)));
+    if (hasCookie) {
       const check = new URL('/api/v1/session', url);
       const session = await scheduler.fetch(new Request(check, {
         method: req.method, headers: { cookie: req.headers.get('cookie')! },
       })).catch(() => null);
-      if (session?.status === 401) return new Response(null, { status: 302, headers: { location: '/login', 'cache-control': 'no-store' } });
-      if (!session?.ok) return new Response('Scheduler is temporarily unavailable', { status: 503 });
-      if (req.method === 'GET') csrf = (await session.json<{ csrf: string }>()).csrf;
+      if (session?.status === 401) {
+        if (!loginPath) return new Response(null, { status: 302, headers: { location: '/login', 'cache-control': 'no-store' } });
+      } else if (!session?.ok) {
+        if (!loginPath) return new Response('Scheduler is temporarily unavailable', { status: 503 });
+      } else if (loginPath) {
+        // A valid session visiting /login directly continues to the dashboard (M10).
+        return new Response(null, { status: 302, headers: { location: '/', 'cache-control': 'no-store' } });
+      } else if (req.method === 'GET') {
+        csrf = (await session.json<{ csrf: string }>()).csrf;
+      }
+    } else if (!loginPath) {
+      return new Response(null, { status: 302, headers: { location: '/login', 'cache-control': 'no-store' } });
     }
     const asset = await env.ASSETS.fetch(new Request(new URL('/index.html', url), req));
     const result = secured(asset);

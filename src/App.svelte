@@ -2,7 +2,7 @@
   import { onMount, tick } from 'svelte';
   import { ArrowRight, ArrowUpRight, CalendarClock, ChevronLeft, ChevronRight, CircleHelp, Copy, Eye, EyeOff, LoaderCircle, PanelLeftClose, PanelLeftOpen, Pause, Pencil, Play, Plus, RefreshCw, Search, Shield, Trash2, Zap } from '@lucide/svelte';
   import { api, ApiFailure, message, onSessionExpired, setCsrf, when } from './client';
-  import { defaultSettings, emptyNotificationDefaults, type Analytics, type Delivery, type Job, type Notification, type NotificationPolicy, type QueueStatus, type Settings } from './model';
+  import { defaultSettings, emptyNotificationDefaults, type Analytics, type Delivery, type DeliveryPage, type Job, type Notification, type NotificationPolicy, type QueueStatus, type Settings } from './model';
   import HeartbeatMonitors from './HeartbeatMonitors.svelte';
   import StatusPages from './StatusPages.svelte';
   import JobEditor from './JobEditor.svelte';
@@ -44,11 +44,13 @@
       return value === 'dark' || value === 'light' ? value : 'system';
     } catch { return 'system'; }
   }
-  const routes = /^\/jobs\/([^/]+)(\/edit)?\/?$/;
+  const routes = /^\/jobs\/([^/]+)(\/edit|\/history)?\/?$/;
   let route = $state(path());
   let routeSearch = $state(location.search);
   let authenticated = $state(false);
   let booting = $state(true);
+  let loginNotice = $state('');
+  let returnRoute: string | undefined;
   let loadingPath = $state<string>();
   let loadedAt = $state<Record<string, number>>({});
   let refreshIssues = $state<Record<string, string>>({});
@@ -62,9 +64,12 @@
   let analyticsByPage = $state<Record<string, Analytics>>({});
   let jobActions = $state<Partial<Record<string, JobCommand>>>({});
   let settings = $state<Settings>(defaultSettings);
-  let notifications = $state<Delivery[]>([]);
   let notificationDefaults = $state<NotificationPolicy>(emptyNotificationDefaults);
   let targets = $state<Notification[]>([]);
+  let deliveries = $state<Delivery[]>([]);
+  let deliveryNext = $state<string | null>(null);
+  let deliveryIssue = $state('');
+  let deliveryLoading = $state(false);
   let search = $state('');
   let filter = $state('');
   let resultFilter = $state('');
@@ -82,14 +87,16 @@
   let sessionGeneration = 0;
   let settingsLoaded = false;
   let currentJob = $derived(routes.exec(route));
-  let details = $derived(currentJob ? jobDetails[currentJob[1]] : undefined);
+  let retainedHistory = $derived(currentJob?.[2] === '/history');
+  let details = $derived(currentJob && !retainedHistory ? jobDetails[currentJob[1]] : undefined);
   let analytics = $derived(analyticsByPage[route]);
-  let editor = $derived(route === '/jobs/new' || !!currentJob?.[2]);
+  let editor = $derived(route === '/jobs/new' || currentJob?.[2] === '/edit');
   let refreshing = $derived(loadingPath === route);
   let pageReady = $derived(route in loadedAt);
   let staleIssue = $derived(refreshIssues[route]);
   let pageLoading = $derived(refreshing && !pageReady && route !== '/logs');
   let pageLabel = $derived(editor ? (route === '/jobs/new' ? 'New job' : 'Edit job') :
+    retainedHistory ? 'Retained history' :
     details?.name ?? pageLabels[route] ?? pageLabels['/' + route.split('/')[1]] ?? 'Page unavailable');
   let timezone = $derived(settings.timezone);
   let query = $derived(search.trim().toLowerCase());
@@ -147,7 +154,7 @@
     event.preventDefault();
     changeRoute(link.pathname + link.search);
   }
-  function signOut() {
+  function signOut(reason = '', returnTo?: string) {
     sessionGeneration++;
     activeLoad?.abort();
     activeLoad = undefined;
@@ -163,8 +170,13 @@
     analyticsByPage = {};
     jobActions = {};
     targets = [];
-    notifications = [];
+    deliveries = [];
+    deliveryNext = null;
+    deliveryIssue = '';
+    deliveryLoading = false;
     notificationDefaults = emptyNotificationDefaults;
+    loginNotice = reason;
+    returnRoute = reason && returnTo && returnTo !== '/login' ? returnTo : undefined;
     changeRoute('/login', true);
   }
   async function start() {
@@ -174,13 +186,15 @@
       authenticated = true;
       void load();
     } catch (error) {
-      if (error instanceof ApiFailure && error.status === 401) signOut();
+      if (error instanceof ApiFailure && error.status === 401) signOut('Your session expired. Sign in again to continue.', route);
       else issue = message(error);
     } finally { booting = false; }
   }
   onMount(() => {
     try { if (localStorage.getItem('croncoil-density') === 'compact') density = 'compact'; } catch { /* Browser storage is optional. */ }
-    onSessionExpired(signOut);
+    onSessionExpired(reason => {
+      if (authenticated) signOut(reason ?? 'Your session expired. Sign in again to continue.', route);
+    });
     void start();
     function changeSystemTheme(event: MediaQueryListEvent) { systemDark = event.matches; }
     systemTheme.addEventListener('change', changeSystemTheme);
@@ -201,9 +215,18 @@
       showToken = false;
       setCsrf(session.csrf);
       authenticated = true;
-      changeRoute('/', true);
+      const destination = returnRoute ?? '/';
+      returnRoute = undefined;
+      loginNotice = '';
+      changeRoute(destination, true);
     } catch (error) { issue = message(error); }
     finally { busy = false; }
+  }
+  type Resource<T> = { state: 'ok'; value: T } | { state: 'skipped' } | { state: 'failed'; error: string };
+  async function resource<T>(request: Promise<T> | undefined): Promise<Resource<T>> {
+    if (!request) return { state: 'skipped' };
+    try { return { state: 'ok', value: await request }; }
+    catch (error) { return { state: 'failed', error: message(error) }; }
   }
   async function load(force = false) {
     if (!authenticated) return;
@@ -219,30 +242,60 @@
     const get = <T,>(resource: string) => api<T>(resource, 'GET', undefined, controller.signal);
     const match = routes.exec(page);
     const id = match && page !== '/jobs/new' ? match[1] : undefined;
-    const isEditor = page === '/jobs/new' || !!match?.[2];
+    const historyPage = match?.[2] === '/history';
+    const isEditor = page === '/jobs/new' || match?.[2] === '/edit';
     const analyticsQuery = new URLSearchParams({ dashboard: '1', activity: '1' });
     if (page === '/' && !settingsLoaded) analyticsQuery.set('settings', '1');
     if (force) analyticsQuery.set('refresh', 'fresh');
+    const fetchSettings = page === '/settings' || (page !== '/' && !settingsLoaded);
     try {
-      const [preferences, list, stats, job, channels] = await Promise.all([
-        page === '/settings' || (page !== '/' && !settingsLoaded) ? get<Settings>('settings') : undefined,
-        cacheKey === '/jobs' ? get<Job[]>('jobs') : undefined,
-        page === '/' ? get<Analytics & { settings?: Settings }>('analytics?' + analyticsQuery) : undefined,
-        id ? get<Job>('jobs/' + id) : undefined,
-        page === '/settings' || isEditor ? get<{ targets: Notification[]; deliveries: Delivery[]; defaults: NotificationPolicy }>('notifications') : undefined,
+      // Load prerequisites separately so a failed list never masquerades as an empty panel (M13/R04).
+      const [prefResult, listResult, statsResult, jobResult, targetsResult, deliveriesResult] = await Promise.all([
+        resource(fetchSettings ? get<Settings>('settings') : undefined),
+        resource(page === '/jobs' ? get<Job[]>('jobs') : undefined),
+        resource(page === '/' ? get<Analytics & { settings?: Settings }>('analytics?' + analyticsQuery) : undefined),
+        resource(id && !historyPage ? get<Job>('jobs/' + id) : undefined),
+        resource(page === '/settings' || isEditor ? get<{ targets: Notification[]; defaults: NotificationPolicy }>('notifications/targets') : undefined),
+        resource(page === '/settings' ? get<DeliveryPage>('notifications/deliveries?limit=15') : undefined),
       ]);
       if (controller.signal.aborted) return;
-      const loadedSettings = preferences ?? stats?.settings ??
-        (analyticsQuery.has('settings') ? await get<Settings>('settings') : undefined);
-      if (controller.signal.aborted) return;
+      const failures: string[] = [];
+      const required = <T,>(result: Resource<T>, label: string) => {
+        if (result.state === 'ok') return result.value;
+        if (result.state === 'failed') failures.push(label + ': ' + result.error);
+        return undefined;
+      };
+      const preferences = fetchSettings ? required(prefResult, 'Settings') : undefined;
+      const list = page === '/jobs' ? required(listResult, 'Jobs') : undefined;
+      const stats = page === '/' ? required(statsResult, 'Overview') : undefined;
+      const job = id && !historyPage ? required(jobResult, 'Job') : undefined;
+      const channels = page === '/settings' || isEditor ? required(targetsResult, 'Notification destinations') : undefined;
+      let loadedSettings = preferences ?? stats?.settings;
+      if (!loadedSettings && page === '/' && analyticsQuery.has('settings') && !failures.length) {
+        try { loadedSettings = await get<Settings>('settings'); }
+        catch (error) { if (!controller.signal.aborted) failures.push('Settings: ' + message(error)); }
+        if (controller.signal.aborted) return;
+      }
+      if (failures.length) {
+        const text = failures.join(' ');
+        if (cacheKey in loadedAt) refreshIssues[cacheKey] = text;
+        else issue = text;
+        return;
+      }
       if (loadedSettings) { settings = loadedSettings; settingsLoaded = true; }
       if (list) jobs = list;
       if (stats) analyticsByPage[page] = stats;
       if (job) jobDetails[job.id] = job;
       if (channels) {
         targets = channels.targets;
-        notifications = channels.deliveries;
         notificationDefaults = channels.defaults;
+      }
+      if (page === '/settings') {
+        if (deliveriesResult.state === 'ok') {
+          deliveries = deliveriesResult.value.deliveries;
+          deliveryNext = deliveriesResult.value.next;
+          deliveryIssue = '';
+        } else if (deliveriesResult.state === 'failed') deliveryIssue = deliveriesResult.error;
       }
       if (!(cacheKey in loadedAt)) issue = '';
       loadedAt[cacheKey] = Date.now();
@@ -256,6 +309,19 @@
       if (activeLoad === controller) { activeLoad = undefined; loadingPath = undefined; }
     }
   }
+  async function fetchDeliveries(cursor?: string) {
+    if (deliveryLoading) return;
+    deliveryLoading = true;
+    deliveryIssue = '';
+    try {
+      const page = await api<DeliveryPage>('notifications/deliveries?limit=15' + (cursor ? '&cursor=' + encodeURIComponent(cursor) : ''));
+      deliveries = cursor ? [...deliveries, ...page.deliveries] : page.deliveries;
+      deliveryNext = page.next;
+    } catch (error) { deliveryIssue = message(error); }
+    finally { deliveryLoading = false; }
+  }
+  function refreshDeliveries() { void fetchDeliveries(); }
+  function loadMoreDeliveries() { if (deliveryNext) void fetchDeliveries(deliveryNext); }
   async function refresh() {
     if (refreshing) return;
     issue = '';
@@ -361,8 +427,13 @@
         jobs = jobs.filter(item => item.id !== job.id);
         delete jobDetails[job.id];
         invalidateJob(job);
-        if (page === route && currentJob) changeRoute('/jobs');
-        else if (page === route) info = 'Job deleted.';
+        if (page === route && currentJob && currentJob[1] === job.id) {
+          // Keep retained evidence discoverable after a delete (D04); the list stays put for row deletions.
+          changeRoute('/jobs/' + job.id + '/history');
+          info = 'Job deleted. Retained history stays available until retention expires.';
+        } else if (page === route) {
+          info = 'Job deleted. Its retained history stays available until retention expires.';
+        }
       } else {
         invalidateJob(job);
         updateJob(result);
@@ -386,6 +457,7 @@
       <a class="brand" href="/login"><img class="brand-mark" src="/assets/croncoil.svg" width="34" height="34" alt=""/>CronCoil</a>
       <h1>Sign in to CronCoil</h1>
       <p>Enter the owner token for this installation.</p>
+      {#if loginNotice}<p class="notice" role="status">{loginNotice}</p>{/if}
       {#if issue}<p class="error" role="alert">{issue}</p>{/if}
       <form onsubmit={login} aria-busy={busy}>
         <div class="token-field">
@@ -488,22 +560,38 @@
               {/each}</tbody></table></div>
           {/if}
         </section>
+      {:else if currentJob && retainedHistory}
+        <a class="back" href="/jobs"><ChevronLeft size={16}/> Jobs</a>
+        <header class="page-head"><div><h1>Retained history</h1><p>Deleted job history stays readable until your retention period removes it.</p></div></header>
+        {#key currentJob[1]}
+          <RunHistory job={currentJob[1]} {timezone} monitor={false}/>
+          <JobTimings job={currentJob[1]} {timezone} saveWriteMode={settings.saveWriteMode}/>
+        {/key}
+        <div class="section-heading"><h2>Attempt logs</h2><button class="icon refresh" aria-label="Refresh retained attempt logs" title="Refresh attempt logs" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={17}/></button></div>
+        <Logs job={currentJob[1]} {timezone} revision={logsVersion}/>
       {:else if currentJob && details}
         {@const monitor = isMonitor(details)}
         <a class="back" href="/jobs"><ChevronLeft size={16}/> Jobs</a>
         <header class="page-head"><div><h1>{details.name}</h1><p>{details.description || details.scheduleDescription}</p></div>
           <div class="actions"><button disabled={!!jobActions[details.id]} onclick={() => action(details!, 'run')}>{#if jobActions[details.id] === 'run'}<LoaderCircle class="spin" size={16}/>{:else}<Zap size={16}/>{/if} Run now</button>
             <a class="button primary" href={'/jobs/' + details.id + '/edit'}><Pencil size={16}/> Edit</a></div></header>
-        <section class="panel section">
-          <div class="section-heading"><h2>Configuration</h2><span class={'badge ' + details.state}>{details.state === 'blocked' ? 'Blocked by minimum interval' : details.state}</span></div>
-          <dl class="details"><div><dt>Last result</dt><dd>{#if details.last}<span class={'badge ' + details.last}>{details.last}</span>{:else}Awaiting first run{/if}</dd></div>
+        <section class="panel section job-schedule">
+          <div class="section-heading"><h2>Schedule and request</h2><span class={'badge ' + details.state}>{details.state === 'blocked' ? 'Blocked by minimum interval' : details.state}</span></div>
+          <dl class="details">
+            <div><dt>Schedule</dt><dd>{details.scheduleDescription}<small>{details.schedule.timezone}</small></dd></div>
             <div><dt>Next run</dt><dd>{when(details.next, timezone)}</dd></div>
             <div><dt>Request</dt><dd class="mono">{details.request.method} · {details.request.origin}</dd></div>
             {#if details.request.wakeCheck}<div><dt>Readiness</dt><dd>{details.request.wakeCheck === 'text' ? 'Response contains saved text' : 'Health endpoint returns 2xx'}</dd></div>{/if}
             <div><dt>Notifications</dt><dd>{details.notificationMode === 'custom' ? 'Custom policy' : details.notificationMode === 'off' ? 'Off' : 'Uses defaults'}</dd></div>
             <div><dt>Monitoring</dt><dd>{#if details.monitor.enabled}Enabled · {details.monitor.failureThreshold} failure{details.monitor.failureThreshold === 1 ? '' : 's'} · {details.monitor.recoveryThreshold} recovery success{details.monitor.recoveryThreshold === 1 ? '' : 'es'}{:else}Off{/if}
               <small>{monitorSources[details.monitor.source]}</small></dd></div>
-            <div><dt>Schedule</dt><dd>{details.scheduleDescription}<small>{details.schedule.timezone}</small></dd></div>
+            {#if details.tags.length}<div><dt>Tags</dt><dd>{details.tags.join(', ')}</dd></div>{/if}
+          </dl>
+        </section>
+        <section class="panel section job-execution">
+          <div class="section-heading"><h2>Execution</h2><span class={'badge ' + details.state}>{details.state === 'blocked' ? 'Blocked by minimum interval' : details.state}</span></div>
+          <dl class="details">
+            <div><dt>Last result</dt><dd>{#if details.last}<span class={'badge ' + details.last}>{details.last}</span>{:else}Awaiting first run{/if}</dd></div>
             <div><dt>Consecutive failures</dt><dd>{details.failures}</dd></div>
             {#if details.queue}
               <div><dt>Queue</dt><dd>
@@ -514,7 +602,7 @@
                 {:else}Idle{/if}
                 <small>Daily attempts used: {details.queue.budget.attemptsToday} of {details.queue.budget.dailyAttempts}</small></dd></div>
             {/if}
-            {#if details.tags.length}<div><dt>Tags</dt><dd>{details.tags.join(', ')}</dd></div>{/if}</dl>
+          </dl>
           {#key details.id}<UpcomingRuns job={details}/>{/key}
           <div class="actions">
             {#if details.state === 'active' || details.state === 'paused' || details.state === 'blocked'}
@@ -524,12 +612,15 @@
             <button disabled={!!jobActions[details.id]} class="danger" onclick={event => confirmDelete(details!, event.currentTarget)}>{#if jobActions[details.id] === 'delete'}<LoaderCircle class="spin" size={16}/>{:else}<Trash2 size={16}/>{/if} Delete</button>
           </div>
         </section>
-        {#key details.id}
-          <RunHistory job={details.id} {timezone} {monitor}/>
-          <JobTimings job={details.id} {timezone} saveWriteMode={settings.saveWriteMode}/>
-        {/key}
-        <div class="section-heading"><h2>Attempt logs</h2><button class="icon refresh" aria-label="Refresh job history" title="Refresh attempt logs" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={17}/></button></div>
-        <Logs job={details.id} {timezone} revision={logsVersion}/>
+        <section class="job-history" aria-label="Job history">
+          <div class="section-heading"><h2>History</h2><p class="help">Run outcomes, alert deliveries, timings, and retained execution logs. Deleted job history stays available in its own retained view until retention expires.</p></div>
+          {#key details.id}
+            <RunHistory job={details.id} {timezone} {monitor}/>
+            <JobTimings job={details.id} {timezone} saveWriteMode={settings.saveWriteMode}/>
+          {/key}
+          <div class="section-heading"><h2>Attempt logs</h2><button class="icon refresh" aria-label="Refresh job history" title="Refresh attempt logs" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={17}/></button></div>
+          <Logs job={details.id} {timezone} revision={logsVersion}/>
+        </section>
       {:else if route === '/logs'}
         <header class="page-head"><h1>Logs</h1><button class="refresh" aria-label="Refresh logs" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={16}/><span>Refresh</span></button></header>
         {#key routeSearch}
@@ -540,7 +631,8 @@
       {:else if route === '/settings'}
         <header class="page-head"><h1>Settings</h1><button class="refresh icon" aria-label="Refresh settings" title="Refresh settings" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={16}/></button></header>
         {#if '/settings' in loadedAt}
-          <SettingsPanel {settings} {targets} defaults={notificationDefaults} deliveries={notifications}
+          <SettingsPanel {settings} {targets} defaults={notificationDefaults} {deliveries} {deliveryNext} {deliveryIssue} {deliveryLoading}
+            {refreshDeliveries} {loadMoreDeliveries}
             {savePreferences} {saveDefaults} {saveTarget} {removeTarget} revoke={() => sessionAction(true)}/>
           <section class="panel section">
             <h2>Appearance</h2>

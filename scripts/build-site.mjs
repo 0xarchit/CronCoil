@@ -1,4 +1,4 @@
-import { cp, lstat, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { cp, lstat, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { normalizeRepository } from '../site/setup.mjs';
@@ -10,7 +10,9 @@ export async function buildSite(output, repositoryUrl) {
   if (!repository) throw new Error('The Pages build requires a valid public GitHub repository URL.');
   const directory = resolve(output);
   await mkdir(dirname(directory), { recursive: true });
-  await mkdir(directory);
+  // Reusing an output directory must not fail or leave stale files from a previous build.
+  await rm(directory, { recursive: true, force: true });
+  await mkdir(directory, { recursive: true });
   await cp(source, directory, {
     recursive: true,
     async filter(path) {

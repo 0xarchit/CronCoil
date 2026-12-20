@@ -33,6 +33,9 @@
   let incidentStart = $state('');
   let group = $state('');
   let error = $state('');
+  let sourcesIssue = $state('');
+  let sourcesReady = $state(false);
+  let sourcesLoading = $state(false);
   let feedback = $state('');
   let pending = $state(false);
   let loading = $state(true);
@@ -45,6 +48,24 @@
   function takeSettings({ title, slug, description, logo, theme, layout, published, historyDays, showLatency, timezone }: StatusPageSettings) {
     settings = { title, slug, description, logo, theme, layout, published, historyDays, showLatency, timezone };
   }
+  async function loadSources(signal?: AbortSignal) {
+    sourcesLoading = true;
+    sourcesIssue = '';
+    sourcesReady = false;
+    const [jobResult, heartbeatResult] = await Promise.allSettled([
+      api<Job[]>('jobs', 'GET', undefined, signal),
+      api<HeartbeatMonitor[]>('heartbeats', 'GET', undefined, signal),
+    ]);
+    if (signal?.aborted) { sourcesLoading = false; return; }
+    const failures: string[] = [];
+    if (jobResult.status === 'fulfilled') jobs = jobResult.value;
+    else { jobs = []; failures.push('Jobs: ' + message(jobResult.reason)); }
+    if (heartbeatResult.status === 'fulfilled') heartbeats = heartbeatResult.value;
+    else { heartbeats = []; failures.push('Heartbeats: ' + message(heartbeatResult.reason)); }
+    sourcesReady = failures.length === 0;
+    sourcesIssue = failures.join(' ');
+    sourcesLoading = false;
+  }
   async function load(signal?: AbortSignal) {
     loading = true;
     error = '';
@@ -55,10 +76,7 @@
         page = await api<ManagedStatusPage>(resource(id), 'GET', undefined, signal);
         incidentNext = page.incidentNext ?? null;
         takeSettings(page);
-        if (!editing) [jobs, heartbeats] = await Promise.all([
-          api<Job[]>('jobs', 'GET', undefined, signal),
-          api<HeartbeatMonitor[]>('heartbeats', 'GET', undefined, signal),
-        ]);
+        if (!editing) await loadSources(signal);
       }
     } catch (cause) { if (!signal?.aborted) error = message(cause); }
     finally { loading = false; }
@@ -277,6 +295,8 @@
     <button type="button" onclick={() => page && copy(page.slug)}>Copy public URL</button>
   </Panel>
   <Panel title="Status components">
+    {#if sourcesIssue}<p class="error" role="alert">Source prerequisites unavailable: {sourcesIssue}<button type="button" disabled={sourcesLoading} onclick={() => loadSources()}>Retry sources</button></p>
+    {:else if sourcesLoading}<p class="help" role="status">Loading jobs and heartbeats…</p>{/if}
     {#if !page.components.length}<p class="help">Attach a job or heartbeat monitor to show its health here.</p>{/if}
     <ul class="plain-list operations-list">
       {#each page.components as item, index (item.id)}
@@ -289,10 +309,10 @@
         </li>
       {/each}
     </ul>
-    <button type="button" disabled={pending} onclick={() => startComponent()}>Add component</button>
+    <button type="button" disabled={pending || !sourcesReady} onclick={() => startComponent()}>Add component</button>
     {#if component}
       <form class="stack" aria-label="Component settings" onsubmit={saveComponent}>
-        <label>Source<select aria-label="Source" required value={component.sourceId ? component.sourceType + ':' + component.sourceId : ''} onchange={setSource}>
+        <label>Source<select aria-label="Source" required disabled={!sourcesReady} value={component.sourceId ? component.sourceType + ':' + component.sourceId : ''} onchange={setSource}>
           <option value="">Choose a job or heartbeat</option>
           {#if component.sourceId && !sources.some(source => source.id === component?.sourceId)}<option value={component.sourceType + ':' + component.sourceId}>Unavailable source</option>{/if}
           {#each sources as item (item.type + ':' + item.id)}
@@ -315,7 +335,7 @@
             </div>
           </fieldset>
         {/if}
-        <div class="actions"><button class="primary" disabled={pending}>Save component</button><button type="button" onclick={() => component = undefined}>Cancel</button></div>
+        <div class="actions"><button class="primary" disabled={pending || !sourcesReady}>Save component</button><button type="button" onclick={() => component = undefined}>Cancel</button></div>
       </form>
     {/if}
   </Panel>

@@ -2,16 +2,37 @@
   import { untrack } from 'svelte';
   import { Bell, BellRing, Globe2, LoaderCircle, Pencil, Save, Shield, Trash2 } from '@lucide/svelte';
   import { api, message, when } from './client';
+  import { clearDraft, mergeTyped, readDraft, saveDraft } from './drafts';
   import NotificationFields from './NotificationFields.svelte';
   import type { Delivery, Notification, NotificationPolicy, Settings } from './model';
-  let { settings, targets, defaults, deliveries, savePreferences, saveDefaults, saveTarget, removeTarget, revoke }: {
+  let { settings, targets, defaults, deliveries, deliveryNext, deliveryIssue, deliveryLoading, refreshDeliveries, loadMoreDeliveries, savePreferences, saveDefaults, saveTarget, removeTarget, revoke }: {
     settings: Settings; targets: Notification[]; deliveries: Delivery[];
+    deliveryNext: string | null; deliveryIssue: string; deliveryLoading: boolean;
+    refreshDeliveries: () => void; loadMoreDeliveries: () => void;
     defaults: NotificationPolicy;
     savePreferences: (settings: Settings) => void; saveDefaults: (policy: NotificationPolicy) => void;
     saveTarget: (target: Notification) => void; removeTarget: (id: string) => void; revoke: () => Promise<void>;
   } = $props();
-  function initial() { return { draft: { ...settings }, hosts: settings.allowlist.join('\n') }; }
-  let { draft, hosts } = $state(initial());
+  // Workspace preferences are non-secret, so an unfinished edit survives a session change (Muse M9).
+  const draftKey = 'settings-panel';
+  type SettingsDraft = { preferences?: Record<string, unknown>; hosts?: string };
+  const restored = untrack(() => {
+    const saved = readDraft<SettingsDraft>(draftKey);
+    const base = { draft: { ...settings }, hosts: settings.allowlist.join('\n') };
+    if (!saved?.preferences) return { ...base, restored: false };
+    const draft = mergeTyped(base.draft, saved.preferences);
+    draft.revision = base.draft.revision;
+    draft.allowlist = base.draft.allowlist;
+    return { draft, hosts: typeof saved.hosts === 'string' ? saved.hosts : base.hosts, restored: true };
+  });
+  let { draft, hosts } = $state({ draft: restored.draft, hosts: restored.hosts });
+  let draftRestored = $state(restored.restored);
+  function discardDraft() {
+    clearDraft(draftKey);
+    draft = { ...settings };
+    hosts = settings.allowlist.join('\n');
+    draftRestored = false;
+  }
   function initialDefaults(): NotificationPolicy {
     return { ...defaults, notificationIds: [...defaults.notificationIds], events: [...defaults.events] };
   }
@@ -25,6 +46,25 @@
   let busy = $state<Action>();
   let appliedSettings: Settings | undefined;
   let appliedDefaults: NotificationPolicy | undefined;
+
+  // Persist unsaved preference edits without ever storing destination secrets.
+  $effect(() => {
+    const preferences = {
+      timezone: draft.timezone, minInterval: draft.minInterval, maxJobs: draft.maxJobs,
+      concurrency: draft.concurrency, dailyAttempts: draft.dailyAttempts, retention: draft.retention,
+      saveWriteMode: draft.saveWriteMode,
+    };
+    const currentHosts = hosts;
+    untrack(() => {
+      if (!appliedSettings) return; // Wait for the loaded baseline so pristine values are not stored as a draft.
+      if (JSON.stringify(preferences) === JSON.stringify({
+        timezone: appliedSettings.timezone, minInterval: appliedSettings.minInterval, maxJobs: appliedSettings.maxJobs,
+        concurrency: appliedSettings.concurrency, dailyAttempts: appliedSettings.dailyAttempts,
+        retention: appliedSettings.retention, saveWriteMode: appliedSettings.saveWriteMode,
+      }) && currentHosts === appliedSettings.allowlist.join('\n')) return;
+      saveDraft(draftKey, { preferences, hosts: currentHosts });
+    });
+  });
 
   $effect(() => {
     const current = settings;
@@ -45,6 +85,8 @@
     });
   });
 
+  function clearSettingsDraft() { clearDraft(draftKey); draftRestored = false; }
+
   async function act(action: Action, operation: () => Promise<unknown>, confirmation = '') {
     if (busy) return;
     busy = action; issue = ''; info = '';
@@ -58,6 +100,7 @@
       const value = await api<Settings>('settings', 'PUT', { ...draft, allowlist: hosts.split(/[\s,]+/).filter(Boolean) });
       draft = { ...value };
       hosts = value.allowlist.join('\n');
+      clearSettingsDraft();
       savePreferences(value);
     }, 'Settings saved.');
   }
@@ -109,6 +152,7 @@
 <div class="settings-layout">
 <form class="panel section settings-resources" onsubmit={save}>
   <h2 class="icon-heading"><Globe2 size={18}/> Workspace settings</h2>
+  {#if draftRestored}<p class="notice" role="status">Restored unsaved changes from this tab. <button type="button" onclick={discardDraft}>Discard draft</button></p>{/if}
   <section class="settings-group">
     <h3>Scheduling and limits</h3>
     <div class="fields">
@@ -174,12 +218,15 @@
       {#if target.id}<button type="button" disabled={!!busy} onclick={() => target = newTarget()}>Cancel</button>{/if}
     </div>
   </form>
+  <div class="section-heading"><h3>Recent deliveries</h3>
+    <button type="button" disabled={deliveryLoading || !!busy} onclick={refreshDeliveries}>{deliveryLoading ? 'Refreshing…' : 'Refresh deliveries'}</button></div>
+  {#if deliveryIssue}<p class="error" role="alert">{deliveryIssue}<button type="button" disabled={deliveryLoading} onclick={refreshDeliveries}>Retry</button></p>{/if}
   {#if deliveries.length}
-    <h3>Recent deliveries</h3>
-    <ul class="plain-list">{#each deliveries as delivery}
+    <ul class="plain-list" class:stale={!!deliveryIssue}>{#each deliveries as delivery (delivery.id)}
       <li><span>{delivery.name ?? 'Removed destination'} · {delivery.event}<small>{delivery.finished == null ? 'Pending' : delivery.error ?? 'Delivered'}</small></span><small>{when(delivery.finished, settings.timezone)}</small></li>
     {/each}</ul>
-  {/if}
+    {#if deliveryNext}<div class="actions"><button type="button" disabled={deliveryLoading} onclick={loadMoreDeliveries}>{deliveryLoading ? 'Loading…' : 'Load older deliveries'}</button></div>{/if}
+  {:else if !deliveryIssue && !deliveryLoading}<p class="help">No retained deliveries.</p>{/if}
 </section>
 <section class="panel section settings-access">
   <h2 class="icon-heading"><Shield size={18}/> Owner access</h2>

@@ -136,4 +136,17 @@
           {#if now}<small>{startsIn(job.next, now)}</small>{/if}</div></li>
     {/each}</ul>
   </section>
+  {#if data.monitoring}
+    <section class="panel section monitoring-panel">
+      <div class="section-heading"><div><h2>Monitoring</h2><p class="help">Private incidents, heartbeats, and maintenance</p></div>
+        <a class="subtle-link" href="/operations">Open operations <ArrowUpRight size={14}/></a></div>
+      <dl class="details">
+        <div><dt>Monitored jobs</dt><dd>{count(data.monitoring.monitoredJobs)}</dd></div>
+        <div><dt>Open incidents</dt><dd>{count(data.monitoring.openIncidents)}</dd></div>
+        <div><dt>Overdue heartbeats</dt><dd>{count(data.monitoring.overdueHeartbeats)} of {count(data.monitoring.totalHeartbeats)}</dd></div>
+        <div><dt>Active maintenance</dt><dd>{count(data.monitoring.activeMaintenance)}</dd></div>
+        <div><dt>Pending alerts</dt><dd>{count(data.monitoring.pendingAlerts)}</dd></div>
+      </dl>
+    </section>
+  {/if}
 </div>

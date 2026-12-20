@@ -14,10 +14,11 @@
   <body>
     <div id="app">
       <div class="center-screen boot-fallback">
-        <div class="boot-card" role="status"><img src="/assets/croncoil.svg" width="42" height="42" alt=""><strong>CronCoil</strong><span>Opening workspace…</span></div>
+        <div class="boot-card" role="status" aria-live="polite"><img src="/assets/croncoil.svg" width="42" height="42" alt=""><strong>CronCoil</strong><span>Opening workspace…</span></div>
       </div>
       <noscript><style>.boot-fallback { display: none; }</style><p class="center-screen">Enable JavaScript to open CronCoil.</p></noscript>
     </div>
+    <script src="/assets/boot-fallback.js"></script>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>
