@@ -14,7 +14,17 @@ const workerName = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const ownerTokenPattern = /^[\w-]{43}$/;
 const repo = 'https://github.com/0xarchit/CronCoil';
 const links = 'Setup and troubleshooting: ' + repo + '#readme\nIf CronCoil helps you, star the repo: ' + repo;
-const wordmark = '+--------------------------+\n| CronCoil   / /   Workers |\n+--------------------------+';
+const wordmark = [
+  '       .-------.',
+  "     .-'       '-.",
+  '    /   .-----.   \\',
+  '   |   /       \\   |    CronCoil',
+  '   |  |   o--.  |  |    HTTP scheduler for Cloudflare Workers',
+  '    \\  \\     /  /',
+  "     '-.'----'.-'",
+  "        '----'",
+  '',
+].join('\n');
 const help = [
   'CronCoil CLI',
   '  npx croncoil@latest deploy     Create a Worker in your Cloudflare account.',
@@ -490,6 +500,7 @@ export async function run(args, overrides = {}) {
   } });
   const io = { ...output(), ...overrides.io };
   if (options.version) return io.print(version);
+  io.print(wordmark);
   if (options.help || !positionals.length) return io.print(help);
   const [command] = positionals;
   if (positionals.length !== 1 || !['deploy', 'update'].includes(command)) throw new Error(help);
@@ -507,7 +518,6 @@ export async function run(args, overrides = {}) {
   const removeSignalHandlers = installSignalHandlers();
   try {
     io.stage ??= stageOutput({ ...io, interactive: io.interactive && !options.yes }, process.stdout, env);
-    if (io.interactive && !options.yes) io.print(wordmark);
     io.print('CronCoil CLI ' + version);
     const [release, latest] = await io.stage('Checking GitHub for the selected Worker release.', () => Promise.all([
       loadRelease(options.release, version, fetcher),

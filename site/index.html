@@ -9,7 +9,9 @@
     <meta name="theme-color" content="#0b1416">
     <meta property="og:title" content="CronCoil · Self-hosted scheduling and monitoring">
     <meta property="og:description" content="Run scheduled HTTP requests, track endpoint health, and inspect failures in your own Cloudflare account.">
-    <link rel="icon" type="image/svg+xml" href="./assets/croncoil.svg">
+    <meta property="og:image" content="https://0xarchit.github.io/CronCoil/assets/croncoil-banner.png">
+    <meta property="og:image:alt" content="CronCoil brand banner">
+    <link rel="icon" type="image/svg+xml" href="./assets/croncoil-mark.svg">
     <link rel="stylesheet" href="./style.css">
     <title>CronCoil · Self-hosted scheduling and monitoring</title>
     <script type="module" src="./landing.mjs"></script>
@@ -26,7 +28,7 @@
     <div class="loader" id="loader" role="status" aria-label="Loading CronCoil">
       <canvas class="loader-canvas" id="loader-canvas" aria-hidden="true"></canvas>
       <div class="loader-copy" aria-hidden="true">
-        <p class="loader-brand"><img src="./assets/croncoil.svg" width="26" height="26" alt=""> CronCoil</p>
+        <p class="loader-brand"><img src="./assets/croncoil-mark.svg" width="26" height="26" alt=""> CronCoil</p>
         <p class="loader-line"><span class="loader-word">Winding the scheduler</span><span class="loader-percent">000%</span></p>
         <div class="loader-bar"><span></span></div>
         <p class="loader-sub">Durable Objects · SQLite · Cloudflare Workers</p>
@@ -35,7 +37,7 @@
 
     <header class="masthead">
       <div class="masthead-inner wrap">
-        <a class="wordmark" href="./" aria-label="CronCoil home"><img src="./assets/croncoil.svg" width="30" height="30" alt="">CronCoil</a>
+        <a class="wordmark" href="./" aria-label="CronCoil home"><img src="./assets/croncoil-mark.svg" width="30" height="30" alt="">CronCoil</a>
         <p class="masthead-meta"><span class="masthead-dot" aria-hidden="true"></span> <span class="masthead-label">Self-hosted scheduler</span> <span class="masthead-clock" id="utc-clock" aria-hidden="true" hidden>--:--:-- UTC</span></p>
       </div>
       <div class="scroll-progress" aria-hidden="true"><span id="scroll-progress-bar"></span></div>
@@ -247,7 +249,7 @@ npx croncoil@latest update --worker croncoil --release VERSION</code></pre>
 
     <footer class="footer">
       <div class="wrap footer-inner">
-        <a class="wordmark" href="./" aria-label="CronCoil home"><img src="./assets/croncoil.svg" width="26" height="26" alt="">CronCoil</a>
+        <a class="wordmark" href="./" aria-label="CronCoil home"><img src="./assets/croncoil-mark.svg" width="26" height="26" alt="">CronCoil</a>
         <nav aria-label="Project links">
           <a href="https://github.com/0xarchit/CronCoil#readme">Documentation</a>
           <a href="https://github.com/0xarchit/CronCoil/security/policy">Security</a>

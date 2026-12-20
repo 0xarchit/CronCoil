@@ -375,7 +375,7 @@ test('production dashboard schedules an India-time job that executes with the br
       await mobile.getByRole('button', { name: 'Scheduled from India' }).waitFor();
       assert.equal(mobileRequests.includes('/api/v1/session'), false, 'The protected HTML bootstraps the session');
       assert.equal(await mobile.locator('#app').getAttribute('data-csrf'), null);
-      assert.equal((await mobile.request.get(start + '/assets/croncoil.svg')).status(), 200);
+      assert.equal((await mobile.request.get(start + '/assets/croncoil-mark.svg')).status(), 200);
       assert.equal(await mobile.getByText('Ready', { exact: true }).count(), 1);
       assert.equal(await mobile.getByText('Time to readiness', { exact: true }).count(), 1);
       const logReads = () => mobileRequests.filter(path => path === '/api/v1/logs').length;

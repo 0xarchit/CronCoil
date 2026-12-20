@@ -1,10 +1,10 @@
-# CronCoil
+<h1><img src="brand/croncoil-logo.svg" alt="CronCoil" width="330"></h1>
 
 **A self-hosted scheduler for HTTP requests and uptime checks.**
 
 Use CronCoil to call a webhook on a schedule, check a health endpoint, or send an alert when a service stops responding. Jobs run in your Cloudflare account, even when the dashboard is closed.
 
-[Project website](https://0xarchit.github.io/CronCoil/) · [npm](https://www.npmjs.com/package/croncoil) · [GitHub Packages mirror](https://github.com/0xarchit/CronCoil/pkgs/npm/croncoil) · [License](LICENSE)
+[Project website](https://0xarchit.github.io/CronCoil/) · [npm](https://www.npmjs.com/package/croncoil) · [GitHub Packages mirror](https://github.com/0xarchit/CronCoil/pkgs/npm/croncoil) · [Brand kit](brand/) · [License](LICENSE)
 
 ## Get started
 

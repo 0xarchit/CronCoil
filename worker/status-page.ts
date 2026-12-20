@@ -30,7 +30,7 @@ export function renderStatus(page: PublicStatusView) {
   const active = incidents(page.incidents.filter(item => item.state !== 'resolved'));
   const resolved = incidents(page.incidents.filter(item => item.state === 'resolved'));
   return `<!doctype html><html lang="en" data-theme="${text(page.theme)}" data-layout="${text(page.layout)}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex"><title>${text(page.title)}</title><style>
+<meta name="robots" content="noindex"><link rel="icon" type="image/svg+xml" href="/assets/croncoil-mark.svg"><title>${text(page.title)}</title><style>
 *{box-sizing:border-box}html{color-scheme:light;--bg:#f3f7f5;--card:#fff;--line:#d4e1dd;--ink:#192d28;--muted:#526962;--good:#18765a;--warn:#885600;--bad:#a4322e}
 @media(prefers-color-scheme:dark){html[data-theme=system]{color-scheme:dark;--bg:#121a18;--card:#1b2824;--line:#344b42;--ink:#ecf9f3;--muted:#b4cac1;--good:#8fdbb8;--warn:#ffce76;--bad:#ffa19b}}
 html[data-theme=dark]{color-scheme:dark;--bg:#121a18;--card:#1b2824;--line:#344b42;--ink:#ecf9f3;--muted:#b4cac1;--good:#8fdbb8;--warn:#ffce76;--bad:#ffa19b}

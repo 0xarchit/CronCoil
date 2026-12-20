@@ -29,7 +29,7 @@
 </script>
 
 {#snippet brand()}
-  <a class="brand" href="/" aria-label="CronCoil home"><img class="brand-mark" src="/assets/croncoil.svg" width="34" height="34" alt=""/><span class="side-label">CronCoil</span></a>
+  <a class="brand" href="/" aria-label="CronCoil home"><img class="brand-mark" src="/assets/croncoil-mark.svg" width="34" height="34" alt=""/><span class="side-label">CronCoil</span></a>
 {/snippet}
 
 <aside class="sidebar" id="dashboard-sidebar">

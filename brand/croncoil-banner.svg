@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-labelledby="title desc">
+  <title id="title">CronCoil</title>
+  <desc id="desc">The CronCoil mark and wordmark, the deploy command, and a large dotted coil on a deep teal field.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1280" y2="640" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#081214"/>
+      <stop offset=".55" stop-color="#0B1E20"/>
+      <stop offset="1" stop-color="#0F2C28"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="1000" cy="330" r="470" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#3F8F78" stop-opacity=".26"/>
+      <stop offset="1" stop-color="#3F8F78" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="amber-glow">
+      <stop stop-color="#FFC17C" stop-opacity=".55"/>
+      <stop offset="1" stop-color="#FFC17C" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="coil-dots" x1="800" y1="560" x2="1220" y2="120" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#2F7F6A"/>
+      <stop offset=".5" stop-color="#7FD9BB"/>
+      <stop offset="1" stop-color="#D6FFEF"/>
+    </linearGradient>
+    <linearGradient id="grid-fade" x1="0" y1="0" x2="1" y2="0">
+      <stop stop-color="black"/>
+      <stop offset=".45" stop-color="white" stop-opacity=".45"/>
+      <stop offset="1" stop-color="white"/>
+    </linearGradient>
+    <pattern id="grid" width="48" height="48" patternUnits="userSpaceOnUse">
+      <path d="M48 0H0V48" fill="none" stroke="#7FA79B" stroke-opacity=".1"/>
+    </pattern>
+    <mask id="grid-mask"><rect width="1280" height="640" fill="url(#grid-fade)"/></mask>
+    <linearGradient id="b-bg" x1="0" y1="0" x2="0" y2="64" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#143833"/>
+      <stop offset="1" stop-color="#07110F"/>
+    </linearGradient>
+    <linearGradient id="b-coil" x1="14" y1="13" x2="53" y2="52" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#D6FFEF"/>
+      <stop offset=".45" stop-color="#7FD9BB"/>
+      <stop offset="1" stop-color="#2F7F6A"/>
+    </linearGradient>
+    <radialGradient id="b-sheen" cx=".3" cy="0" r=".95">
+      <stop stop-color="#A5EAD2" stop-opacity=".18"/>
+      <stop offset="1" stop-color="#A5EAD2" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="b-bead">
+      <stop stop-color="#FFC17C" stop-opacity=".55"/>
+      <stop offset="1" stop-color="#FFC17C" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <rect width="1280" height="640" fill="url(#bg)"/>
+  <rect width="1280" height="640" fill="url(#grid)" mask="url(#grid-mask)"/>
+  <rect width="1280" height="640" fill="url(#glow)"/>
+
+  <g fill="none">
+    <circle cx="1000" cy="330" r="252" stroke="#A5EAD2" stroke-opacity=".1" stroke-dasharray="2 18"/>
+    <path d="M1000.0 350.0 L996.3 350.9 L992.4 351.2 L988.2 350.6 L984.1 349.3 L980.0 347.0 L976.3 344.0 L973.1 340.2 L970.5 335.6 L968.8 330.5 L967.9 324.9 L968.1 319.1 L969.3 313.1 L971.7 307.3 L975.2 301.9 L979.8 297.0 L985.3 292.8 L991.6 289.6 L998.7 287.5 L1006.2 286.7 L1013.9 287.2 L1021.6 289.1 L1029.1 292.5 L1036.1 297.2 L1042.2 303.2 L1047.3 310.4 L1051.2 318.5 L1053.7 327.5 L1054.6 336.9 L1053.8 346.5 L1051.2 356.1 L1047.0 365.3 L1041.1 373.7 L1033.6 381.2 L1024.8 387.4 L1014.9 392.0 L1004.1 394.9 L992.7 395.8 L981.2 394.8 L969.8 391.7 L958.9 386.6 L948.8 379.6 L940.0 370.8 L932.8 360.3 L927.4 348.7 L924.0 336.0 L922.8 322.7 L924.0 309.2 L927.6 295.9 L933.5 283.3 L941.7 271.7 L951.8 261.5 L963.8 253.1 L977.2 246.8 L991.8 242.9 L1007.0 241.5 L1022.4 242.8 L1037.6 246.8 L1052.0 253.5 L1065.2 262.7 L1076.9 274.2 L1086.4 287.7 L1093.6 302.8 L1098.2 319.2 L1099.8 336.3 L1098.5 353.6 L1094.1 370.7 L1086.7 387.0 L1076.5 401.9 L1063.8 415.0 L1048.8 425.8 L1032.0 433.9 L1013.8 439.1 L994.8 441.1 L975.5 439.8 L956.5 435.1 L938.4 427.1 L921.8 416.0 L907.2 402.0 L895.1 385.6 L885.9 367.1" stroke="#5FBFA1" stroke-opacity=".16" stroke-width="1.2"/>
+    <path d="M1000.0 296.0 L1004.8 295.1 L1009.8 294.9 L1014.9 295.5 L1020.1 296.8 L1025.2 298.9 L1030.1 301.7 L1034.6 305.4 L1038.7 309.8 L1042.3 314.8 L1045.1 320.4 L1047.2 326.5 L1048.5 333.0 L1048.8 339.8 L1048.2 346.8 L1046.5 353.7 L1043.9 360.5 L1040.2 367.0 L1035.6 373.0 L1030.1 378.5 L1023.7 383.2 L1016.6 387.1 L1008.9 390.0 L1000.6 391.9 L992.1 392.6 L983.3 392.1 L974.6 390.4 L966.0 387.5 L957.8 383.3 L950.1 377.9 L943.0 371.4 L936.9 363.8 L931.7 355.4 L927.7 346.2 L925.0 336.3 L923.6 326.0 L923.7 315.4 L925.2 304.8 L928.2 294.4 L932.7 284.3 L938.7 274.8 L945.9 266.0 L954.5 258.3 L964.1 251.6 L974.7 246.3 L986.1 242.5 L998.1 240.2 L1010.5 239.6 L1022.9 240.7 L1035.3 243.5 L1047.3 248.0 L1058.8 254.2 L1069.4 262.1 L1078.9 271.4 L1087.2 282.1 L1094.0 293.9 L1099.3 306.7 L1102.7 320.3 L1104.3 334.4 L1103.9 348.7 L1101.6 363.0 L1097.2 377.0 L1091.0 390.4 L1082.8 403.0 L1073.0 414.5 L1061.5 424.7 L1048.6 433.2 L1034.5 440.0 L1019.4 444.9 L1003.7 447.7 L987.6 448.3 L971.3 446.7 L955.3 442.8 L939.8 436.8 L925.2 428.6 L911.6 418.4 L899.5 406.3 L889.0 392.6 L880.4 377.4 L873.9 361.0 L869.7 343.7 L867.8 325.8 L868.4 307.7 L871.5 289.7 L877.0 272.1 L885.0 255.3 L895.3 239.6 L907.7 225.3 L922.1 212.7 L938.2 202.2 L955.7 193.8 L974.4 187.9 L993.9 184.5 L1013.8 183.8 L1033.8 185.9 L1053.5 190.6 L1072.5 198.1 L1090.4 208.2 L1107.0 220.8 L1121.8 235.5 L1134.5 252.3 L1144.9 270.9 L1152.8 290.8 L1157.9 311.7 L1160.2 333.4 L1159.4 355.2 L1155.7 377.0 L1149.0 398.2 L1139.3 418.4 L1127.0 437.3 L1112.1 454.5 L1094.8 469.5 L1075.5 482.2 L1054.6 492.2 L1032.3 499.3 L1009.1 503.3 L985.4 504.1 L961.6 501.7 L938.2 496.1 L915.7 487.2 L894.4 475.3 L874.9 460.5 L857.3 443.1 L842.3 423.3 L830.0 401.5 L820.7 378.1 L814.6 353.4 L811.9 328.0 L812.7 302.3 L817.0 276.8 L824.8 252.0 L836.0 228.3 L850.4 206.2 L867.8 186.2 L887.8 168.6 L910.2 153.8 L934.6 142.1 L960.4 133.7 L987.4 129.0 L1014.8 127.9 L1042.4 130.6 L1069.5 137.0 L1095.6 147.2 L1120.2 160.9 L1142.9 177.8 L1163.1 197.9 L1180.6 220.6 L1194.9 245.7 L1205.7 272.6 L1212.8 300.9 L1216.0 330.0" stroke="url(#coil-dots)" stroke-width="3.4" stroke-linecap="round" stroke-dasharray="0 9.5"/>
+  </g>
+  <circle cx="1216" cy="330" r="22" fill="url(#amber-glow)"/>
+  <circle cx="1216" cy="330" r="4.5" fill="#FFC17C"/>
+
+  <g transform="translate(92 168) scale(1.5)">
+    <rect width="64" height="64" rx="16" fill="url(#b-bg)"/>
+    <rect width="64" height="64" rx="16" fill="url(#b-sheen)"/>
+    <rect x=".75" y=".75" width="62.5" height="62.5" rx="15.25" fill="none" stroke="#A5EAD2" stroke-opacity=".16"/>
+    <circle cx="32" cy="32" r="25.5" fill="none" stroke="#A5EAD2" stroke-opacity=".07"/>
+    <path d="M32 5.6v3.2M58.4 32h-3.2M32 58.4v-3.2M5.6 32h3.2" stroke="#A5EAD2" stroke-opacity=".38" stroke-width="1.3" stroke-linecap="round"/>
+    <path d="M32.0 39.5 L29.8 39.4 L27.6 38.6 L25.7 37.3 L24.3 35.3 L23.4 33.0 L23.3 30.5 L23.9 27.9 L25.2 25.6 L27.2 23.8 L29.7 22.5 L32.5 22.0 L35.5 22.4 L38.2 23.6 L40.5 25.6 L42.2 28.2 L43.1 31.3 L43.0 34.6 L42.0 37.7 L40.1 40.5 L37.4 42.7 L34.2 44.0 L30.6 44.4 L27.1 43.7 L23.8 41.9 L21.1 39.3 L19.2 35.9 L18.4 32.1 L18.7 28.1 L20.2 24.4 L22.7 21.2 L26.1 18.8 L30.2 17.4 L34.5 17.3 L38.7 18.4 L42.4 20.7 L45.4 24.1 L47.4 28.2 L48.0 32.8 L47.4 37.4 L45.3 41.7" fill="none" stroke="#7FD9BB" stroke-opacity=".22" stroke-width="1.4" stroke-linecap="round"/>
+    <path d="M32.0 27.0 L33.1 26.9 L34.3 27.0 L35.5 27.5 L36.6 28.2 L37.5 29.2 L38.3 30.4 L38.7 31.8 L38.8 33.4 L38.6 34.9 L38.0 36.4 L37.0 37.8 L35.7 39.0 L34.2 39.9 L32.4 40.4 L30.5 40.5 L28.6 40.2 L26.8 39.5 L25.1 38.3 L23.6 36.7 L22.6 34.9" fill="none" stroke="url(#b-coil)" stroke-width="2.3" stroke-linecap="round"/>
+    <path d="M22.6 34.9 L21.9 32.7 L21.8 30.5 L22.1 28.2 L23.0 26.0 L24.4 24.0 L26.2 22.3 L28.4 21.0 L30.8 20.3 L33.5 20.1 L36.1 20.5 L38.7 21.4 L41.0 23.0 L43.0 25.0 L44.5 27.5 L45.4 30.4 L45.7 33.3 L45.3 36.4 L44.2 39.3 L42.5 42.0 L40.2 44.2 L37.4 45.9 L34.2 47.0" fill="none" stroke="url(#b-coil)" stroke-width="3.3" stroke-linecap="round"/>
+    <path d="M34.2 47.0 L30.9 47.4 L27.5 47.0 L24.2 45.8 L21.2 44.0 L18.6 41.4 L16.6 38.4 L15.4 34.9 L14.9 31.2 L15.3 27.4 L16.5 23.7 L18.5 20.4 L21.2 17.5 L24.6 15.3 L28.4 13.8 L32.5 13.2 L36.6 13.5 L40.7 14.8 L44.4 16.9 L47.6 19.8 L50.1 23.4 L51.8 27.6 L52.5 32.0" fill="none" stroke="url(#b-coil)" stroke-width="4.2" stroke-linecap="round"/>
+    <circle cx="32" cy="32" r="7.5" fill="url(#b-bead)"/>
+    <circle cx="32" cy="32" r="2.7" fill="#FFC17C"/>
+    <circle cx="32" cy="32" r="2.7" fill="none" stroke="#FFE3B8" stroke-opacity=".65" stroke-width=".6"/>
+  </g>
+
+  <text x="214" y="224" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="66" font-weight="760" letter-spacing="-3" fill="#F4F2E9">CronCoil</text>
+  <text x="216" y="266" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="25" fill="#A9BBB7">Scheduled HTTP jobs &amp; endpoint monitoring</text>
+
+  <rect x="94" y="316" width="300" height="48" rx="9" fill="#0A1816" stroke="#3C5A55"/>
+  <text x="114" y="346" font-family="'Cascadia Mono', Consolas, monospace" font-size="16" fill="#A5EAD2">$</text>
+  <text x="134" y="346" font-family="'Cascadia Mono', Consolas, monospace" font-size="16" fill="#F4F2E9">npx croncoil@latest deploy</text>
+
+  <text x="94" y="406" font-family="'Cascadia Mono', Consolas, monospace" font-size="13" letter-spacing="2.1" fill="#7FA79B">SELF-HOSTED · CLOUDFLARE WORKERS · DURABLE OBJECTS · SQLITE</text>
+  <path d="M94 440H620" stroke="#A5EAD2" stroke-opacity=".14"/>
+  <text x="94" y="478" font-family="'Cascadia Mono', Consolas, monospace" font-size="16" fill="#A5EAD2">github.com/0xarchit/CronCoil</text>
+  <text x="94" y="514" font-family="'Cascadia Mono', Consolas, monospace" font-size="12" letter-spacing="1.8" fill="#6F8B84">AGPL-3.0 · OPEN SOURCE</text>
+
+  <path d="M0 564H1280" stroke="#A5EAD2" stroke-opacity=".12"/>
+  <text x="94" y="598" font-family="'Cascadia Mono', Consolas, monospace" font-size="11.5" letter-spacing="2.6" fill="#6F8B84">CRON SCHEDULES · INTERVAL JOBS · HEARTBEATS · STATUS PAGES · WEBHOOK ALERTS · RETRIES</text>
+</svg>

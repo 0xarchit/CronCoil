@@ -508,11 +508,11 @@
   onresize={() => { if (mobileOpen && window.innerWidth > 760) mobileOpen = false; }} />
 
 {#if booting}
-  <div class="center-screen"><div class="boot-card" role="status"><img src="/assets/croncoil.svg" width="42" height="42" alt=""/><strong>CronCoil</strong><span><LoaderCircle class="spin" size={16}/> Opening workspace…</span></div></div>
+  <div class="center-screen"><div class="boot-card" role="status"><img src="/assets/croncoil-mark.svg" width="42" height="42" alt=""/><strong>CronCoil</strong><span><LoaderCircle class="spin" size={16}/> Opening workspace…</span></div></div>
 {:else if !authenticated}
   <main class="center-screen">
     <section class="login">
-      <a class="brand" href="/login"><img class="brand-mark" src="/assets/croncoil.svg" width="34" height="34" alt=""/>CronCoil</a>
+      <a class="brand" href="/login"><img class="brand-mark" src="/assets/croncoil-mark.svg" width="34" height="34" alt=""/>CronCoil</a>
       <h1>Sign in to CronCoil</h1>
       <p>Enter the owner token for this installation.</p>
       {#if loginNotice}<p class="notice" role="status">{loginNotice}</p>{/if}

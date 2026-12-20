@@ -6,7 +6,7 @@
     fallback.setAttribute('role', 'alert');
     fallback.replaceChildren();
     const mark = document.createElement('img');
-    mark.src = '/assets/croncoil.svg';
+    mark.src = '/assets/croncoil-mark.svg';
     mark.width = 42;
     mark.height = 42;
     mark.alt = '';
