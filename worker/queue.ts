@@ -175,7 +175,7 @@ export class Queue {
       } else if (schedule.kind.type === 'once') {
         // An undispatched one-time occurrence is recorded as missed rather than silently completed.
         this.db.write(`INSERT INTO runs (id, job_id, job_name, revision, source, scheduled, state, finished, reason)
-          VALUES (?, ?, ?, ?, 'scheduled', ?, 'missed', ?, 'Missed while the scheduler was inactive')
+          VALUES (?, ?, ?, ?, 'scheduled', ?, 'cancelled', ?, 'Missed while the scheduler was inactive')
           ON CONFLICT(job_id, revision, source, scheduled) DO NOTHING`,
           crypto.randomUUID(), job.id, job.name, job.execution_revision, scheduled, now);
       }

@@ -25,6 +25,11 @@ test('parseCurl extracts method, URL, query, headers, auth, and body', () => {
   const basic = parseCurl('curl -u alice:pw123 https://api.example.com/status');
   assert.equal(basic.method, 'GET');
   assert.deepEqual(basic.auth, { type: 'basic', token: '', username: 'alice', password: 'pw123' });
+  assert.throws(() => parseCurl('curl -X TRACE https://api.example.com/'), /supported HTTP method/);
+  assert.throws(() => parseCurl('curl -I https://api.example.com/'), /unsupported cURL options/);
+  assert.throws(() => parseCurl('curl -d @request.json https://api.example.com/'), /Paste the request body/);
+  assert.deepEqual(parseCurl("curl --data-urlencode 'label=a&b' https://api.example.com/").body,
+    { type: 'form', value: 'label=a%26b' });
 });
 
 test('usage views, readiness report, test requests, bulk controls, import/export, and webhook triggers work end-to-end', async t => {
@@ -134,9 +139,15 @@ test('usage views, readiness report, test requests, bulk controls, import/export
   assert.equal(JSON.stringify(exported.result).includes('secret-keep'), false);
   const imported = await api('import', 'POST', {
     jobs: [{ ...exported.result.jobs[1], name: 'Imported Job' }],
+    heartbeats: [{ name: 'Imported Heartbeat', interval: 5, grace: 1 }],
   });
   assert.equal(imported.status, 200);
   assert.equal(imported.result.importedJobs, 1);
+  assert.equal(imported.result.importedHeartbeats, 1);
+  const heartbeats = (await api('heartbeats')).result;
+  const restored = heartbeats.find(heartbeat => heartbeat.name === 'Imported Heartbeat');
+  assert.equal(restored.state, 'disabled');
+  assert.equal(restored.deadline, null);
   const allJobs = await api('jobs');
   assert.equal(allJobs.result.length, 3);
 

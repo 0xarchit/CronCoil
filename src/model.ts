@@ -186,7 +186,8 @@ export interface Job extends Omit<JobInput, 'request' | 'revision' | 'monitor'> 
   monitor: JobMonitor;
   next: number | null;
   failures: number;
-  state: 'active' | 'paused' | 'completed' | 'missed' | 'expired' | 'blocked';
+  state: 'active' | 'paused' | 'completed' | 'expired' | 'blocked';
+  scheduleOutcome?: 'missed';
   request: Partial<Omit<RequestConfig, 'wake'>> & {
     method: RequestConfig['method']; origin: string; hasAuth: boolean; wakeCheck?: 'text' | 'status';
   };
@@ -222,7 +223,8 @@ export interface RunOutcome {
   source: 'scheduled' | 'manual';
   scheduled: number;
   finished: number;
-  state: 'success' | 'failure' | 'interrupted' | 'cancelled' | 'missed';
+  state: 'success' | 'failure' | 'interrupted' | 'cancelled';
+  scheduleOutcome?: 'missed';
   reason?: string | null;
   responseMs?: number | null;
   attempts?: number | null;
@@ -234,6 +236,7 @@ export interface RunEvidence {
   deliveries: Delivery[];
   run?: {
     state: RunOutcome['state'];
+    scheduleOutcome?: RunOutcome['scheduleOutcome'];
     finished: number;
     responseMs: number | null;
     attempts: number | null;

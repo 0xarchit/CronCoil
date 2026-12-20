@@ -124,16 +124,17 @@ test('Q03 a missed one-time occurrence is recorded as Missed without dispatch', 
   assert.equal((await putSettings(api, settings)).status, 200);
   const missed = await eventually(async () => {
     const { result } = await api('jobs/' + job.id);
-    return result.state === 'missed' && result;
+    return result.scheduleOutcome === 'missed' && result;
   }, 5000);
   assert.equal(missed.next, null);
   assert.equal(fetches, 0, 'A missed occurrence is never dispatched');
   const runs = (await api('jobs/' + job.id + '/runs')).result.rows;
   assert.equal(runs.length, 1);
-  assert.equal(runs[0].state, 'missed');
+  assert.equal(runs[0].state, 'cancelled');
   assert.ok(runs[0].reason);
   const listed = (await api('jobs')).result.find(item => item.id === job.id);
-  assert.equal(listed.state, 'missed');
+  assert.equal(listed.state, 'completed');
+  assert.equal(listed.scheduleOutcome, 'missed');
 });
 
 test('Q03 the latest missed policy still runs the latest one-time occurrence', async t => {

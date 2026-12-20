@@ -132,9 +132,9 @@
         {#if monitor}
           <div class="outcome-strip" role="group" aria-label="Recent check results, oldest to newest">
             {#each markers as run (run.id)}
-              <button type="button" class={'outcome-mark ' + run.state} title={outcomeText[run.state] + ' · ' + when(run.finished, timezone)}
-                aria-pressed={selected?.id === run.id} aria-label={outcomeText[run.state] + ', ' + when(run.finished, timezone)}
-                onclick={() => select(run, true)}><span aria-hidden="true">{outcomeText[run.state][0]}</span></button>
+              <button type="button" class={'outcome-mark ' + run.state} title={outcomeText[run.scheduleOutcome ?? run.state] + ' · ' + when(run.finished, timezone)}
+                aria-pressed={selected?.id === run.id} aria-label={outcomeText[run.scheduleOutcome ?? run.state] + ', ' + when(run.finished, timezone)}
+                onclick={() => select(run, true)}><span aria-hidden="true">{outcomeText[run.scheduleOutcome ?? run.state][0]}</span></button>
             {/each}
           </div>
         {/if}
@@ -143,7 +143,7 @@
             <li>
               <div class="history-row">
                 <button type="button" class="row-link" aria-pressed={selected?.id === run.id} onclick={() => select(run)}>
-                  <span class={'badge ' + run.state}>{outcomeText[run.state]}</span>
+                  <span class={'badge ' + run.state}>{outcomeText[run.scheduleOutcome ?? run.state]}</span>
                   <time datetime={new Date(run.finished).toISOString()}>{when(run.finished, timezone)}</time>
                 </button>
                 <small>{run.source === 'manual' ? 'Manual' : 'Scheduled'}</small>
@@ -160,12 +160,12 @@
 
 {#snippet inspection(selected: RunOutcome)}
   <section class="run-evidence" aria-labelledby="selected-run-title">
-    <div class="section-heading"><h3 id="selected-run-title" tabindex="-1">Selected run</h3><div class="actions"><span class={'badge ' + selected.state}>{outcomeText[selected.state]}</span>
+    <div class="section-heading"><h3 id="selected-run-title" tabindex="-1">Selected run</h3><div class="actions"><span class={'badge ' + selected.state}>{outcomeText[selected.scheduleOutcome ?? selected.state]}</span>
       <button type="button" disabled={loadingEvidence} onclick={() => loadEvidence(selected.id)}>{loadingEvidence ? 'Refreshing…' : 'Refresh selected run'}</button></div></div>
     <p class="help">Scheduled for {when(selected.scheduled, timezone)} · Finished {when(selected.finished, timezone)}{#if evidenceAt} · Evidence refreshed {when(evidenceAt, timezone)}{/if}</p>
     {#if evidence?.run}
       <h3>Run result</h3>
-      <p class="help"><span class={'badge ' + evidence.run.state}>{outcomeText[evidence.run.state]}</span>
+      <p class="help"><span class={'badge ' + evidence.run.state}>{outcomeText[evidence.run.scheduleOutcome ?? evidence.run.state]}</span>
         {#if evidence.run.responseMs != null} · run response {evidence.run.responseMs} ms{/if}
         {#if evidence.run.attempts != null} · {evidence.run.attempts} {evidence.run.attempts === 1 ? 'attempt' : 'attempts'}{/if}
         {#if evidence.run.readiness} · readiness {evidence.run.readiness === 'ready' ? 'ready' : evidence.run.readiness === 'retrying' ? 'waiting to retry' : 'not ready'}{/if}

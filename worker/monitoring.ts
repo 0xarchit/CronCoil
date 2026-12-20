@@ -326,14 +326,15 @@ export class Monitoring {
       effectiveEvents: mode === 'off' ? [] : configured, notificationWarning: warning,
       pendingRecovery: pendingFailureId ? true : undefined };
   }
-  createHeartbeat(input: Record<string, unknown>, digest: string, now: number, own: string) {
+  createHeartbeat(input: Record<string, unknown>, digest: string | null, now: number, own: string) {
     if (this.db.value('SELECT COUNT(*) AS value FROM heartbeats') >= 20) invalid('Remove a heartbeat monitor first');
     const id = crypto.randomUUID();
     const name = string(input.name, 'Name', 100, 1).trim() || invalid('Enter a monitor name');
     const interval = integer(input.interval, 'Interval minutes', 5, 1440);
     const grace = integer(input.grace, 'Grace minutes', 0, interval);
     this.db.write(`INSERT INTO heartbeats (id, name, interval, grace, token_digest, deadline, state, notification_policy)
-      VALUES (?, ?, ?, ?, ?, ?, 'waiting', ?)`, id, name, interval, grace, digest, now + (interval + grace) * minute, this.heartbeatPolicy(input));
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, id, name, interval, grace, digest,
+      digest ? now + (interval + grace) * minute : null, digest ? 'waiting' : 'disabled', this.heartbeatPolicy(input));
     if (this.db.get('hostname', '') !== own) this.db.set('hostname', own);
     return this.heartbeatView(this.heartbeat(id)!);
   }

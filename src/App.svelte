@@ -26,7 +26,7 @@
   const path = () => location.pathname.replace(/\/+$/, '') || '/';
 
   const pageLabels: Record<string, string> = { '/': 'Overview', '/heartbeats': 'Heartbeat Monitors', '/status-pages': 'Status Pages', '/operations': 'Operations', '/jobs': 'Jobs', '/logs': 'Logs', '/settings': 'Settings' };
-  const scheduleStates: Record<Job['state'], string> = {
+  const scheduleStates: Record<Job['state'] | 'missed', string> = {
     active: 'Active', paused: 'Paused', completed: 'Completed', missed: 'Missed', expired: 'Expired', blocked: 'Blocked',
   };
   const isMonitor = (job: Job) => job.monitor?.enabled ?? job.tags.some(tag => tag.toLowerCase() === 'monitor');
@@ -101,7 +101,7 @@
   let timezone = $derived(settings.timezone);
   let query = $derived(search.trim().toLowerCase());
   let listed = $derived(jobs);
-  let shown = $derived(listed.filter(job => (!filter || filter === job.state) &&
+  let shown = $derived(listed.filter(job => (!filter || filter === (job.scheduleOutcome ?? job.state)) &&
     (!resultFilter || resultFilter === (job.last ?? 'unrecorded')) && (!query ||
     [job.name, job.description, ...job.tags, job.request.origin].some(part => part.toLowerCase().includes(query))))
     .sort((a, b) => sort === 'name' ? a.name.localeCompare(b.name) : (a.next ?? Infinity) - (b.next ?? Infinity)));
@@ -613,7 +613,7 @@
                   <td class="job-identity" role="cell"><a class="row-link" href={'/jobs/' + job.id}>{job.name}</a>
                     <small class="job-summary"><span class="method">{job.request.method}</span><span title={job.scheduleDescription}>{job.scheduleDescription}</span></small>
                   </td>
-                  <td class="job-state" role="cell"><StatusBadge tone={job.state} title={job.state === 'blocked' ? 'Blocked by the minimum interval setting' : undefined} label={scheduleStates[job.state]}/>
+                  <td class="job-state" role="cell"><StatusBadge tone={job.scheduleOutcome ?? job.state} title={job.state === 'blocked' ? 'Blocked by the minimum interval setting' : undefined} label={scheduleStates[job.scheduleOutcome ?? job.state]}/>
                     {#if job.queue && job.queue.deferReason}
                       <small class="queue-note">{job.queue.deferReason === 'daily_attempts' ? 'Deferred: daily attempt limit' : 'Waiting to retry'}
                         · eligible {when(job.queue.nextEligibleAt, timezone)}</small>

@@ -221,14 +221,16 @@ export class Store {
   /** Includes soft-deleted rows so retained run history stays readable until retention removes it (D04). */
   anyJob(id: string) { return this.one<JobRow>('SELECT * FROM jobs WHERE id = ?', id); }
   jobState(job: JobRow, schedule: Schedule, minimum: number, now: number): Job['state'] {
-    if (job.completed) {
-      return this.one("SELECT 1 AS found FROM runs WHERE job_id = ? AND state = 'missed' AND revision = ? LIMIT 1",
-        job.id, job.execution_revision) ? 'missed' : 'completed';
-    }
+    if (job.completed) return 'completed';
     if (!job.enabled) return 'paused';
     if ((schedule.end == null || schedule.end > now) && !meetsMinimumInterval(schedule, minimum, now)) return 'blocked';
     if (job.next === null && !this.one('SELECT 1 FROM runs WHERE job_id = ? AND finished IS NULL', job.id)) return 'expired';
     return 'active';
+  }
+  missedSchedule(job: JobRow) {
+    return job.completed && !!this.one(`SELECT 1 FROM runs WHERE job_id = ? AND revision = ? AND source = 'scheduled'
+      AND (state = 'missed' OR (state = 'cancelled' AND reason = 'Missed while the scheduler was inactive')) LIMIT 1`,
+      job.id, job.execution_revision);
   }
   config(job: Pick<JobRow, 'config'>): Omit<JobInput, 'request'> {
     const config = JSON.parse(job.config) as Partial<Omit<JobInput, 'request'>>;
@@ -373,7 +375,9 @@ export class Store {
     const previous = Number(finished);
     const scoped = source === 'scheduled' || source === 'manual';
     const paged = !!id && id.length <= 64 && Number.isSafeInteger(previous);
-    const query = `SELECT id, source, scheduled, finished, state, reason, response_ms AS responseMs, attempts, readiness FROM runs
+    const query = `SELECT id, source, scheduled, finished, CASE WHEN state = 'missed' THEN 'cancelled' ELSE state END AS state,
+      CASE WHEN state = 'missed' OR (state = 'cancelled' AND reason = 'Missed while the scheduler was inactive')
+        THEN 'missed' END AS scheduleOutcome, reason, response_ms AS responseMs, attempts, readiness FROM runs
       WHERE job_id = ? AND source = ? AND finished >= ?${paged ? ' AND (finished, id) < (?, ?)' : ''}
       ORDER BY finished DESC, id DESC LIMIT 26`;
     const args = (kind: string) => [job, kind, since, ...(paged ? [previous, id] : [])];
@@ -385,8 +389,11 @@ export class Store {
     return { rows: page, next: rows.length > 25 && last ? `${last.finished}.${last.id}` : null };
   }
   runEvidence(job: string, run: string, since: number): RunEvidence | undefined {
-    const summary = this.one<{ state: RunOutcome['state']; finished: number; response_ms: number | null; attempts: number | null; readiness: 'ready' | 'retrying' | 'not_ready' | null }>(
-      'SELECT state, finished, response_ms, attempts, readiness FROM runs WHERE id = ? AND job_id = ? AND finished >= ?', run, job, since);
+    const summary = this.one<{ state: RunOutcome['state']; scheduleOutcome: 'missed' | null; finished: number; response_ms: number | null; attempts: number | null; readiness: 'ready' | 'retrying' | 'not_ready' | null }>(
+      `SELECT CASE WHEN state = 'missed' THEN 'cancelled' ELSE state END AS state,
+      CASE WHEN state = 'missed' OR (state = 'cancelled' AND reason = 'Missed while the scheduler was inactive')
+        THEN 'missed' END AS scheduleOutcome, finished, response_ms, attempts, readiness
+      FROM runs WHERE id = ? AND job_id = ? AND finished >= ?`, run, job, since);
     if (!summary) return;
     return {
       attempts: this.rows(`SELECT id, started, attempt, status, outcome, duration, drift, error, readiness
@@ -394,6 +401,7 @@ export class Store {
       deliveries: this.rows(`SELECT d.id, n.name, d.event, d.tries, d.finished, d.error, d.event_id AS eventId
         FROM deliveries d LEFT JOIN notifications n ON d.target = n.id WHERE d.run_id = ? ORDER BY d.id`, run),
       run: { state: summary.state, finished: summary.finished, responseMs: summary.response_ms,
+        ...(summary.scheduleOutcome ? { scheduleOutcome: summary.scheduleOutcome } : {}),
         attempts: summary.attempts ?? null, readiness: summary.readiness ?? null },
     };
   }

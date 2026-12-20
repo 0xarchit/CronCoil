@@ -137,6 +137,7 @@ export class Scheduler extends DurableObject<Env> {
       monitor: this.monitoring.jobMonitor(job.id, config),
       failures: job.failures, scheduleDescription: scheduleInfo(config.schedule, now, 0).description,
       state: this.db.jobState(job, config.schedule, minInterval, now),
+      ...(this.db.missedSchedule(job) ? { scheduleOutcome: 'missed' as const } : {}),
       queue: this.queue.status(job, now),
       hasTriggerToken: !!job.trigger_digest,
       request: { method: job.method as RequestConfig['method'], origin: job.origin, hasAuth: !!job.has_auth } };
@@ -435,12 +436,11 @@ export class Scheduler extends DurableObject<Env> {
         ?? url.searchParams.get('token');
       if (!validToken(bearer)) throw new ApiError(401, 'trigger_credentials', 'Invalid trigger credentials');
       const digest = await hash(bearer);
-      const job = this.db.job(triggerRoute[1]);
-      if (!job?.trigger_digest || job.trigger_digest !== digest) {
-        throw new ApiError(401, 'trigger_credentials', 'Invalid trigger credentials');
-      }
       const run = await this.queue.change(() => {
-        const current = this.required(triggerRoute[1]);
+        const current = this.db.job(triggerRoute[1]);
+        if (!current?.trigger_digest || current.trigger_digest !== digest) {
+          throw new ApiError(401, 'trigger_credentials', 'Invalid trigger credentials');
+        }
         if (this.db.one('SELECT 1 FROM runs WHERE job_id = ? AND finished IS NULL', current.id)) {
           conflict('A run is already outstanding');
         }
@@ -498,7 +498,6 @@ export class Scheduler extends DurableObject<Env> {
       const rawJobs = Array.isArray(input.jobs) ? input.jobs : [];
       const rawHeartbeats = Array.isArray(input.heartbeats) ? input.heartbeats : [];
       if (rawJobs.length > 100 || rawHeartbeats.length > 20) invalid('Import exceeds workspace limits');
-      const settings = this.db.settings();
       let importedJobs = 0;
       let skippedJobs = 0;
       let importedHeartbeats = 0;
@@ -521,9 +520,7 @@ export class Scheduler extends DurableObject<Env> {
       for (const item of rawHeartbeats) {
         try {
           const entry = object(item);
-          const token = randomToken();
-          const digest = await hash(token);
-          await this.queue.change(() => this.monitoring.createHeartbeat(entry, digest, Date.now(), url.hostname));
+          await this.queue.change(() => this.monitoring.createHeartbeat(entry, null, Date.now(), url.hostname));
           importedHeartbeats++;
         } catch (err) {
           skippedHeartbeats++;

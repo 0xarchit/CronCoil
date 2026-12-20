@@ -52,6 +52,7 @@ function tokenize(input: string): string[] {
       hasToken = true;
     }
   }
+  if (quote) throw new Error('Close the quoted value in the cURL command');
   if (hasToken) tokens.push(current);
   return tokens;
 }
@@ -69,6 +70,10 @@ export function parseCurl(input: string): ParsedCurl {
   let auth: RequestConfig['auth'] = { type: 'none', token: '', username: '', password: '' };
   let follow: boolean | undefined;
   let timeout: number | undefined;
+  const setUrl = (value: string) => {
+    if (rawUrl) throw new Error('Import one URL at a time');
+    rawUrl = value;
+  };
 
   const nextValue = (flag: string) => {
     if (index + 1 >= tokens.length) throw new Error(`Missing value after ${flag}`);
@@ -94,10 +99,15 @@ export function parseCurl(input: string): ParsedCurl {
         }
       }
     } else if (token === '-d' || token === '--data' || token === '--data-raw' || token === '--data-binary' || token === '--data-ascii') {
-      dataParts.push(nextValue(token));
+      const value = nextValue(token);
+      if (value.startsWith('@') && token !== '--data-raw') throw new Error('Paste the request body directly to import it');
+      dataParts.push(value);
     } else if (token === '--data-urlencode') {
       urlencoded = true;
-      dataParts.push(nextValue(token));
+      const value = nextValue(token);
+      const equal = value.indexOf('=');
+      if (value.slice(0, equal === -1 ? undefined : equal).includes('@')) throw new Error('Paste form values directly to import them');
+      dataParts.push(equal === -1 ? encodeURIComponent(value) : value.slice(0, equal + 1) + encodeURIComponent(value.slice(equal + 1)));
     } else if (token === '-u' || token === '--user') {
       const creds = nextValue(token);
       const colon = creds.indexOf(':');
@@ -108,14 +118,16 @@ export function parseCurl(input: string): ParsedCurl {
         password: colon >= 0 ? creds.slice(colon + 1) : '',
       };
     } else if (token === '--url') {
-      rawUrl = nextValue(token);
+      setUrl(nextValue(token));
     } else if (token === '-L' || token === '--location') {
       follow = true;
     } else if (token === '-m' || token === '--max-time') {
       const seconds = Number(nextValue(token));
       if (Number.isFinite(seconds) && seconds > 0) timeout = Math.min(Math.max(Math.round(seconds * 1000), 1000), 25000);
-    } else if (!token.startsWith('-') && !rawUrl) {
-      rawUrl = token;
+    } else if (!token.startsWith('-')) {
+      setUrl(token);
+    } else {
+      throw new Error('Remove unsupported cURL options before importing');
     }
   }
 
@@ -149,9 +161,8 @@ export function parseCurl(input: string): ParsedCurl {
   }
 
   const candidateMethod = explicitMethod ?? (rawBody ? 'POST' : 'GET');
-  const method = (curlMethods as readonly string[]).includes(candidateMethod)
-    ? candidateMethod as RequestConfig['method']
-    : 'GET';
+  if (!(curlMethods as readonly string[]).includes(candidateMethod)) throw new Error('Choose a supported HTTP method');
+  const method = candidateMethod as RequestConfig['method'];
 
   return {
     method,
