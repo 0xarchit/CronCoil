@@ -5,6 +5,9 @@ on:
     paths:
       - 'site/**'
       - 'scripts/build-site.mjs'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.node-version'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
 
@@ -34,6 +37,13 @@ jobs:
           persist-credentials: false
       - name: Configure GitHub Pages
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - name: Set up Node
+        uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - name: Install landing page dependencies
+        run: npm ci --include=dev
       - name: Stage landing page with its source repository
         run: node scripts/build-site.mjs "$RUNNER_TEMP/croncoil-pages"
       - name: Upload only the landing site
