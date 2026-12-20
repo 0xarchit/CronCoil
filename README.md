@@ -2,20 +2,7 @@
   <img src="brand/croncoil-logo.svg" alt="CronCoil" width="330">
 </p>
 
-<div align="center">
-  <table>
-    <tr>
-      <td align="center"><strong>CronCoil · launch film</strong></td>
-    </tr>
-    <tr>
-      <td align="center">
-        <video src="brand/launch.mp4" poster="brand/croncoil-banner.png" controls playsinline width="640">
-          <a href="brand/launch.mp4">Watch the launch film</a>
-        </video>
-      </td>
-    </tr>
-  </table>
-</div>
+https://github.com/user-attachments/assets/55960cf3-6ecf-4e91-b90c-91c5e2a185f7
 
 **A self-hosted scheduler for HTTP requests and uptime checks.**
 
