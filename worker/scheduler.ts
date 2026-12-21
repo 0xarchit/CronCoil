@@ -19,6 +19,15 @@ function json(value: unknown, status = 200, headers?: Record<string, string>) {
 }
 function notFound(): never { throw new ApiError(404, 'not_found', 'Item not found'); }
 function conflict(message: string): never { throw new ApiError(409, 'conflict', message); }
+class MethodError extends ApiError {
+  constructor(readonly allow: string) { super(405, 'method_not_allowed', 'Method not allowed'); }
+}
+function methodNotAllowed(allow: string): never { throw new MethodError(allow); }
+/** Empty-body response that keeps a JSON GET's status-relevant headers (HEAD). */
+function empty(status = 200, headers?: Record<string, string>) {
+  const type = Response.json(null).headers.get('content-type') ?? 'application/json';
+  return new Response(null, { status, headers: { 'content-type': type, 'cache-control': 'no-store', ...headers } });
+}
 async function body(req: Request, limit = 128 * 1024) {
   if (req.headers.get('content-type')?.split(';', 1)[0] !== 'application/json') invalid('Send an application/json request');
   const input = await boundedBody(req, limit);
@@ -33,6 +42,8 @@ export class Scheduler extends DurableObject<Env> {
   private statusPages: StatusPages;
   private analyticsCache = new Map<string, { history: AnalyticsHistory; at: number }>();
   private historyRefreshAt = 0;
+  // Fixed-size per-minute allowance shared by job and notification test requests (no rows written).
+  private testRequests = { minute: -1, count: 0 };
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -42,9 +53,22 @@ export class Scheduler extends DurableObject<Env> {
     this.queue = new Queue(this.db, env, this.monitoring);
     this.auth = new Auth(this.db, env);
     ctx.blockConcurrencyWhile(async () => {
-      const migrated = this.db.migrate();
+      this.db.migrate();
       this.db.storage.transactionSync(() => this.statusPages.migrateLegacy(Date.now()));
-      if (migrated) await this.queue.change(() => this.queue.reconcileIntervals(Date.now()));
+      // Re-arm only schedules that an older interval check may have blocked. A next slot can be
+      // legitimately null while a run is outstanding, so require no unfinished run. This keeps a
+      // normal boot from touching the alarm at all (no unnecessary writes).
+      const blocked = this.db.one(`SELECT 1 FROM jobs j WHERE j.enabled = 1 AND j.deleted = 0
+        AND j.completed = 0 AND j.next IS NULL
+        AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.job_id = j.id AND r.finished IS NULL) LIMIT 1`);
+      if (blocked) {
+        try {
+          await this.queue.change(() => this.queue.reconcileIntervals(Date.now()));
+        } catch {
+          // A malformed legacy job row must not keep the Durable Object from starting (R1);
+          // the transaction rolled back, and the next boot retries after quarantine.
+        }
+      }
     });
   }
   alarm() { return this.queue.alarm(); }
@@ -217,13 +241,19 @@ export class Scheduler extends DurableObject<Env> {
       }
       if (old) {
         if (executionChanged) this.queue.cancelUnstarted(id, now);
+        // A changed execution generation starts fresh streaks: pre-edit failures/successes
+        // must not open or close an incident for the new endpoint or schedule.
+        const reset = Number(executionChanged);
         this.db.write(`UPDATE jobs SET name = ?, config = ?, method = ?, origin = ?, has_auth = ?,
           revision = revision + 1, execution_revision = execution_revision + ?, enabled = ?, next = ?, completed = ?,
+          failures = CASE WHEN ? = 1 THEN 0 ELSE failures END,
+          successes = CASE WHEN ? = 1 THEN 0 ELSE successes END,
+          last = CASE WHEN ? = 1 THEN NULL ELSE last END,
           pending_failure_id = CASE WHEN ? = 1 THEN NULL ELSE pending_failure_id END WHERE id = ?`,
           config.name, JSON.stringify(config), request?.method ?? old.method,
           request ? new URL(request.url).origin : old.origin, request ? Number(request.auth.type !== 'none') : old.has_auth,
           Number(executionChanged), Number(config.enabled), next, completed,
-          executionChanged || !config.enabled ? 1 : 0, id);
+          reset, reset, reset, executionChanged || !config.enabled ? 1 : 0, id);
         if (previousMonitor?.enabled && !this.monitoring.jobMonitor(id, config).enabled) this.monitoring.closeIncident(id, now);
       } else {
         this.capacity();
@@ -236,6 +266,18 @@ export class Scheduler extends DurableObject<Env> {
       if (this.db.get('hostname', '') !== own) this.db.set('hostname', own);
     });
     return this.view(this.required(id), now);
+  }
+  /**
+   * Cancel unstarted work that cannot belong to the next execution generation: scheduled
+   * occurrences and runs stamped with an older revision. A manual run queued while paused
+   * keeps the current revision and is re-stamped after the resume bump.
+   */
+  private cancelPreviousGeneration(id: string, now: number) {
+    const cancelled = this.db.write(`UPDATE runs SET state = 'cancelled', finished = ?
+      WHERE job_id = ? AND finished IS NULL AND id IN (SELECT run_id FROM pending WHERE lease IS NULL)
+        AND (source = 'scheduled' OR revision <> (SELECT execution_revision FROM jobs WHERE id = ?))`, now, id, id);
+    if (cancelled) this.db.invalidateCleanup();
+    this.db.write('DELETE FROM pending WHERE run_id IN (SELECT id FROM runs WHERE job_id = ? AND finished IS NOT NULL)', id);
   }
   private applyJobAction(id: string, action: string, now: number): string {
     const old = this.required(id);
@@ -266,10 +308,20 @@ export class Scheduler extends DurableObject<Env> {
       }
       const next = config.enabled && !old.completed ? nextSchedule(config.schedule, now) : null;
       if (config.enabled && next === null) conflict('Update the schedule before enabling this job');
-      this.queue.cancelUnstarted(id, now);
-      this.db.write(`UPDATE jobs SET config = ?, enabled = ?, next = ?, pending_failure_id = CASE WHEN ? = 1 THEN NULL ELSE pending_failure_id END,
+      if (action === 'resume') this.cancelPreviousGeneration(id, now);
+      else this.queue.cancelUnstarted(id, now);
+      // Pause keeps an open incident and any maintenance-pending failure; resume starts a
+      // fresh streak generation without claiming recovery (only fresh evidence may recover).
+      this.db.write(`UPDATE jobs SET config = ?, enabled = ?, next = ?,
+        failures = 0, successes = 0, last = NULL,
+        pending_failure_id = CASE WHEN ? = 1 THEN NULL ELSE pending_failure_id END,
         revision = revision + 1, execution_revision = execution_revision + 1 WHERE id = ?`,
-        JSON.stringify(config), Number(config.enabled), next, config.enabled ? 0 : 1, id);
+        JSON.stringify(config), Number(config.enabled), next, config.enabled ? 1 : 0, id);
+      if (action === 'resume') {
+        this.db.write(`UPDATE runs SET revision = (SELECT execution_revision FROM jobs WHERE id = ?)
+          WHERE job_id = ? AND finished IS NULL AND source = 'manual'
+            AND id IN (SELECT run_id FROM pending WHERE lease IS NULL) AND revision = ?`, id, id, old.execution_revision);
+      }
       this.statusPages.invalidateHistory();
     }
     return id;
@@ -285,6 +337,21 @@ export class Scheduler extends DurableObject<Env> {
     )`, now - 60000) >= 10) {
       throw new ApiError(429, 'rate_limit', 'Manual run limit reached. Try again shortly.');
     }
+  }
+  /**
+   * Bound Test Request spending: a fixed-size in-memory per-minute allowance shared by job and
+   * notification tests (no rows written), plus a read-only check of the daily attempt budget.
+   */
+  private testRequestBudget(now: number) {
+    const minute = Math.floor(now / 60000);
+    if (this.testRequests.minute !== minute) this.testRequests = { minute, count: 0 };
+    if (this.testRequests.count >= 10) {
+      throw new ApiError(429, 'rate_limit', 'Test request limit reached. Try again shortly.');
+    }
+    if (this.queue.budget(now).remaining === 0) {
+      throw new ApiError(429, 'rate_limit', 'Daily attempt budget is exhausted. Test requests resume after the reset.');
+    }
+    this.testRequests.count++;
   }
   private monitoredJobs() {
     return this.db.rows<JobRow>('SELECT * FROM jobs WHERE deleted = 0')
@@ -303,7 +370,7 @@ export class Scheduler extends DurableObject<Env> {
       });
     }
     if (id === 'defaults') {
-      if (req.method !== 'PUT') notFound();
+      if (req.method !== 'PUT') methodNotAllowed('PUT');
       const defaults = readNotificationPolicy(await body(req));
       await this.queue.change(() => {
         this.verifyDestinations(defaults.notificationIds);
@@ -322,10 +389,14 @@ export class Scheduler extends DurableObject<Env> {
           this.db.set('notificationDefaults', defaults);
         }
         for (const job of this.db.rows<JobRow>('SELECT * FROM jobs WHERE deleted = 0')) {
-          const config = this.db.config(job);
-          if (!config.notificationIds.includes(id)) continue;
-          config.notificationIds = config.notificationIds.filter(target => target !== id);
-          this.db.write('UPDATE jobs SET config = ? WHERE id = ?', JSON.stringify(config), job.id);
+          // Rewrite only the destination list so unknown/future config keys survive a rollback.
+          let raw: Record<string, unknown>;
+          try { raw = JSON.parse(job.config) as Record<string, unknown>; } catch { continue; }
+          if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !Array.isArray(raw.notificationIds) ||
+              !raw.notificationIds.includes(id)) continue;
+          raw.notificationIds = raw.notificationIds.filter(target => target !== id);
+          // The config changed, so stale editors must see a revision conflict instead of a 400.
+          this.db.write('UPDATE jobs SET config = ?, revision = revision + 1 WHERE id = ?', JSON.stringify(raw), job.id);
         }
         for (const heartbeat of this.db.rows<{ id: string; notification_policy: string }>(
           'SELECT id, notification_policy FROM heartbeats WHERE notification_policy IS NOT NULL')) {
@@ -341,7 +412,11 @@ export class Scheduler extends DurableObject<Env> {
       });
       return json({ ok: true });
     }
-    if ((id && req.method !== 'PUT') || (!id && req.method !== 'POST')) notFound();
+    if (!id) {
+      if (req.method !== 'POST') methodNotAllowed('GET, POST');
+    } else if (req.method !== 'PUT') {
+      methodNotAllowed('PUT, DELETE');
+    }
     const input = await body(req);
     const old = id ? this.db.one<{ encrypted: string }>('SELECT encrypted FROM notifications WHERE id = ?', id) ?? notFound() : undefined;
     const current = old ? await decrypt<Notification>(old.encrypted, this.env.CRONCOIL_ENCRYPTION_KEY) : undefined;
@@ -383,6 +458,7 @@ export class Scheduler extends DurableObject<Env> {
     try { return await this.route(req); }
     catch (error) {
       this.db.invalidateCleanup();
+      if (error instanceof MethodError) return json({ code: error.code, message: error.message }, 405, { Allow: error.allow });
       if (error instanceof ApiError) return json({ code: error.code, message: error.message }, error.status);
       const message = error instanceof Error ? error.message : '';
       if (/quota|exceed|storage limit|database.*full|overloaded/i.test(message)) {
@@ -397,40 +473,46 @@ export class Scheduler extends DurableObject<Env> {
     const now = Date.now();
     const method = req.method;
     const statusRoute = /^\/status\/([^/]+)$/.exec(url.pathname);
-    if (statusRoute && publicSlug.test(statusRoute[1]) && (method === 'GET' || method === 'HEAD')) {
+    if (statusRoute && publicSlug.test(statusRoute[1])) {
+      if (method !== 'GET' && method !== 'HEAD') methodNotAllowed('GET, HEAD');
       if (method === 'HEAD') {
+        // Cheap existence check only; never render the public view for HEAD.
         if (!this.statusPages.isPublished(statusRoute[1])) notFound();
-        return new Response(null);
+        return empty(200, { 'x-croncoil-status-cache': 'ready' });
       }
       const slug = statusRoute[1];
       const page = this.statusPages.publicView(slug, now) ?? notFound();
       return json(page, 200, { 'x-croncoil-status-cache': 'ready' });
     }
     const pingRoute = /^\/api\/v1\/heartbeat\/([^/]+)(?:\/(start|success|fail))?$/.exec(url.pathname);
-    if (pingRoute && objectId.test(pingRoute[1]) && method === 'POST') {
+    if (pingRoute && objectId.test(pingRoute[1])) {
+      if (method !== 'POST') methodNotAllowed('POST');
+      // cf-connecting-ip is trusted only at the Cloudflare edge; the entrypoint copies it into x-croncoil-client.
       const slot = await this.monitoring.guard(
         req.headers.get('x-croncoil-client') ?? req.headers.get('cf-connecting-ip'), now);
       const digest = await this.monitoring.pingDigest(req);
-      let reportStatus = (pingRoute[2] ?? url.searchParams.get('status') ?? 'success') as 'start' | 'success' | 'fail';
+      let reportStatus = pingRoute[2] ?? url.searchParams.get('status') ?? 'success';
       let reportMessage: string | undefined;
       if (!pingRoute[2] && req.headers.get('content-type')?.split(';', 1)[0] === 'application/json') {
         const parsed = await body(req, 2048);
-        if (parsed.status === 'start' || parsed.status === 'success' || parsed.status === 'fail') reportStatus = parsed.status;
+        if ('status' in parsed) reportStatus = String(parsed.status);
         if (typeof parsed.message === 'string') reportMessage = parsed.message;
-      } else if (!['start', 'success', 'fail'].includes(reportStatus)) {
-        invalid('Invalid heartbeat status');
       }
       // Invalid or unknown credentials keep their rate-limit reservation; valid ignored pings release it.
-      const accepted = this.monitoring.canPing(pingRoute[1], digest, Date.now(), reportStatus);
+      const accepted = this.monitoring.canPing(pingRoute[1], digest, Date.now(), reportStatus as 'start' | 'success' | 'fail');
       this.monitoring.release(slot);
+      // Validate after merging path, query and JSON body: an invalid status must never reach the success path.
+      if (!['start', 'success', 'fail'].includes(reportStatus)) invalid('Invalid heartbeat status');
+      const status = reportStatus as 'start' | 'success' | 'fail';
       if (accepted) {
         await this.queue.change(() => this.monitoring.ping(pingRoute[1], digest, Date.now(),
-          { status: reportStatus, message: reportMessage }));
+          { status, message: reportMessage }));
       }
       return new Response(null, { status: 204, headers: { 'cache-control': 'no-store' } });
     }
     const triggerRoute = /^\/api\/v1\/trigger\/([^/]+)$/.exec(url.pathname);
-    if (triggerRoute && objectId.test(triggerRoute[1]) && method === 'POST') {
+    if (triggerRoute && objectId.test(triggerRoute[1])) {
+      if (method !== 'POST') methodNotAllowed('POST');
       const bearer = req.headers.get('authorization')?.match(/^Bearer ([\w-]+)$/i)?.[1]
         ?? req.headers.get('x-croncoil-trigger')
         ?? url.searchParams.get('token');
@@ -453,14 +535,24 @@ export class Scheduler extends DurableObject<Env> {
     const [resource, id, action] = route;
     const mutation = !['GET', 'HEAD'].includes(method);
     if (mutation) sameOrigin(req);
-    if (resource === 'login' && !id && method === 'POST') {
+    if (resource === 'login' && !id) {
+      if (method !== 'POST') methodNotAllowed('POST');
       const result = await this.auth.login(await body(req, 1024), req.headers.get('x-croncoil-client'));
       return json({ csrf: result.csrf, expires: result.expires }, 200, { 'set-cookie': result.cookie });
     }
     const session = await this.auth.session(req, mutation);
     if (route.length > 3) notFound();
-    if (resource === 'readiness' && !id && method === 'GET') return json(await this.readinessReport(now));
-    if (resource === 'usage' && !id && method === 'GET') {
+    // HEAD is answered only from cheap existence/metadata checks. Documented HEAD routes:
+    // /status/:slug, /api/v1/session, /api/v1/jobs, /api/v1/jobs/:id,
+    // /api/v1/heartbeats, /api/v1/heartbeats/:id, /api/v1/settings and /api/v1/notifications/targets.
+    // Any other known API route returns 405 for HEAD instead of running its GET computation.
+    if (method === 'HEAD') return this.head(resource, id, action);
+    if (resource === 'readiness' && !id) {
+      if (method !== 'GET') methodNotAllowed('GET');
+      return json(await this.readinessReport(now));
+    }
+    if (resource === 'usage' && !id) {
+      if (method !== 'GET') methodNotAllowed('GET');
       const jobId = url.searchParams.get('job');
       const settings = this.db.settings();
       if (jobId) {
@@ -469,7 +561,8 @@ export class Scheduler extends DurableObject<Env> {
       }
       return json(this.db.schedulerUsage(now, settings, this.queue.summary(now).budget));
     }
-    if (resource === 'export' && !id && method === 'GET') {
+    if (resource === 'export' && !id) {
+      if (method !== 'GET') methodNotAllowed('GET');
       const settings = this.db.settings();
       const jobs = this.db.rows<JobRow>('SELECT * FROM jobs WHERE deleted = 0 ORDER BY name').map(row => {
         const config = this.db.config(row);
@@ -493,7 +586,8 @@ export class Scheduler extends DurableObject<Env> {
         heartbeats,
       });
     }
-    if (resource === 'import' && !id && method === 'POST') {
+    if (resource === 'import' && !id) {
+      if (method !== 'POST') methodNotAllowed('POST');
       const input = await body(req, 512 * 1024);
       const rawJobs = Array.isArray(input.jobs) ? input.jobs : [];
       const rawHeartbeats = Array.isArray(input.heartbeats) ? input.heartbeats : [];
@@ -506,11 +600,15 @@ export class Scheduler extends DurableObject<Env> {
       for (const item of rawJobs) {
         try {
           const entry = object(item);
-          const payload = entry.request && typeof entry.request === 'object' ? entry : {
-            ...entry,
-            request: { method: typeof entry.method === 'string' ? entry.method : 'GET', url: typeof entry.url === 'string' ? entry.url : '' },
-          };
-          await this.save({ ...payload, enabled: false }, url.hostname, now);
+          // A template without a request object cannot be restored faithfully: refuse it
+          // instead of pointing the job at the origin root with default request settings.
+          if (!entry.request || typeof entry.request !== 'object' || Array.isArray(entry.request)) {
+            const name = typeof entry.name === 'string' && entry.name ? entry.name.slice(0, 100) : 'unnamed';
+            skippedJobs++;
+            errors.push(`Skipped job "${name}": request configuration is required; reconfigure the endpoint after import`);
+            continue;
+          }
+          await this.save({ ...entry, enabled: false }, url.hostname, now);
           importedJobs++;
         } catch (err) {
           skippedJobs++;
@@ -529,8 +627,12 @@ export class Scheduler extends DurableObject<Env> {
       }
       return json({ importedJobs, skippedJobs, importedHeartbeats, skippedHeartbeats, errors: errors.slice(0, 20) });
     }
-    if (resource === 'monitoring' && !id && method === 'GET') return json(this.monitoring.state(now));
-    if (resource === 'monitoring' && id === 'incidents' && !action && method === 'GET') {
+    if (resource === 'monitoring' && !id && !action) {
+      if (method !== 'GET') methodNotAllowed('GET');
+      return json(this.monitoring.state(now));
+    }
+    if (resource === 'monitoring' && id === 'incidents' && !action) {
+      if (method !== 'GET') methodNotAllowed('GET');
       const state = url.searchParams.get('state') ?? 'open';
       if (state !== 'open' && state !== 'resolved') invalid('Choose an incident state');
       const rawLimit = url.searchParams.get('limit');
@@ -538,95 +640,128 @@ export class Scheduler extends DurableObject<Env> {
       return json(this.monitoring.incidentPage(url.searchParams.get('cursor') ?? undefined, state, limit, now));
     }
     if (resource === 'status-pages') {
-      if (!id && method === 'GET') return json(this.statusPages.list(now));
-      if (!id && method === 'POST' || id && !action && method === 'PUT') {
-        const input = await body(req);
-        const { pageId, slugs } = this.db.storage.transactionSync(() => this.statusPages.save(input, now, id));
-        return json(this.statusPages.detail(pageId, now), id ? 200 : 201, { 'x-croncoil-purge-status': slugs.join(',') });
+      if (!id) {
+        if (method === 'GET') return json(this.statusPages.list(now));
+        if (method === 'POST') {
+          const input = await body(req);
+          const { pageId, slugs } = this.db.storage.transactionSync(() => this.statusPages.save(input, now, undefined));
+          return json(this.statusPages.detail(pageId, now), 201, { 'x-croncoil-purge-status': slugs.join(',') });
+        }
+        methodNotAllowed('GET, POST');
       }
-      if (id && !action && method === 'GET') return json(this.statusPages.detail(id, now));
-      if (id && action === 'incidents' && method === 'GET') {
-        return json(this.statusPages.incidentPage(id, url.searchParams.get('cursor') ?? undefined, 50,
-          url.searchParams.get('archived') === '1'));
+      if (!action) {
+        if (method === 'GET') return json(this.statusPages.detail(id, now));
+        if (method === 'PUT') {
+          const input = await body(req);
+          const { pageId, slugs } = this.db.storage.transactionSync(() => this.statusPages.save(input, now, id));
+          return json(this.statusPages.detail(pageId, now), 200, { 'x-croncoil-purge-status': slugs.join(',') });
+        }
+        if (method === 'DELETE') {
+          const slug = this.db.storage.transactionSync(() => this.statusPages.remove(id));
+          return json({ ok: true }, 200, { 'x-croncoil-purge-status': slug });
+        }
+        methodNotAllowed('GET, PUT, DELETE');
       }
-      if (id && !action && method === 'DELETE') {
-        const slug = this.db.storage.transactionSync(() => this.statusPages.remove(id));
-        return json({ ok: true }, 200, { 'x-croncoil-purge-status': slug });
-      }
-      if (id && action === 'incidents' && (method === 'POST' || method === 'PUT')) {
-        const input = await body(req);
-        const slug = this.db.storage.transactionSync(() => this.statusPages.saveIncident(id, input, now, method === 'PUT'));
-        return json(this.statusPages.detail(id, now), method === 'POST' ? 201 : 200, { 'x-croncoil-purge-status': slug });
+      if (action === 'incidents') {
+        if (method === 'GET') {
+          return json(this.statusPages.incidentPage(id, url.searchParams.get('cursor') ?? undefined, 50,
+            url.searchParams.get('archived') === '1'));
+        }
+        if (method === 'POST' || method === 'PUT') {
+          const input = await body(req);
+          const slug = this.db.storage.transactionSync(() => this.statusPages.saveIncident(id, input, now, method === 'PUT'));
+          return json(this.statusPages.detail(id, now), method === 'POST' ? 201 : 200, { 'x-croncoil-purge-status': slug });
+        }
+        methodNotAllowed('GET, POST, PUT');
       }
       notFound();
     }
     if (resource === 'incidents') {
-      if (!id && method === 'GET') {
+      if (!id) {
+        if (method !== 'GET') methodNotAllowed('GET');
         const state = url.searchParams.get('state') ?? 'open';
         if (state !== 'open' && state !== 'resolved') invalid('Choose an incident state');
         const rawLimit = url.searchParams.get('limit');
         const limit = rawLimit === null ? 50 : integer(Number(rawLimit), 'Limit', 1, 200);
         return json(this.monitoring.incidentPage(url.searchParams.get('cursor') ?? undefined, state, limit, now));
       }
-      if (id && action === 'acknowledge' && method === 'POST') {
+      if (action === 'acknowledge') {
+        if (method !== 'POST') methodNotAllowed('POST');
         return json(this.db.storage.transactionSync(() => this.monitoring.acknowledge(id, now)));
       }
     }
     if (resource === 'maintenance') {
-      if (!id && method === 'POST') {
+      if (!id) {
+        if (method !== 'POST') methodNotAllowed('POST');
         const input = await body(req);
         return json(await this.queue.change(() => this.monitoring.scheduleMaintenance(input, now)), 201);
       }
-      if (id && !action && method === 'DELETE') {
+      if (!action) {
+        if (method !== 'DELETE') methodNotAllowed('DELETE');
         await this.queue.change(() => this.monitoring.cancelMaintenance(id, now));
         return json({ ok: true });
       }
       notFound();
     }
     if (resource === 'heartbeats') {
-      if (!id && method === 'GET') return json(this.monitoring.heartbeats());
-      if (id && !action && method === 'GET') return json(this.monitoring.heartbeatDetails(id));
-      if (id && !action && method === 'PUT') {
-        const input = await body(req);
-        return json(await this.queue.change(() => this.monitoring.editHeartbeat(id, input, now)));
+      if (!id) {
+        if (method === 'GET') return json(this.monitoring.heartbeats());
+        if (method === 'POST') {
+          const input = await body(req);
+          const token = randomToken();
+          const digest = await hash(token);
+          const monitor = await this.queue.change(() => this.monitoring.createHeartbeat(input, digest, Date.now(), url.hostname));
+          return json({ monitor, token }, 201);
+        }
+        methodNotAllowed('GET, POST');
       }
-      if (id && (action === 'pause' || action === 'resume') && method === 'POST') {
+      if (!action) {
+        if (method === 'GET') return json(this.monitoring.heartbeatDetails(id));
+        if (method === 'PUT') {
+          const input = await body(req);
+          return json(await this.queue.change(() => this.monitoring.editHeartbeat(id, input, now)));
+        }
+        if (method === 'DELETE') {
+          return json(await this.queue.change(() => this.monitoring.changeHeartbeat(id, 'delete', null, now)));
+        }
+        methodNotAllowed('GET, PUT, DELETE');
+      }
+      if (action === 'pause' || action === 'resume') {
+        if (method !== 'POST') methodNotAllowed('POST');
         return json(await this.queue.change(() => this.monitoring.pauseHeartbeat(id, action === 'pause', now)));
       }
-      if (!id && method === 'POST') {
-        const input = await body(req);
-        const token = randomToken();
-        const digest = await hash(token);
-        const monitor = await this.queue.change(() => this.monitoring.createHeartbeat(input, digest, Date.now(), url.hostname));
-        return json({ monitor, token }, 201);
-      }
-      if (id && action === 'rotate' && method === 'POST') {
+      if (action === 'rotate') {
+        if (method !== 'POST') methodNotAllowed('POST');
         const token = randomToken();
         const digest = await hash(token);
         await this.queue.change(() => this.monitoring.changeHeartbeat(id, 'rotate', digest, Date.now()));
         return json({ token });
       }
-      if (id && ((!action && method === 'DELETE') || (action === 'revoke' && method === 'POST'))) {
-        return json(await this.queue.change(() => this.monitoring.changeHeartbeat(id, method === 'DELETE' ? 'delete' : 'revoke', null, now)));
+      if (action === 'revoke') {
+        if (method !== 'POST') methodNotAllowed('POST');
+        return json(await this.queue.change(() => this.monitoring.changeHeartbeat(id, 'revoke', null, now)));
       }
       notFound();
     }
-    if (resource === 'session' && !id && method === 'GET') {
-      await this.queue.change(() => this.db.cleanup(now, this.db.settings().retention));
-      return json({ csrf: session.csrf, expires: session.expires });
+    if (resource === 'session' && !id) {
+      if (method === 'GET') {
+        await this.queue.change(() => this.db.cleanup(now, this.db.settings().retention));
+        return json({ csrf: session.csrf, expires: session.expires });
+      }
+      if (method === 'DELETE') {
+        this.db.write('DELETE FROM sessions WHERE digest = ?', session.digest);
+        return json({ ok: true }, 200, { 'set-cookie': cookie('', 0) });
+      }
+      // HEAD is served by the cheap metadata path above.
+      methodNotAllowed('GET, HEAD, DELETE');
     }
-    if (resource === 'session' && !id && method === 'HEAD') {
-      return new Response(null, { status: 204, headers: { 'cache-control': 'no-store' } });
-    }
-    if (resource === 'session' && !id && method === 'DELETE') {
-      this.db.write('DELETE FROM sessions WHERE digest = ?', session.digest);
-      return json({ ok: true }, 200, { 'set-cookie': cookie('', 0) });
-    }
-    if (resource === 'sessions' && !id && method === 'DELETE') {
+    if (resource === 'sessions' && !id) {
+      if (method !== 'DELETE') methodNotAllowed('DELETE');
       this.db.write('DELETE FROM sessions');
       return json({ ok: true }, 200, { 'set-cookie': cookie('', 0) });
     }
-    if (resource === 'preview' && !id && method === 'POST') {
+    if (resource === 'preview' && !id) {
+      if (method !== 'POST') methodNotAllowed('POST');
       const input = await body(req);
       const job = typeof input.job === 'string' ? this.db.job(input.job) : undefined;
       const previous = job ? this.db.config(job).schedule : undefined;
@@ -637,7 +772,8 @@ export class Scheduler extends DurableObject<Env> {
       }
       return json(schedule.kind.type === 'interval' ? { ...info, anchor: schedule.kind.anchor } : info);
     }
-    if (resource === 'settings' && id === 'approved-hosts' && !action && method === 'POST') {
+    if (resource === 'settings' && id === 'approved-hosts' && !action) {
+      if (method !== 'POST') methodNotAllowed('POST');
       const host = readHostname((await body(req, 1024)).host);
       if (host === url.hostname) invalid('Choose a destination outside this CronCoil installation');
       const settings = this.db.storage.transactionSync(() => {
@@ -667,7 +803,11 @@ export class Scheduler extends DurableObject<Env> {
           const retentionChanged = previous.retention !== settings.retention;
           if (retentionChanged) this.db.set('cleanupAt', 0);
           this.db.set('preferences', settings);
-          if (previous.minInterval !== settings.minInterval) this.queue.reconcileIntervals(Date.now());
+          if (previous.minInterval !== settings.minInterval) {
+            this.queue.reconcileIntervals(Date.now());
+            // Health/history projections embed the minimum interval, so cached public pages are stale.
+            this.statusPages.invalidateHistory();
+          }
           this.db.cleanup(now, settings.retention);
           return { settings, retentionChanged };
         });
@@ -678,13 +818,16 @@ export class Scheduler extends DurableObject<Env> {
         }
         return json(settings);
       }
+      methodNotAllowed('GET, PUT');
     }
-    if (resource === 'logs' && !id && method === 'GET') {
+    if (resource === 'logs' && !id) {
+      if (method !== 'GET') methodNotAllowed('GET');
       const retention = this.db.settings().retention;
       this.db.storage.transactionSync(() => this.db.cleanup(now, retention, 'logs'));
       return json(this.db.logs(url.searchParams, now, retention));
     }
-    if (resource === 'analytics' && !id && method === 'GET') {
+    if (resource === 'analytics' && !id) {
+      if (method !== 'GET') methodNotAllowed('GET');
       const job = url.searchParams.get('job') || undefined;
       const range = url.searchParams.get('range');
       const activityOnly = url.searchParams.get('activity') === '1';
@@ -709,22 +852,26 @@ export class Scheduler extends DurableObject<Env> {
       return json({ ...this.db.analytics(now, job, retention), ...(job ? {} : { queue: this.queue.summary(now) }) });
     }
     if (resource === 'notifications') {
-      if (id === 'targets' && !action && method === 'GET') {
+      if (id === 'targets' && !action) {
+        if (method !== 'GET') methodNotAllowed('GET');
         return json({
           defaults: this.db.notificationDefaults(),
           targets: this.db.rows('SELECT id, name, type, topic_id AS topicId FROM notifications ORDER BY name'),
         });
       }
-      if (id === 'deliveries' && !action && method === 'GET') {
+      if (id === 'deliveries' && !action) {
+        if (method !== 'GET') methodNotAllowed('GET');
         const rawLimit = url.searchParams.get('limit');
         const limit = rawLimit === null ? 25 : integer(Number(rawLimit), 'Limit', 1, 100);
         return json(this.db.notificationDeliveries(now, this.db.settings().retention,
           url.searchParams.get('cursor') ?? undefined, limit));
       }
       if (!action) return this.notifications(req, id, now, url.hostname);
-      if (id && action === 'test' && method === 'POST') {
+      if (id && action === 'test') {
+        if (method !== 'POST') methodNotAllowed('POST');
         const target = this.db.one<{ encrypted: string }>('SELECT encrypted FROM notifications WHERE id = ?', id) ?? notFound();
         const config = await decrypt<Notification>(target.encrypted, this.env.CRONCOIL_ENCRYPTION_KEY);
+        this.testRequestBudget(now);
         const result = await notify(config, 'CronCoil test notification', this.db.settings().allowlist, url.hostname, {
           event: 'test', eventId: null, subject: id, subjectType: 'test', subjectName: config.name, timestamp: now,
         });
@@ -734,12 +881,16 @@ export class Scheduler extends DurableObject<Env> {
       notFound();
     }
     if (resource !== 'jobs') notFound();
-    if (!id && method === 'GET') {
-      const { minInterval } = this.db.settings();
-      return json(this.db.rows<JobRow>('SELECT * FROM jobs WHERE deleted = 0 ORDER BY name').map(row => this.view(row, now, minInterval)));
+    if (!id) {
+      if (method === 'GET') {
+        const { minInterval } = this.db.settings();
+        return json(this.db.rows<JobRow>('SELECT * FROM jobs WHERE deleted = 0 ORDER BY name').map(row => this.view(row, now, minInterval)));
+      }
+      if (method === 'POST') return json(await this.save(await body(req), url.hostname, now), 201);
+      methodNotAllowed('GET, POST, HEAD');
     }
-    if (!id && method === 'POST') return json(await this.save(await body(req), url.hostname, now), 201);
-    if (id === 'bulk' && !action && method === 'POST') {
+    if (id === 'bulk' && !action) {
+      if (method !== 'POST') methodNotAllowed('POST');
       const input = await body(req);
       const bulkAction = string(input.action, 'Action', 20, 1);
       if (!['pause', 'resume', 'delete', 'run'].includes(bulkAction)) invalid('Choose pause, resume, delete, or run');
@@ -771,7 +922,8 @@ export class Scheduler extends DurableObject<Env> {
       }
       return json({ updated, skipped, errors });
     }
-    if ((id === 'test' && !action || id && action === 'test') && method === 'POST') {
+    if ((id === 'test' && !action) || action === 'test') {
+      if (method !== 'POST') methodNotAllowed('POST');
       const input = await body(req);
       const targetJob = id !== 'test' ? this.required(id) : undefined;
       const saved = targetJob ? await this.savedRequest(targetJob.id) : undefined;
@@ -786,6 +938,7 @@ export class Scheduler extends DurableObject<Env> {
         try { destination(this.env.CRONCOIL_PROXY_RELAY_URL!, settings.allowlist, url.hostname); }
         catch { invalid('Approve the HTTP proxy relay HTTPS hostname in Settings'); }
       }
+      this.testRequestBudget(now);
       const started = Date.now();
       const endpoint = this.env.CRONCOIL_PROXY_RELAY_URL;
       const token = this.env.CRONCOIL_PROXY_RELAY_TOKEN;
@@ -800,8 +953,8 @@ export class Scheduler extends DurableObject<Env> {
         preview: result.preview,
       });
     }
-    if (!id) notFound();
-    if (action === 'runs' && method === 'GET') {
+    if (action === 'runs') {
+      if (method !== 'GET') methodNotAllowed('GET');
       // Authorized retained-history lookup also covers soft-deleted jobs until retention removes their runs (D04).
       if (!this.db.anyJob(id)) notFound();
       const since = now - this.db.settings().retention * DAY;
@@ -812,15 +965,23 @@ export class Scheduler extends DurableObject<Env> {
       if (url.searchParams.get('timings') === '1') return json(this.db.timings(id, since));
       return json(this.db.runHistory(id, since, url.searchParams));
     }
-    if (!action && method === 'GET') return json(await this.detail(id, now));
-    if (!action && method === 'PUT') return json(await this.save(await body(req), url.hostname, now, this.required(id)));
-    if (!action && method === 'DELETE') return this.jobAction(id, 'delete', now);
-    if (method === 'POST' && action === 'ready-text') {
+    if (!action) {
+      if (method === 'GET') return json(await this.detail(id, now));
+      if (method === 'PUT') return json(await this.save(await body(req), url.hostname, now, this.required(id)));
+      if (method === 'DELETE') return this.jobAction(id, 'delete', now);
+      methodNotAllowed('GET, PUT, DELETE, HEAD');
+    }
+    if (action === 'ready-text') {
+      if (method !== 'POST') methodNotAllowed('POST');
       const readyText = (await this.savedRequest(id)).wake?.readyText ?? notFound();
       return json({ readyText });
     }
-    if (method === 'POST' && action && ['pause', 'resume', 'duplicate'].includes(action)) return this.jobAction(id, action, now);
-    if (action === 'trigger-token' && (method === 'POST' || method === 'DELETE')) {
+    if (['pause', 'resume', 'duplicate'].includes(action)) {
+      if (method !== 'POST') methodNotAllowed('POST');
+      return this.jobAction(id, action, now);
+    }
+    if (action === 'trigger-token') {
+      if (method !== 'POST' && method !== 'DELETE') methodNotAllowed('POST, DELETE');
       this.required(id);
       if (method === 'DELETE') {
         await this.queue.change(() => {
@@ -835,7 +996,8 @@ export class Scheduler extends DurableObject<Env> {
       });
       return json({ token, url: url.origin + '/api/v1/trigger/' + id });
     }
-    if (method === 'POST' && action === 'run') {
+    if (action === 'run') {
+      if (method !== 'POST') methodNotAllowed('POST');
       const run = await this.queue.change(() => {
         const job = this.required(id);
         if (this.db.one('SELECT 1 FROM runs WHERE job_id = ? AND finished IS NULL', id)) conflict('A run is already outstanding');
@@ -845,5 +1007,53 @@ export class Scheduler extends DurableObject<Env> {
       return json({ id: run, queue: this.queue.status(this.required(id), Date.now()) }, 202);
     }
     notFound();
+  }
+  /** HEAD answers only cheap existence/metadata checks; never run the GET computation for HEAD. */
+  private head(resource: string | undefined, id: string | undefined, action: string | undefined): Response {
+    if (resource === 'session' && !id && !action) return empty();
+    if (resource === 'jobs' && !id && !action) return empty();
+    if (resource === 'jobs' && id && !action) {
+      if (id === 'bulk' || id === 'test') methodNotAllowed('POST');
+      this.required(id);
+      return empty();
+    }
+    if (resource === 'heartbeats' && !id && !action) return empty();
+    if (resource === 'heartbeats' && id && !action) {
+      if (!this.db.one('SELECT 1 FROM heartbeats WHERE id = ?', id)) notFound();
+      return empty();
+    }
+    if (resource === 'settings' && !id && !action) return empty();
+    if (resource === 'notifications' && id === 'targets' && !action) return empty();
+    if (resource && ['readiness', 'usage', 'export', 'import', 'monitoring', 'incidents', 'status-pages', 'maintenance',
+      'heartbeats', 'session', 'sessions', 'preview', 'settings', 'logs', 'analytics', 'notifications', 'jobs'].includes(resource)) {
+      methodNotAllowed(this.allowed(resource, id, action));
+    }
+    notFound();
+  }
+  private allowed(resource: string, id?: string, action?: string): string {
+    if (resource === 'jobs') {
+      if (!id) return 'GET, POST, HEAD';
+      if (id === 'bulk' || id === 'test') return 'POST';
+      if (!action) return 'GET, PUT, DELETE, HEAD';
+      if (action === 'runs') return 'GET';
+      if (action === 'trigger-token') return 'POST, DELETE';
+      if (['ready-text', 'pause', 'resume', 'duplicate', 'run', 'test'].includes(action)) return 'POST';
+      return 'GET';
+    }
+    if (resource === 'heartbeats') return !id ? 'GET, POST, HEAD' : !action ? 'GET, PUT, DELETE, HEAD' : 'POST';
+    if (resource === 'notifications') {
+      return id === 'defaults' ? 'PUT' : id === 'targets' ? 'GET, HEAD' : id === 'deliveries' ? 'GET'
+        : id ? 'PUT, DELETE' : 'GET, POST';
+    }
+    if (resource === 'settings') return id === 'approved-hosts' ? 'POST' : 'GET, PUT, HEAD';
+    if (resource === 'session') return 'GET, HEAD, DELETE';
+    if (resource === 'sessions') return 'DELETE';
+    if (resource === 'status-pages') {
+      return id && action === 'incidents' ? 'GET, POST, PUT' : id ? 'GET, PUT, DELETE' : 'GET, POST';
+    }
+    if (resource === 'maintenance') return id ? 'DELETE' : 'POST';
+    if (resource === 'incidents') return id ? 'POST' : 'GET';
+    if (resource === 'import' || resource === 'preview') return 'POST';
+    return 'GET';
   }
 }

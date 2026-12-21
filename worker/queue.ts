@@ -1,6 +1,7 @@
-import type { Notification, QueueBudget, QueueStatus, QueueSummary, RequestConfig, Settings } from '../src/model';
+import { effectiveRetryWrites, writeRequestMethod, type Notification, type QueueBudget, type QueueStatus,
+  type QueueSummary, type RequestConfig, type Settings } from '../src/model';
 import { decrypt } from './crypto';
-import { backoff, nextSchedule, scheduleInfo } from './engine';
+import { nextSchedule, retryDelay, scheduleInfo } from './engine';
 import type { Env } from './env';
 import { executeHttp, failed, notify, type Result } from './http';
 import { Monitoring } from './monitoring';
@@ -20,7 +21,8 @@ const expiringRuns = `FROM pending p CROSS JOIN runs r ON r.id = p.run_id CROSS 
   WHERE p.lease IS NULL AND r.source = 'scheduled' AND j.deleted = 0 AND r.revision = j.execution_revision`;
 const scheduleEnd = "json_extract(j.config, '$.schedule.end')";
 
-type QueuedDelivery = DeliveryRow & { subject?: string | null; subject_name?: string | null; run_state?: string | null; event?: string };
+type QueuedDelivery = DeliveryRow & { subject?: string | null; subject_name?: string | null; run_state?: string | null;
+  run_revision?: number | null; event?: string };
 type Work = { type: 'run'; run: RunRow; lease: string; payload: string; started: number; recorded: boolean; own: string }
   | { type: 'notification'; delivery: QueuedDelivery; lease: string; payload: string; own: string };
 
@@ -203,7 +205,7 @@ export class Queue {
       const lease = crypto.randomUUID();
       if (item.kind === 'notification') {
         const delivery = this.db.one<QueuedDelivery & { subject: string | null; event: string }>(
-          'SELECT d.*, r.job_id AS subject, r.job_name AS subject_name, r.state AS run_state FROM deliveries d LEFT JOIN runs r ON r.id = d.run_id WHERE d.id = ?', item.id)!;
+          'SELECT d.*, r.job_id AS subject, r.job_name AS subject_name, r.state AS run_state, r.revision AS run_revision FROM deliveries d LEFT JOIN runs r ON r.id = d.run_id WHERE d.id = ?', item.id)!;
         const suppressed = (reason: string) => {
           this.db.write('UPDATE deliveries SET finished = ?, error = ? WHERE id = ?', now, reason, item.id);
           this.db.invalidateCleanup(now);
@@ -237,6 +239,16 @@ export class Queue {
         if (delivery.target_revision != null && delivery.target_revision !== target.revision) {
           suppressed('Notification destination changed');
           continue;
+        }
+        // An alert from an old execution generation is stale: the run that produced it no longer
+        // describes the current job configuration, so it must not reach the new destination (M5).
+        if (delivery.subject && delivery.run_revision != null) {
+          const generation = this.db.one<{ execution_revision: number }>(
+            'SELECT execution_revision FROM jobs WHERE id = ? AND deleted = 0', delivery.subject);
+          if (generation && generation.execution_revision !== delivery.run_revision) {
+            suppressed('Alert superseded by a new job configuration');
+            continue;
+          }
         }
         if (delivery.subject && (maintenance ??= this.monitoring.activeMaintenanceSubjects(now)).has(delivery.subject)) {
           // Preserve failed alerts suppressed by a window so maintenance end can reassess them,
@@ -286,6 +298,17 @@ export class Queue {
     return work;
   }
   private finishExpired(run: RunRow, now: number) {
+    const job = this.db.job(run.job_id);
+    // A scheduled one-time occurrence that expired before any dispatch mirrors stageDue's missed
+    // bookkeeping instead of leaving the job enabled with no outcome (L4).
+    if (job && run.source === 'scheduled' && run.attempt === 1 && this.db.config(job).schedule.kind.type === 'once') {
+      this.db.write('DELETE FROM pending WHERE run_id = ?', run.id);
+      this.db.write(`UPDATE runs SET state = 'cancelled', finished = ?, reason = 'Missed while the scheduler was inactive',
+        attempts = 0 WHERE id = ?`, now, run.id);
+      this.db.write('UPDATE jobs SET next = NULL, completed = 1 WHERE id = ?', job.id);
+      this.db.invalidateCleanup(now);
+      return;
+    }
     const last = this.db.one<{ outcome: 'failure' | 'interrupted'; status: number | null }>(
       "SELECT outcome, status FROM attempts WHERE run_id = ? AND outcome IN ('failure', 'interrupted') ORDER BY attempt DESC LIMIT 1", run.id);
     this.finishRun(run, last ? { ...failed('Retry window expired', false, last.outcome), status: last.status }
@@ -295,27 +318,30 @@ export class Queue {
     this.db.write(`UPDATE runs SET readiness = 'not_ready' WHERE id = ? AND EXISTS (
       SELECT 1 FROM attempts WHERE run_id = ? AND readiness = 'not_ready')`, run.id, run.id);
   }
-  private finishRun(run: RunRow, result: Result, now: number, config?: RequestConfig, responseMs: number | null = null) {
+  private finishRun(run: RunRow, result: Result, now: number, config?: RequestConfig, responseMs: number | null = null,
+    dispatched = Math.max(0, run.attempt - 1)) {
     const job = this.db.job(run.job_id);
     const current = job && job.execution_revision === run.revision;
     const jobConfig = job && this.db.config(job);
-    if (current && jobConfig && config && result.retryable && run.attempt <= config.retries) {
-      const due = now + backoff(config.delay, run.attempt, config.exponential);
+    // A retry needs the same consent as a live request: a stable idempotency key is not consent
+    // because receivers may ignore it (H1).
+    const mayRetry = result.retryable && !!config &&
+      (!writeRequestMethod(config.method) || effectiveRetryWrites(config));
+    if (current && jobConfig && config && mayRetry && run.attempt <= config.retries) {
+      const due = now + retryDelay(config.delay, run.attempt, config.exponential, result.retryAfter ?? null);
       if (run.source === 'manual' || jobConfig.schedule.end == null || due < jobConfig.schedule.end) {
         this.db.write('UPDATE pending SET due = ?, attempt = attempt + 1, lease = NULL, lease_until = NULL WHERE run_id = ?', due, run.id);
         return true;
       }
     }
     this.db.write('DELETE FROM pending WHERE run_id = ?', run.id);
-    this.db.write('UPDATE runs SET state = ?, finished = ?, response_ms = ?, attempts = ? WHERE id = ?',
-      result.outcome, now, responseMs, run.attempt, run.id);
+    const superseded = job !== undefined && job.execution_revision !== run.revision;
+    this.db.write(`UPDATE runs SET state = ?, finished = ?, response_ms = ?, attempts = ?,
+      reason = CASE WHEN ? = 1 THEN 'Superseded by a new job configuration' ELSE reason END WHERE id = ?`,
+      result.outcome, now, responseMs, dispatched, Number(superseded), run.id);
     // Ending a run can make its earlier attempts eligible for retention.
     this.db.invalidateCleanup(run.attempt > 1 ? run.scheduled : now);
     if (!current || !jobConfig || result.outcome === 'cancelled') return false;
-    const succeeded = result.outcome === 'success';
-    const failures = succeeded ? 0 : job.failures + 1;
-    // Reset a stale success streak left by rollback when the previous finalized run was not a success.
-    const successes = succeeded ? (job.last === 'success' ? job.successes ?? 0 : 0) + 1 : 0;
     const once = jobConfig.schedule.kind.type === 'once';
     const complete = Number(run.source === 'scheduled' && once);
     let next = job.next;
@@ -326,6 +352,16 @@ export class Queue {
           ? nextSchedule(jobConfig.schedule, now) : null;
       }
     }
+    if (result.outcome === 'interrupted') {
+      // Delivery is unknown, not a confirmed endpoint failure: no failure streak, incident or alert (R11).
+      this.db.write('UPDATE jobs SET next = ?, last = ?, completed = MAX(completed, ?) WHERE id = ?',
+        next, 'interrupted', complete, job.id);
+      return false;
+    }
+    const succeeded = result.outcome === 'success';
+    const failures = succeeded ? 0 : job.failures + 1;
+    // Reset a stale success streak left by rollback when the previous finalized run was not a success.
+    const successes = succeeded ? (job.last === 'success' ? job.successes ?? 0 : 0) + 1 : 0;
     const clearPending = succeeded ? 1 : 0;
     if (next !== job.next) {
       this.db.write(`UPDATE jobs SET next = ?, failures = ?, successes = ?, last = ?, completed = MAX(completed, ?),
@@ -349,7 +385,7 @@ export class Queue {
     const events: ('failure' | 'repeated' | 'recovery')[] = [];
     if (!notifyOff) {
       if (failures) events.push('failure');
-      if (failures && failures === policy.threshold) events.push('repeated');
+      if (failures && failures >= policy.threshold) events.push('repeated');
       if (recovering) events.push('recovery');
     }
     const transitionEvent = failures ? 'failure' : recovering ? 'recovery' : null;
@@ -380,7 +416,8 @@ export class Queue {
       'SELECT started FROM attempts WHERE run_id = ? AND attempt = ?', run.id, run.attempt);
     const saved = claimed?.recorded ?? !!stored;
     const started = claimed?.started ?? stored?.started ?? pending.lease_until - LEASE_MS;
-    const retrying = this.finishRun(run, result, now, config, result.status === null ? null : Math.max(0, now - started));
+    const retrying = this.finishRun(run, result, now, config,
+      result.status === null ? null : Math.max(0, now - started), run.attempt);
     const readiness = !config?.wake ? null : result.outcome === 'success' ? 'ready' : retrying ? 'retrying' : 'not_ready';
     if (!retrying && readiness) this.db.write('UPDATE runs SET readiness = ? WHERE id = ?', readiness, run.id);
     if (this.db.settings().saveWriteMode && (result.outcome === 'success' || result.outcome === 'cancelled')) {
@@ -488,6 +525,10 @@ export class Queue {
             : changed);
         } finally { clearTimeout(timer); }
       }
+    } catch (error) {
+      // A failed claim transaction must not leave in-flight executions unsupervised (R2).
+      await Promise.allSettled(active);
+      throw error;
     } finally { this.wake = undefined; }
     if (failed) throw new Error('Execution finalization failed');
   }

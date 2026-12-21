@@ -3,7 +3,9 @@ import type { PublicStatusView } from './status-pages';
 const escapeText = (value: string) => value.replace(/[&<>"]/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[character]!);
 export function renderStatus(page: PublicStatusView) {
   const text = escapeText;
-  const date = new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeStyle: 'short', timeZone: page.timezone });
+  let date: Intl.DateTimeFormat;
+  try { date = new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeStyle: 'short', timeZone: page.timezone }); }
+  catch { date = new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'UTC' }); }
   const format = (at: number) => text(date.format(at));
   const color = (state: string) => state === 'Operational' ? 'good' : state.includes('Outage') ? 'bad' : state === 'Degraded Performance' ? 'warn' : 'neutral';
   const groups = new Map<string, PublicStatusView['components']>();

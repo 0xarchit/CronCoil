@@ -1,4 +1,6 @@
-import { defaultSettings, emptyNotificationDefaults, methods, type Analytics, type AnalyticsHistory, type Attempt, type Delivery, type DeliveryPage, type HistoryRange, type Job, type JobInput, type JobUsage, type QueueBudget, type RequestConfig, type RunEvidence, type RunHistoryPage, type RunOutcome, type Schedule, type SchedulerUsage, type Settings, type TimingBucket, type TimingSample, type TimingTrend } from '../src/model';
+import { defaultSettings, emptyNotificationDefaults, methods, type Analytics, type AnalyticsHistory, type Attempt, type Delivery, type DeliveryPage, type HistoryRange, type Job, type JobInput, type JobUsage, type NotificationPolicy, type QueueBudget, type RequestConfig, type RunEvidence, type RunHistoryPage, type RunOutcome, type Schedule, type SchedulerUsage, type Settings, type TimingBucket, type TimingSample, type TimingTrend } from '../src/model';
+import { validCronExpression } from './cadence';
+import { MAX_ALLOWLIST_HOSTS, MAX_STATUS_PAGES } from './limits';
 import { meetsMinimumInterval } from './validation';
 
 type Migration = string | ((db: Store) => void);
@@ -172,6 +174,96 @@ function historyWindow(now: number, range: HistoryRange) {
   return { width, buckets, start: (Math.floor(now / width) - buckets + 1) * width };
 }
 
+const MAX_DATE = Date.UTC(2100, 0, 1);
+const UUID_LENGTH = 36;
+// Delivery ids are '<run uuid>:<target uuid>:<event>' (see Monitoring.deliver).
+const DELIVERY_ID_MAX = UUID_LENGTH * 2 + 2 + 'recovery'.length;
+const validTimezones = new Set<string>();
+
+export const QUARANTINE_CRON = '0 0 31 2 *';
+
+/**
+ * Non-runnable sentinel for a job whose persisted configuration cannot be read safely.
+ * The expression has a valid shape but can never match a calendar date, so callers get an
+ * empty occurrence list instead of an exception. Stored rows are never rewritten.
+ */
+export function quarantineSchedule(): Schedule {
+  return { kind: { type: 'cron', expression: QUARANTINE_CRON }, timezone: 'UTC', start: null, end: null };
+}
+
+/** Callers can report a quarantined job explicitly instead of presenting the sentinel as a real schedule. */
+export function isQuarantinedSchedule(schedule: Schedule | null | undefined): boolean {
+  return !!schedule && schedule.kind.type === 'cron' && schedule.kind.expression.trim() === QUARANTINE_CRON;
+}
+
+function boundedInteger(value: unknown, min: number, max: number, fallback: number): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= min && value <= max ? value : fallback;
+}
+
+function usableTimezone(value: unknown): string | null {
+  if (typeof value !== 'string' || !value || value.length > 64) return null;
+  if (validTimezones.has(value)) return value;
+  try {
+    new Intl.DateTimeFormat('en', { timeZone: value });
+    if (validTimezones.size >= 128) validTimezones.clear();
+    validTimezones.add(value);
+    return value;
+  } catch {
+    return null;
+  }
+}
+
+/** Structural validation so a stored schedule can never throw later in scheduleInfo/nextSchedule. */
+function storedSchedule(value: unknown): Schedule | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const input = value as Record<string, unknown>;
+  const kind = input.kind;
+  if (!kind || typeof kind !== 'object' || Array.isArray(kind)) return null;
+  const fields = kind as Record<string, unknown>;
+  const timezone = usableTimezone(input.timezone);
+  if (!timezone) return null;
+  const bound = (item: unknown): number | null | undefined => item == null ? null :
+    typeof item === 'number' && Number.isSafeInteger(item) && item >= 0 && item <= MAX_DATE ? item : undefined;
+  const start = bound(input.start);
+  const end = bound(input.end);
+  if (start === undefined || end === undefined || (start ?? 0) >= (end ?? MAX_DATE)) return null;
+  const schedule: Schedule = { kind: { type: 'once', at: 0 }, timezone, start, end };
+  switch (fields.type) {
+    case 'interval': {
+      const minutes = fields.minutes;
+      const anchor = fields.anchor;
+      if (!Number.isSafeInteger(minutes) || (minutes as number) < 1 || (minutes as number) > 525600) return null;
+      if (!Number.isSafeInteger(anchor) || (anchor as number) < 0 || (anchor as number) >= MAX_DATE) return null;
+      schedule.kind = { type: 'interval', minutes: minutes as number, anchor: anchor as number };
+      break;
+    }
+    case 'random': {
+      const minMinutes = fields.minMinutes;
+      const maxMinutes = fields.maxMinutes;
+      if (!Number.isSafeInteger(minMinutes) || (minMinutes as number) < 1 || (minMinutes as number) > 525600) return null;
+      if (!Number.isSafeInteger(maxMinutes) || (maxMinutes as number) < (minMinutes as number) ||
+        (maxMinutes as number) > 525600) return null;
+      schedule.kind = { type: 'random', minMinutes: minMinutes as number, maxMinutes: maxMinutes as number };
+      break;
+    }
+    case 'cron': {
+      const expression = fields.expression;
+      if (typeof expression !== 'string' || expression.length > 120 || !validCronExpression(expression)) return null;
+      schedule.kind = { type: 'cron', expression: expression.trim() };
+      break;
+    }
+    case 'once': {
+      const at = fields.at;
+      if (!Number.isSafeInteger(at) || (at as number) < 0 || (at as number) >= MAX_DATE) return null;
+      if ((at as number) < (start ?? 0) || (at as number) >= (end ?? MAX_DATE)) return null;
+      schedule.kind = { type: 'once', at: at as number };
+      break;
+    }
+    default: return null;
+  }
+  return schedule;
+}
+
 export class Store {
   private cleanupDeadlines = new Map<'all' | 'logs', { retention: number; deadline: number }>();
   constructor(readonly storage: DurableObjectStorage) {}
@@ -192,7 +284,16 @@ export class Store {
   migrate() {
     return this.storage.transactionSync(() => {
       this.write('CREATE TABLE IF NOT EXISTS migrations (version INTEGER PRIMARY KEY)');
-      const version = this.value('SELECT COALESCE(MAX(version), 0) AS value FROM migrations');
+      const versions = this.rows<{ version: number }>('SELECT version FROM migrations ORDER BY version')
+        .map(row => row.version);
+      const version = versions.at(-1) ?? 0;
+      // A database newer than this Worker is a supported rollback target: keep its applied set untouched.
+      // Anything else must be exactly 1..N. A gap is an incompatible state; guessing which schema a
+      // half-applied history produced and repairing it generically could corrupt owner data.
+      if (!versions.every((applied, index) => applied === index + 1)) {
+        throw new Error(`Incompatible database schema: applied migrations [${versions.join(', ')}] are not ` +
+          'a contiguous 1..N sequence. Restore a backup or upgrade the Worker before starting.');
+      }
       for (let i = version; i < migrations.length; i++) {
         const migration = migrations[i];
         if (typeof migration === 'function') migration(this);
@@ -204,19 +305,51 @@ export class Store {
   }
   get<T>(key: string, fallback: T): T {
     const row = this.one<{ value: string }>('SELECT value FROM settings WHERE key = ?', key);
-    return row ? JSON.parse(row.value) : fallback;
+    if (!row) return fallback;
+    // Persisted JSON can be legacy, truncated or corrupt; callers always provide a safe fallback.
+    try { return JSON.parse(row.value) as T; } catch { return fallback; }
   }
   set(key: string, value: unknown) {
     this.write('INSERT INTO settings VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', key, JSON.stringify(value));
     if (key === 'cleanupAt') this.invalidateCleanup();
   }
   settings(): Settings {
-    const stored = this.get<Partial<Settings>>('preferences', defaultSettings);
-    const revision = typeof stored.revision === 'number' && Number.isSafeInteger(stored.revision) && stored.revision >= 0
-      ? stored.revision : 0;
-    return { ...defaultSettings, ...stored, revision };
+    const raw = this.get<unknown>('preferences', defaultSettings);
+    const stored: Partial<Settings> = raw && typeof raw === 'object' && !Array.isArray(raw)
+      ? raw as Partial<Settings> : {};
+    return {
+      timezone: typeof stored.timezone === 'string' && stored.timezone.length > 0 && stored.timezone.length <= 64
+        ? stored.timezone : defaultSettings.timezone,
+      allowlist: Array.isArray(stored.allowlist)
+        ? [...new Set(stored.allowlist.filter((host): host is string => typeof host === 'string' && host.length > 0))]
+          .slice(0, MAX_ALLOWLIST_HOSTS)
+        : [...defaultSettings.allowlist],
+      retention: boundedInteger(stored.retention, 1, 30, defaultSettings.retention),
+      maxJobs: boundedInteger(stored.maxJobs, 1, 100, defaultSettings.maxJobs),
+      concurrency: boundedInteger(stored.concurrency, 1, 5, defaultSettings.concurrency),
+      dailyAttempts: boundedInteger(stored.dailyAttempts, 1, 5000, defaultSettings.dailyAttempts),
+      minInterval: boundedInteger(stored.minInterval, 1, 1440, defaultSettings.minInterval),
+      saveWriteMode: typeof stored.saveWriteMode === 'boolean' ? stored.saveWriteMode : defaultSettings.saveWriteMode,
+      revision: boundedInteger(stored.revision, 0, Number.MAX_SAFE_INTEGER, 0),
+    };
   }
-  notificationDefaults() { return this.get('notificationDefaults', emptyNotificationDefaults); }
+  notificationDefaults(): NotificationPolicy {
+    const raw = this.get<unknown>('notificationDefaults', emptyNotificationDefaults);
+    const stored: Partial<NotificationPolicy> = raw && typeof raw === 'object' && !Array.isArray(raw)
+      ? raw as Partial<NotificationPolicy> : {};
+    const ids = Array.isArray(stored.notificationIds)
+      ? [...new Set(stored.notificationIds.filter((id): id is string => typeof id === 'string'))].slice(0, 8)
+      : [...emptyNotificationDefaults.notificationIds];
+    const events = Array.isArray(stored.events)
+      ? [...new Set(stored.events.filter((event): event is NotificationPolicy['events'][number] =>
+          event === 'failure' || event === 'repeated' || event === 'recovery'))]
+      : [];
+    return {
+      notificationIds: ids,
+      events: events.length ? events : [...emptyNotificationDefaults.events],
+      threshold: boundedInteger(stored.threshold, 1, 50, emptyNotificationDefaults.threshold),
+    };
+  }
   job(id: string) { return this.one<JobRow>('SELECT * FROM jobs WHERE id = ? AND deleted = 0', id); }
   /** Includes soft-deleted rows so retained run history stays readable until retention removes it (D04). */
   anyJob(id: string) { return this.one<JobRow>('SELECT * FROM jobs WHERE id = ?', id); }
@@ -233,7 +366,10 @@ export class Store {
       job.id, job.execution_revision);
   }
   config(job: Pick<JobRow, 'config'>): Omit<JobInput, 'request'> {
-    const config = JSON.parse(job.config) as Partial<Omit<JobInput, 'request'>>;
+    let parsed: unknown;
+    try { parsed = JSON.parse(job.config); } catch { parsed = null; }
+    const config: Partial<Omit<JobInput, 'request'>> =
+      parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Partial<Omit<JobInput, 'request'>> : {};
     const notificationIds = Array.isArray(config.notificationIds)
       ? config.notificationIds.filter(id => typeof id === 'string') : [];
     const events = Array.isArray(config.events)
@@ -247,18 +383,18 @@ export class Store {
       recoveryThreshold: typeof rawMonitor.recoveryThreshold === 'number' && Number.isSafeInteger(rawMonitor.recoveryThreshold) &&
         rawMonitor.recoveryThreshold >= 1 && rawMonitor.recoveryThreshold <= 50 ? rawMonitor.recoveryThreshold : 1,
     } : undefined;
+    const schedule = storedSchedule(config.schedule);
     return {
       name: typeof config.name === 'string' ? config.name : '',
       description: typeof config.description === 'string' ? config.description : '',
       tags: Array.isArray(config.tags) ? config.tags.filter(tag => typeof tag === 'string') : [],
-      enabled: config.enabled !== false,
-      schedule: config.schedule as Schedule,
+      enabled: schedule !== null && config.enabled !== false,
+      schedule: schedule ?? quarantineSchedule(),
       missed: config.missed === 'latest' ? 'latest' : 'skip',
       ...(monitor ? { monitor } : {}),
       notificationIds: [...new Set(notificationIds)],
       events: [...new Set(events.length ? events : ['failure'])] as ('failure' | 'repeated' | 'recovery')[],
-      threshold: typeof config.threshold === 'number' && Number.isSafeInteger(config.threshold)
-        ? config.threshold : 3,
+      threshold: boundedInteger(config.threshold, 1, 50, 3),
       notificationMode: config.notificationMode === 'default' || config.notificationMode === 'custom' || config.notificationMode === 'off'
         ? config.notificationMode : notificationIds.length ? 'custom' : 'default',
     };
@@ -283,9 +419,16 @@ export class Store {
   cleanupDue(retention: number, scope: 'all' | 'logs' = 'all') {
     const cached = this.cleanupDeadlines.get(scope);
     if (cached?.retention === retention) return cached.deadline;
-    const attempt = this.one<{ finished: number }>(`SELECT a.finished FROM attempts a
-      WHERE a.finished IS NOT NULL AND EXISTS (SELECT 1 FROM runs r WHERE r.id = a.run_id AND r.finished IS NOT NULL)
-      ORDER BY a.finished LIMIT 1`)?.finished;
+    // Orphan attempts (unfinished under a finished run) count at their earliest evidence timestamp so
+    // they cannot pin the deadline at Infinity before cleanup gets a chance to finalize them.
+    const attempt = this.one<{ finished: number }>(`SELECT MIN(at) AS finished FROM (
+      SELECT a.finished AS at FROM attempts a
+        WHERE a.finished IS NOT NULL AND EXISTS (SELECT 1 FROM runs r WHERE r.id = a.run_id AND r.finished IS NOT NULL)
+      UNION ALL
+      SELECT MIN(CASE WHEN r.finished < a.started THEN r.finished ELSE a.started END) AS at
+        FROM attempts a JOIN runs r ON r.id = a.run_id
+        WHERE a.finished IS NULL AND r.finished IS NOT NULL
+    )`)?.finished;
     const delivery = this.one<{ at: number | null }>('SELECT MIN(finished) AS at FROM deliveries')?.at;
     const monitorHistory = scope === 'all' ? this.one<{ at: number | null }>(`SELECT MIN(at) AS at FROM (
       SELECT MIN(resolved) AS at FROM incidents UNION ALL SELECT MIN(ends) FROM maintenance
@@ -302,7 +445,8 @@ export class Store {
     const deleted = this.one(`SELECT 1 FROM jobs j WHERE deleted = 1
       AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.job_id = j.id) LIMIT 1`);
     const deadline = deleted ? 0 : oldest + retention * DAY;
-    const due = Math.max(deadline, this.get('cleanupAt', 0));
+    const configured = this.get<unknown>('cleanupAt', 0);
+    const due = Math.max(deadline, typeof configured === 'number' && Number.isFinite(configured) ? configured : 0);
     this.cleanupDeadlines.set(scope, { retention, deadline: due });
     return due;
   }
@@ -314,6 +458,14 @@ export class Store {
       removed += this.write('DELETE FROM incidents WHERE id IN (SELECT id FROM incidents WHERE resolved <= ? LIMIT 100)', cutoff);
       removed += this.write('DELETE FROM maintenance WHERE id IN (SELECT id FROM maintenance WHERE ends <= ? LIMIT 100)', cutoff);
     }
+    // Finalize orphan attempts as interrupted evidence instead of silently deleting them: an
+    // unfinished attempt under a finished run can never complete and would pin its run forever.
+    this.write(`UPDATE attempts SET
+      finished = MAX((SELECT r.finished FROM runs r WHERE r.id = attempts.run_id), started),
+      outcome = 'interrupted',
+      error = COALESCE(error, 'Interrupted: the run finished before this attempt was finalized')
+      WHERE id IN (SELECT a.id FROM attempts a JOIN runs r ON r.id = a.run_id
+        WHERE a.finished IS NULL AND r.finished IS NOT NULL ORDER BY a.started LIMIT 100)`);
     removed += this.write(`DELETE FROM attempts WHERE id IN (SELECT a.id FROM attempts a
       JOIN runs r ON r.id = a.run_id WHERE a.finished <= ? AND r.finished IS NOT NULL ORDER BY a.finished LIMIT 100)`, cutoff);
     removed += this.write('DELETE FROM deliveries WHERE id IN (SELECT id FROM deliveries WHERE finished <= ? ORDER BY finished LIMIT 100)', cutoff);
@@ -340,6 +492,8 @@ export class Store {
     const outcome = filters.get('outcome');
     const method = filters.get('method');
     const range = filters.get('range');
+    // Search is ASCII-only case-insensitive: SQLite lower() does not fold non-ASCII characters,
+    // so 'éclair' does not match 'ÉCLAIR'. Normalizing at write time would need extra storage.
     const search = (filters.get('q') ?? '').slice(0, 100).toLowerCase();
     const where: string[] = [];
     const values: SqlStorageValue[] = [];
@@ -414,7 +568,7 @@ export class Store {
     const cutoff = now - retention * DAY;
     const [dueText, cursorId] = cursor?.split('.', 2) ?? [];
     const due = dueText !== undefined && dueText !== '' ? Number(dueText) : NaN;
-    const paged = Number.isSafeInteger(due) && !!cursorId && cursorId.length <= 64;
+    const paged = Number.isSafeInteger(due) && !!cursorId && cursorId.length <= DELIVERY_ID_MAX;
     const where = ['(d.finished IS NULL OR d.finished >= ?)'];
     const args: SqlStorageValue[] = [cutoff];
     if (paged) { where.push('(d.due, d.id) < (?, ?)'); args.push(due, cursorId); }
@@ -535,7 +689,7 @@ export class Store {
       heartbeats: this.value('SELECT COUNT(*) AS value FROM heartbeats'),
       maxHeartbeats: 20,
       statusPages: this.value('SELECT COUNT(*) AS value FROM status_pages'),
-      maxStatusPages: 25,
+      maxStatusPages: MAX_STATUS_PAGES,
       retentionDays: settings.retention,
       retainedRuns: this.value('SELECT COUNT(*) AS value FROM runs WHERE finished IS NULL OR finished >= ?', cutoff),
       retainedAttempts: this.value('SELECT COUNT(*) AS value FROM attempts WHERE started >= ?', cutoff),

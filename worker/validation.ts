@@ -1,28 +1,11 @@
 import { acceptsBody, defaultRequest, defaultSettings, effectiveRetryWrites, methods, requestBodyLimit, wakeDefaults, type Assertion, type JobInput, type JobMonitorSettings, type NotificationPolicy, type RequestConfig, type Schedule, type Settings } from '../src/model';
+import { meetsMinimumInterval } from './cadence';
 import { scheduleInfo } from './engine';
 import { headerPolicyError, MAX_CONFIG_HEADERS } from './headers';
 import { destination, hostname } from './outbound';
 
-export function meetsMinimumInterval(schedule: Schedule, minimum: number, now = Date.now()) {
-  const { kind } = schedule;
-  if (kind.type === 'interval') return kind.minutes >= minimum;
-  if (kind.type === 'random') return kind.minMinutes >= minimum;
-  if (kind.type !== 'cron' || minimum <= 1) return true;
-  // Consecutive occurrences are probed in a bounded window; every observed gap must meet the minimum.
-  let cursor = Math.max(now - 1, (schedule.start ?? 0) - 1);
-  let previous: number | null = null;
-  for (let probes = 0; probes < 200; probes++) {
-    let next: number | undefined;
-    try { next = scheduleInfo(schedule, cursor, 1).next[0]; }
-    catch { return false; }
-    if (next === undefined) break;
-    if (previous !== null && next - previous < minimum * MINUTE_MS) return false;
-    previous = next;
-    cursor = next;
-  }
-  return true;
-}
-const MINUTE_MS = 60_000;
+// Cron schedules use nominal local-calendar cadence; interval/random use elapsed time (worker/cadence.ts).
+export { meetsMinimumInterval };
 export class ApiError extends Error {
   constructor(public status: number, public code: string, message: string) { super(message); }
 }
@@ -122,6 +105,8 @@ export function readRequest(input: unknown, current: RequestConfig | undefined, 
     if (!('body' in fields)) value.body = { ...defaultRequest.body };
     if (!('auth' in fields)) value.auth = { ...defaultRequest.auth };
     if (!('assertions' in fields)) value.assertions = [];
+    // Proxy routing belongs to the destination too; an explicitly provided proxy still wins.
+    if (!('proxy' in fields)) value.proxy = null;
   }
   const proxy = value.proxy == null ? null : string(value.proxy, 'Proxy name', 64, 1);
   if (proxy !== null && !/^[a-z0-9][a-z0-9_-]*$/.test(proxy)) invalid('Use lowercase letters, digits, underscores or hyphens for the proxy name');
@@ -175,11 +160,19 @@ export function readRequest(input: unknown, current: RequestConfig | undefined, 
     if (!('value' in rule) || JSON.stringify(rule.value).length > 4096) invalid('Invalid JSON assertion value');
     return { type, pointer, value: rule.value };
   });
+  // Flags are strict on input; carried legacy values are coerced to booleans.
+  const flag = (name: 'follow' | 'exponential' | 'idempotency' | 'preview', label: string) => {
+    if (name in fields) {
+      if (typeof fields[name] !== 'boolean') invalid(label + ' must be true or false');
+      return fields[name] as boolean;
+    }
+    return value[name] === true;
+  };
   return { method, url, headers, query, body, auth, expected, assertions: rules, wake, ...(proxy ? { proxy } : {}),
     timeout: integer(value.timeout, 'Timeout in milliseconds', 100, 30000),
-    follow: value.follow === true, retries: integer(value.retries, 'Retry count', 0, 3),
-    delay: integer(value.delay, 'Retry delay', 1000, 3600000), exponential: value.exponential === true,
-    idempotency: value.idempotency === true, preview: value.preview === true, retryWrites };
+    follow: flag('follow', 'Follow redirects'), retries: integer(value.retries, 'Retry count', 0, 3),
+    delay: integer(value.delay, 'Retry delay', 1000, 3600000), exponential: flag('exponential', 'Exponential retry'),
+    idempotency: flag('idempotency', 'Idempotency key'), preview: flag('preview', 'Preview response'), retryWrites };
 }
 export function readNotificationPolicy(input: Record<string, unknown>): NotificationPolicy {
   return {

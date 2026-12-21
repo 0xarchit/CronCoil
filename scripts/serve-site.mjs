@@ -9,6 +9,14 @@ const vendor = new Map([
   ['/assets/vendor/three.module.min.js', 'three.module.min.js'],
   ['/assets/vendor/three.core.min.js', 'three.core.min.js'],
 ]);
+// CON.html, NUL, COM1.txt ... stay inside the root but open a device on Windows.
+const windowsDeviceName = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+export function hasWindowsDeviceName(path) {
+  return path.split(/[\\/]+/).some(segment => {
+    const base = segment.split('.')[0].replace(/[. ]+$/, '');
+    return windowsDeviceName.test(base);
+  });
+}
 const types = new Map([
   ['.html', 'text/html;charset=utf-8'],
   ['.css', 'text/css;charset=utf-8'],
@@ -29,6 +37,7 @@ export function createSiteServer(directory = source) {
     }
     try {
       const path = decodeURIComponent(new URL(request.url, 'http://localhost').pathname);
+      if (hasWindowsDeviceName(path)) throw new Error('Windows device names are not served.');
       let file = resolve(root, path === '/' ? 'index.html' : '.' + path);
       let allowed = root;
       const dependency = vendor.get(path);

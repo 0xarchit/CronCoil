@@ -103,14 +103,23 @@ export function cloudflare(token, fetcher = fetch) {
       managed: installId.test(uuid ?? '') && stableVersion(release) };
   }
 
+  const workerSubdomain = (id, name) => result(workerPath(id, name) + '/subdomain');
+
   async function dashboard(id, name, creating = false) {
     const subdomain = await result(accountsPath(id) + '/workers/subdomain');
     if (!label.test(subdomain?.subdomain ?? '') || !label.test(name)) throw new Error('Enable a workers.dev account subdomain first');
     if (!creating) {
-      const settings = await result(workerPath(id, name) + '/subdomain');
+      const settings = await workerSubdomain(id, name);
       if (settings?.enabled !== true) throw new Error('This CLI requires an enabled workers.dev URL for the live check');
     }
     return 'https://' + name + '.' + subdomain.subdomain + '.workers.dev';
+  }
+
+  async function previewUrls(id, name) {
+    const settings = await workerSubdomain(id, name);
+    // Wrangler writes previews_enabled: false for preview_urls: false. Only an
+    // explicit false proves they are unavailable; keep the legacy probe otherwise.
+    return settings?.previews_enabled !== false;
   }
 
   async function upAssets(id, name, assets) {
@@ -165,7 +174,7 @@ export function cloudflare(token, fetcher = fetch) {
     });
   }
 
-  return { accounts: () => list('/accounts'), workers, active, dashboard, version, stage, promote };
+  return { accounts: () => list('/accounts'), workers, active, dashboard, previewUrls, version, stage, promote };
 }
 
 function normalizedExports(exports) {

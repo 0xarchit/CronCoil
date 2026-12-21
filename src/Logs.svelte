@@ -132,7 +132,13 @@
       <tbody role="rowgroup">
         {#each data.rows as row (row.id)}
           <tr role="row">
-            <td class="log-identity" role="cell"><button class="row-link log-toggle" aria-expanded={selected === row.id} onclick={() => openAttempt(row.id)}><ChevronDown size={15}/><span>{row.job_name}</span></button>
+            <td class="log-identity" role="cell">
+              <div class="log-identity-head">
+                <button class="log-toggle" type="button" aria-expanded={selected === row.id}
+                  aria-label={(selected === row.id ? 'Hide' : 'Show') + ' attempt details for ' + row.job_name}
+                  onclick={() => openAttempt(row.id)}><ChevronDown size={15}/></button>
+                <a class="row-link" href={'/jobs/' + row.job_id + '/history'} title="Open retained history for this job">{row.job_name}</a>
+              </div>
               <small>{row.method ?? 'Unknown method'} · {row.source} · attempt {row.attempt}</small></td>
             <td class="log-start" role="cell"><span class="mobile-label" aria-hidden="true">Started</span>{when(row.started, timezone)}</td>
             <td class="log-outcome" role="cell">

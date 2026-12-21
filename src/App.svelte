@@ -2,7 +2,7 @@
   import { onMount, tick } from 'svelte';
   import { ArrowRight, ArrowUpRight, CalendarClock, ChevronLeft, ChevronRight, CircleHelp, Copy, Eye, EyeOff, LoaderCircle, PanelLeftClose, PanelLeftOpen, Pause, Pencil, Play, Plus, RefreshCw, Search, Shield, Trash2, Zap } from '@lucide/svelte';
   import { api, ApiFailure, message, onSessionExpired, setCsrf, when } from './client';
-  import { defaultSettings, emptyNotificationDefaults, type Analytics, type Delivery, type DeliveryPage, type Job, type Notification, type NotificationPolicy, type QueueStatus, type Settings } from './model';
+  import { completedWithFailedRun, defaultSettings, emptyNotificationDefaults, type Analytics, type Delivery, type DeliveryPage, type Job, type Notification, type NotificationPolicy, type QueueStatus, type Settings } from './model';
   import HeartbeatMonitors from './HeartbeatMonitors.svelte';
   import StatusPages from './StatusPages.svelte';
   import JobEditor from './JobEditor.svelte';
@@ -49,6 +49,7 @@
   let routeSearch = $state(location.search);
   let authenticated = $state(false);
   let booting = $state(true);
+  let retryBoot = $state(false);
   let loginNotice = $state('');
   let returnRoute: string | undefined;
   let loadingPath = $state<string>();
@@ -70,6 +71,14 @@
   let deliveryNext = $state<string | null>(null);
   let deliveryIssue = $state('');
   let deliveryLoading = $state(false);
+  let deliveryRequest = 0;
+  let deliveryAppended = false;
+  let selectedJobIds = $state<string[]>([]);
+  let bulkBusy = $state(false);
+  let triggerBusy = $state(false);
+  let issuedTrigger = $state<{ jobId: string; token: string; url: string }>();
+  let triggerOverrides = $state<Record<string, { value: boolean; at: number }>>({});
+  let triggerClock = 0;
   let search = $state('');
   let filter = $state('');
   let resultFilter = $state('');
@@ -174,12 +183,21 @@
     deliveryNext = null;
     deliveryIssue = '';
     deliveryLoading = false;
+    deliveryRequest++;
+    deliveryAppended = false;
+    selectedJobIds = [];
+    bulkBusy = false;
+    triggerBusy = false;
+    issuedTrigger = undefined;
+    triggerOverrides = {};
+    triggerClock = 0;
     notificationDefaults = emptyNotificationDefaults;
     loginNotice = reason;
     returnRoute = reason && returnTo && returnTo !== '/login' ? returnTo : undefined;
     changeRoute('/login', true);
   }
   async function start() {
+    retryBoot = false;
     if (route === '/login' && !initialCsrf) { booting = false; return; }
     try {
       setCsrf(initialCsrf ?? (await api<{ csrf: string }>('session')).csrf);
@@ -187,8 +205,14 @@
       void load();
     } catch (error) {
       if (error instanceof ApiFailure && error.status === 401) signOut('Your session expired. Sign in again to continue.', route);
-      else issue = message(error);
+      else { issue = message(error); retryBoot = true; }
     } finally { booting = false; }
+  }
+  function retryBootStart() {
+    if (booting) return;
+    booting = true;
+    issue = '';
+    void start();
   }
   onMount(() => {
     try { if (localStorage.getItem('croncoil-density') === 'compact') density = 'compact'; } catch { /* Browser storage is optional. */ }
@@ -208,6 +232,7 @@
     event.preventDefault();
     if (busy) return;
     busy = true;
+    retryBoot = false;
     issue = '';
     try {
       const session = await api<{ csrf: string }>('login', 'POST', { token: ownerToken });
@@ -232,6 +257,8 @@
     if (!authenticated) return;
     const page = route;
     const cacheKey = page;
+    const triggerSince = triggerClock;
+    const deliveryAtStart = deliveryRequest;
     if (loadingPath === page) return;
     activeLoad?.abort();
     loadingPath = undefined;
@@ -283,19 +310,27 @@
         return;
       }
       if (loadedSettings) { settings = loadedSettings; settingsLoaded = true; }
-      if (list) jobs = list;
+      if (list) {
+        jobs = list.map(job => ({ ...job, hasTriggerToken: triggerState(job, triggerSince) }));
+        const live = new Set(jobs.map(job => job.id));
+        const pruned = selectedJobIds.filter(id => live.has(id));
+        if (pruned.length !== selectedJobIds.length) selectedJobIds = pruned;
+      }
       if (stats) analyticsByPage[page] = stats;
-      if (job) jobDetails[job.id] = job;
+      if (job) jobDetails[job.id] = { ...job, hasTriggerToken: triggerState(job, triggerSince) };
       if (channels) {
         targets = channels.targets;
         notificationDefaults = channels.defaults;
       }
       if (page === '/settings') {
+        // One owner for the delivery list: never replace an appended page from a slower load (L23).
         if (deliveriesResult.state === 'ok') {
-          deliveries = deliveriesResult.value.deliveries;
-          deliveryNext = deliveriesResult.value.next;
-          deliveryIssue = '';
-        } else if (deliveriesResult.state === 'failed') deliveryIssue = deliveriesResult.error;
+          if (deliveryRequest === deliveryAtStart && !deliveryAppended && !deliveryLoading) {
+            deliveries = deliveriesResult.value.deliveries;
+            deliveryNext = deliveriesResult.value.next;
+            deliveryIssue = '';
+          }
+        } else if (deliveriesResult.state === 'failed' && deliveryRequest === deliveryAtStart) deliveryIssue = deliveriesResult.error;
       }
       if (!(cacheKey in loadedAt)) issue = '';
       loadedAt[cacheKey] = Date.now();
@@ -310,15 +345,17 @@
     }
   }
   async function fetchDeliveries(cursor?: string) {
-    if (deliveryLoading) return;
+    const request = ++deliveryRequest;
     deliveryLoading = true;
     deliveryIssue = '';
     try {
       const page = await api<DeliveryPage>('notifications/deliveries?limit=15' + (cursor ? '&cursor=' + encodeURIComponent(cursor) : ''));
+      if (request !== deliveryRequest) return;
       deliveries = cursor ? [...deliveries, ...page.deliveries] : page.deliveries;
       deliveryNext = page.next;
-    } catch (error) { deliveryIssue = message(error); }
-    finally { deliveryLoading = false; }
+      deliveryAppended = !!cursor;
+    } catch (error) { if (request === deliveryRequest) deliveryIssue = message(error); }
+    finally { if (request === deliveryRequest) deliveryLoading = false; }
   }
   function refreshDeliveries() { void fetchDeliveries(); }
   function loadMoreDeliveries() { if (deliveryNext) void fetchDeliveries(deliveryNext); }
@@ -337,9 +374,24 @@
     catch (error) { if (error instanceof ApiFailure && error.status === 401) signOut(); else issue = message(error); }
   }
   function updateJob(job: Job) {
+    const override = triggerOverrides[job.id];
+    if (override) job = { ...job, hasTriggerToken: override.value };
     const index = jobs.findIndex(item => item.id === job.id);
     if (index !== -1) jobs[index] = job;
     else if ('/jobs' in loadedAt) jobs.push(job);
+  }
+  function applyTriggerState(jobId: string, value: boolean) {
+    triggerOverrides[jobId] = { value, at: ++triggerClock };
+    jobs = jobs.map(item => item.id === jobId ? { ...item, hasTriggerToken: value } : item);
+    if (jobDetails[jobId]) jobDetails[jobId] = { ...jobDetails[jobId], hasTriggerToken: value };
+  }
+  /** Keep the local trigger result when a detail request that started earlier finishes later. */
+  function triggerState(job: Job, since: number): boolean {
+    const override = triggerOverrides[job.id];
+    if (!override) return job.hasTriggerToken ?? false;
+    if (override.at > since) return override.value;
+    delete triggerOverrides[job.id];
+    return job.hasTriggerToken ?? false;
   }
   function invalidateJob(job: Job) {
     const page = '/jobs/' + job.id;
@@ -405,6 +457,10 @@
       if (command === 'run') {
         const result = await api<{ id: string; queue?: QueueStatus }>('jobs/' + job.id + '/run', 'POST');
         if (generation !== sessionGeneration) return;
+        if (result.queue) {
+          jobs = jobs.map(item => item.id === job.id ? { ...item, queue: result.queue } : item);
+          if (jobDetails[job.id]) jobDetails[job.id] = { ...jobDetails[job.id], queue: result.queue };
+        }
         invalidateJob(job);
         if (page === route) {
           const queue = result.queue;
@@ -426,6 +482,8 @@
       } else if (command === 'delete') {
         jobs = jobs.filter(item => item.id !== job.id);
         delete jobDetails[job.id];
+        selectedJobIds = selectedJobIds.filter(id => id !== job.id);
+        if (issuedTrigger?.jobId === job.id) issuedTrigger = undefined;
         invalidateJob(job);
         if (page === route && currentJob && currentJob[1] === job.id) {
           // Keep retained evidence discoverable after a delete (D04); the list stays put for row deletions.
@@ -444,8 +502,6 @@
     } catch (error) { if (generation === sessionGeneration && page === route) issue = message(error); }
     finally { if (generation === sessionGeneration) delete jobActions[job.id]; }
   }
-  let selectedJobIds = $state<string[]>([]);
-  let bulkBusy = $state(false);
   function toggleSelectAll() {
     if (shown.length && shown.every(j => selectedJobIds.includes(j.id))) {
       selectedJobIds = selectedJobIds.filter(id => !shown.some(j => j.id === id));
@@ -475,32 +531,32 @@
       bulkBusy = false;
     }
   }
-  let triggerBusy = $state(false);
-  let issuedTrigger = $state<{ jobId: string; token: string; url: string }>();
   async function generateTrigger(job: Job) {
     if (triggerBusy) return;
+    const generation = sessionGeneration;
     triggerBusy = true;
     issue = '';
     try {
       const res = await api<{ token: string; url: string }>(`jobs/${job.id}/trigger-token`, 'POST');
+      if (generation !== sessionGeneration) return;
       issuedTrigger = { jobId: job.id, ...res };
-      updateJob({ ...job, hasTriggerToken: true });
-      if (jobDetails[job.id]) jobDetails[job.id] = { ...jobDetails[job.id], hasTriggerToken: true };
-    } catch (error) { issue = message(error); }
-    finally { triggerBusy = false; }
+      applyTriggerState(job.id, true);
+    } catch (error) { if (generation === sessionGeneration) issue = message(error); }
+    finally { if (generation === sessionGeneration) triggerBusy = false; }
   }
   async function revokeTrigger(job: Job) {
     if (triggerBusy) return;
+    const generation = sessionGeneration;
     triggerBusy = true;
     issue = '';
     try {
       await api(`jobs/${job.id}/trigger-token`, 'DELETE');
+      if (generation !== sessionGeneration) return;
       if (issuedTrigger?.jobId === job.id) issuedTrigger = undefined;
-      updateJob({ ...job, hasTriggerToken: false });
-      if (jobDetails[job.id]) jobDetails[job.id] = { ...jobDetails[job.id], hasTriggerToken: false };
+      applyTriggerState(job.id, false);
       info = 'Webhook trigger revoked.';
-    } catch (error) { issue = message(error); }
-    finally { triggerBusy = false; }
+    } catch (error) { if (generation === sessionGeneration) issue = message(error); }
+    finally { if (generation === sessionGeneration) triggerBusy = false; }
   }
 </script>
 
@@ -516,7 +572,7 @@
       <h1>Sign in to CronCoil</h1>
       <p>Enter the owner token for this installation.</p>
       {#if loginNotice}<p class="notice" role="status">{loginNotice}</p>{/if}
-      {#if issue}<p class="error" role="alert">{issue}</p>{/if}
+      {#if issue}<p class="error" role="alert">{issue}{#if retryBoot}<button type="button" onclick={retryBootStart}>Retry</button>{/if}</p>{/if}
       <form onsubmit={login} aria-busy={busy}>
         <div class="token-field">
           <label>Owner token<input type={showToken ? 'text' : 'password'} autocomplete="current-password" spellcheck="false" bind:value={ownerToken} required/></label>
@@ -581,6 +637,9 @@
             <select aria-label="Filter by last result" bind:value={resultFilter}><option value="">All results</option><option value="success">Success</option>
               <option value="failure">Failure</option><option value="interrupted">Interrupted</option><option value="unrecorded">No result</option></select>
             <select aria-label="Sort jobs" bind:value={sort}><option value="next">Next run</option><option value="name">Name</option></select>
+            {#if shown.length}
+              <label class="check toolbar-select-all"><input type="checkbox" aria-label="Select all visible jobs" checked={shown.every(j => selectedJobIds.includes(j.id))} onchange={toggleSelectAll}/> Select all</label>
+            {/if}
             <span class="toolbar-count" aria-live="polite">{shown.length === listed.length ? listed.length : shown.length + ' of ' + listed.length} {listed.length === 1 ? 'job' : 'jobs'}</span>
           </div>
           {#if selectedJobIds.length}
@@ -603,7 +662,7 @@
             <!-- svelte-ignore a11y_no_redundant_roles (Preserve table semantics when mobile rows use CSS grid.) -->
             <div class="table-scroll"><table class="jobs-table" role="table" aria-label="Scheduled jobs">
               <thead role="rowgroup"><tr role="row">
-                <th role="columnheader" scope="col"><input type="checkbox" aria-label="Select all visible jobs" checked={shown.length > 0 && shown.every(j => selectedJobIds.includes(j.id))} onchange={toggleSelectAll}/></th>
+                <th role="columnheader" scope="col"><input class="header-select" type="checkbox" aria-label="Select all visible jobs" checked={shown.length > 0 && shown.every(j => selectedJobIds.includes(j.id))} onchange={toggleSelectAll}/></th>
                 <th role="columnheader" scope="col">Job</th><th role="columnheader" scope="col">Schedule state</th>
                 <th role="columnheader" scope="col">Next run</th><th role="columnheader" scope="col">Last result</th><th role="columnheader" scope="col">Actions</th>
               </tr></thead>
@@ -614,6 +673,7 @@
                     <small class="job-summary"><span class="method">{job.request.method}</span><span title={job.scheduleDescription}>{job.scheduleDescription}</span></small>
                   </td>
                   <td class="job-state" role="cell"><StatusBadge tone={job.scheduleOutcome ?? job.state} title={job.state === 'blocked' ? 'Blocked by the minimum interval setting' : undefined} label={scheduleStates[job.scheduleOutcome ?? job.state]}/>
+                    {#if completedWithFailedRun(job)}<StatusBadge tone={job.last === 'interrupted' ? 'interrupted' : 'failure'} label={job.last === 'failure' ? 'Failed' : job.last === 'interrupted' ? 'Interrupted' : job.last ?? ''} title="The one-time schedule is complete, but its last execution did not succeed. It will not run again automatically."/>{/if}
                     {#if job.queue && job.queue.deferReason}
                       <small class="queue-note">{job.queue.deferReason === 'daily_attempts' ? 'Deferred: daily attempt limit' : 'Waiting to retry'}
                         · eligible {when(job.queue.nextEligibleAt, timezone)}</small>
@@ -660,7 +720,9 @@
           </dl>
         </section>
         <section class="panel section job-execution">
-          <div class="section-heading"><h2>Execution</h2><span class={'badge ' + details.state}>{details.state === 'blocked' ? 'Blocked by minimum interval' : details.state}</span></div>
+          <div class="section-heading"><h2>Execution</h2><span class={'badge ' + details.state}>{details.state === 'blocked' ? 'Blocked by minimum interval' : details.state}</span>
+            {#if completedWithFailedRun(details)}<span class="badge failure" title="The one-time schedule is complete, but its last execution did not succeed">Failed</span>{/if}</div>
+          {#if completedWithFailedRun(details)}<p class="help">The one-time schedule is complete and will not run again automatically. The last execution did not succeed.</p>{/if}
           <dl class="details">
             <div><dt>Last result</dt><dd>{#if details.last}<span class={'badge ' + details.last}>{details.last}</span>{:else}Awaiting first run{/if}</dd></div>
             <div><dt>Consecutive failures</dt><dd>{details.failures}</dd></div>

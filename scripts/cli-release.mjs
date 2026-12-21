@@ -5,6 +5,7 @@ import { parseArgs } from 'node:util';
 import { checkBundle, checkReleaseMetadata, compare, digest } from '../cli/release.mjs';
 import { assetRouting, statusCacheExports } from '../cli/cloudflare.mjs';
 import { deployWithWrangler } from '../cli/local.mjs';
+import { parseJsonc } from './jsonc.mjs';
 
 const { values, positionals: [command] } = parseArgs({ allowPositionals: true, options: {
   version: { type: 'string' }, out: { type: 'string', default: '.wrangler/cli-release' },
@@ -31,7 +32,7 @@ if (command === 'bundle') {
     minSource: values['min-source'] ?? values.version, rollbackCompatible: Boolean(values['rollback-compatible']),
     schedulerHealth: true };
   checkReleaseMetadata(metadata, values.version);
-  const config = JSON.parse(await readFile('wrangler.jsonc', 'utf8'));
+  const config = parseJsonc(await readFile('wrangler.jsonc', 'utf8'));
   const statusEdgeCache = config.exports?.PublicStatus?.cache?.enabled === true;
   if (statusEdgeCache && (JSON.stringify(config.exports) !== JSON.stringify(statusCacheExports) || config.cache?.enabled)) {
     throw new Error('CLI status cache configuration differs from Wrangler config');

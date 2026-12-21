@@ -197,6 +197,10 @@ export interface Job extends Omit<JobInput, 'request' | 'revision' | 'monitor'> 
   usage?: JobUsage;
   hasTriggerToken?: boolean;
 }
+/** A completed one-time schedule can still have a failed last execution; show both, never rerun it. */
+export function completedWithFailedRun(job: Pick<Job, 'state' | 'last'>): boolean {
+  return job.state === 'completed' && job.last !== null && job.last !== 'success';
+}
 export interface Attempt {
   method?: RequestConfig['method'] | null;
   id: string;

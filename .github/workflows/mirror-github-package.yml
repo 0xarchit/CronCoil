@@ -75,14 +75,20 @@ jobs:
           TARBALL: ${{ steps.package.outputs.tarball }}
           VERSION: ${{ inputs.version }}
         run: |
-          current="$(npm view @0xarchit/croncoil@latest version --registry=https://npm.pkg.github.com --prefer-online)"
-          order="$(node --input-type=module -e '
-            import { compare } from "./cli/release.mjs";
-            console.log(compare(process.argv[1], process.argv[2]));
-          ' "$VERSION" "$current")"
-          if [[ "$order" -le 0 ]]; then
-            echo "GitHub Packages is already on $current."
-            exit 0
+          current=""
+          if ! current="$(npm view @0xarchit/croncoil@latest version --registry=https://npm.pkg.github.com --prefer-online 2>/dev/null)"; then
+            # The mirror package does not exist yet; publish the first version.
+            current=""
+          fi
+          if [[ -n "$current" ]]; then
+            order="$(node --input-type=module -e '
+              import { compare } from "./cli/release.mjs";
+              console.log(compare(process.argv[1], process.argv[2]));
+            ' "$VERSION" "$current")"
+            if [[ "$order" -le 0 ]]; then
+              echo "GitHub Packages is already on $current."
+              exit 0
+            fi
           fi
           npm publish "$TARBALL" --registry=https://npm.pkg.github.com --tag latest --access public --ignore-scripts
           test "$(npm view @0xarchit/croncoil@latest version --registry=https://npm.pkg.github.com --prefer-online)" = "$VERSION"

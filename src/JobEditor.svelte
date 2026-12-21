@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { onMount, untrack } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import { CalendarClock, ChevronLeft, LoaderCircle, Save } from '@lucide/svelte';
   import { api, localTime, message, parseLocal, when } from './client';
   import { parseCurl } from './curl';
   import { clearDraft, mergeTyped, readDraft, saveDraft } from './drafts';
+  import { intervalInputFloor, restoredIntervalUnit } from './editor';
   import DestinationApproval from './DestinationApproval.svelte';
   import NotificationFields from './NotificationFields.svelte';
   import RequestBodyEditor from './RequestBodyEditor.svelte';
@@ -47,11 +48,11 @@
     draftJob?.monitor?.source === 'tag' ? 'Inherited from the monitor tag. Saving changed thresholds stores an explicit setting.' :
     draftJob?.monitor?.source === 'legacy' ? 'Inherited from a legacy monitor record. Saving changed thresholds stores an explicit setting.' :
     'Not configured for this job yet.');
-  function restoreForm(source: Job | undefined) {
+  function restoreForm(source: Job | undefined): { form: ReturnType<typeof initialFor>; unit: ReturnType<typeof restoredIntervalUnit>; restored: boolean } {
     const base = initialFor(source);
     const saved = readDraft<Record<string, unknown>>(draftKey);
-    if (!saved) return { form: base, restored: false };
-    if (source && typeof saved.revision === 'number' && saved.revision !== source.revision) return { form: base, restored: false };
+    if (!saved) return { form: base, unit: 1, restored: false };
+    if (source && typeof saved.revision === 'number' && saved.revision !== source.revision) return { form: base, unit: 1, restored: false };
     const merged = mergeTyped(base, saved);
     // Draft values are user input, so only known safe choices survive the restore.
     if (!['interval', 'random', 'cron', 'once'].includes(merged.kind)) merged.kind = base.kind;
@@ -69,7 +70,7 @@
         ? policy.threshold : base.policy.threshold;
       merged.policy = { notificationIds: ids, events: events.length ? events : base.policy.events, threshold };
     }
-    return { form: merged, restored: true };
+    return { form: merged, unit: restoredIntervalUnit(saved.unit), restored: true };
   }
   const restoredDraft = untrack(() => restoreForm(job));
   let form = $state(untrack(() => restoredDraft.form));
@@ -77,7 +78,7 @@
   function safeDraft() {
     return {
       name: form.name, description: form.description, tags: form.tags, zone: form.zone, kind: form.kind,
-      interval: form.interval, minMinutes: form.minMinutes, maxMinutes: form.maxMinutes, cron: form.cron,
+      interval: form.interval, unit, minMinutes: form.minMinutes, maxMinutes: form.maxMinutes, cron: form.cron,
       start: form.start, end: form.end, once: form.once, enabled: form.enabled, missed: form.missed,
       monitorEnabled: form.monitorEnabled, monitorFailure: form.monitorFailure,
       monitorRecovery: form.monitorRecovery, notificationMode: form.notificationMode,
@@ -122,7 +123,7 @@
   let headers = $state('');
   let params = $state('');
   let rules = $state('');
-  let unit = $state(1);
+  let unit = $state(untrack(() => restoredDraft.unit));
   let replaceHeaders = $state(false);
   let replaceQuery = $state(false);
   let replaceBody = $state(false);
@@ -134,10 +135,14 @@
   let carryDestination = $state(false);
   let issue = $state('');
   let previewIssue = $state('');
+  let authDetails = $state<HTMLDetailsElement>();
+  let timingDetails = $state<HTMLDetailsElement>();
   type SchedulePreview = { next: number[]; description: string; anchor?: number };
   let preview = $state<(SchedulePreview & { zone: string; random: boolean })>();
   let minDelayFloor = $derived(draftJob?.schedule.kind.type === 'random' && form.minMinutes === draftJob.schedule.kind.minMinutes
     ? 1 : settings.minInterval);
+  let intervalFloor = $derived(intervalInputFloor(settings.minInterval, unit,
+    draftJob?.schedule.kind.type === 'interval' && form.interval * unit === draftJob.schedule.kind.minutes));
   let draftAnchor = $state<{ key: string; value: number }>();
   let waiting = $state(false);
   let previewing = $state(false);
@@ -165,6 +170,28 @@
     }
     return '';
   });
+  function inRange(value: unknown, min: number, max: number) {
+    return typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max;
+  }
+  async function focusInvalid(details: HTMLDetailsElement | undefined, id: string) {
+    if (details) details.open = true;
+    await tick();
+    document.getElementById(id)?.focus();
+    return false;
+  }
+  // Native `required` cannot explain a field inside a closed <details>, so validate these in JS (L11).
+  async function validateRequestFields() {
+    if (draftJob && !editingRequest) return true;
+    if (!wakeCheck && !request.expected.trim()) return focusInvalid(timingDetails, 'request-expected');
+    if (!inRange(request.timeout, 100, 30000)) return focusInvalid(timingDetails, 'request-timeout');
+    if (!inRange(request.retries, 0, 3)) return focusInvalid(timingDetails, 'request-retries');
+    if (!inRange(request.delay, 1000, 3600000)) return focusInvalid(timingDetails, 'request-delay');
+    if (!draftJob || replaceAuth) {
+      if (request.auth.type === 'bearer' && !request.auth.token.trim()) return focusInvalid(authDetails, 'auth-bearer-token');
+      if (request.auth.type === 'basic' && !request.auth.username.trim()) return focusInvalid(authDetails, 'auth-username');
+    }
+    return true;
+  }
 
   function readSchedule(): Schedule {
     const zone = form.zone.trim();
@@ -338,8 +365,10 @@
   let curlOpen = $state(false);
   let curlInput = $state('');
   let curlError = $state('');
+  let curlWarnings = $state<string[]>([]);
   function applyCurl() {
     curlError = '';
+    curlWarnings = [];
     try {
       const parsed = parseCurl(curlInput);
       editingRequest = true;
@@ -354,16 +383,28 @@
       replaceBody = true;
       request.auth = parsed.auth;
       replaceAuth = true;
+      if (parsed.idempotency) request.idempotency = true;
       if (parsed.follow !== undefined) request.follow = parsed.follow;
       if (parsed.timeout !== undefined) request.timeout = parsed.timeout;
-      curlOpen = false;
-      curlInput = '';
+      curlWarnings = parsed.warnings;
+      if (!curlWarnings.length) {
+        curlOpen = false;
+        curlInput = '';
+      }
     } catch (err) {
       curlError = message(err);
     }
   }
   let testingRequest = $state(false);
   let testResult = $state<{ ok: boolean; status: number | null; duration: number; outcome: string; error: string | null; preview: string | null }>();
+  let testedSnapshot = '';
+  // A test result only describes the request it was run against (L10).
+  $effect(() => {
+    const current = stateSnapshot();
+    untrack(() => {
+      if (testResult && testedSnapshot && current !== testedSnapshot) testResult = undefined;
+    });
+  });
   async function runTestRequest() {
     if (testingRequest || approvingHost) return;
     testingRequest = true;
@@ -372,6 +413,7 @@
     try {
       const payload = !draftJob || editingRequest ? buildRequestPayload() : {};
       const endpoint = draftJob ? `jobs/${draftJob.id}/test` : 'jobs/test';
+      testedSnapshot = stateSnapshot();
       testResult = await api(endpoint, 'POST', { request: payload });
     } catch (err) {
       issue = message(err);
@@ -387,6 +429,7 @@
       document.getElementById('request-body')?.focus();
       return;
     }
+    if (!(await validateRequestFields())) return;
     waiting = true;
     issue = '';
     try {
@@ -432,7 +475,7 @@
   <section id="job-request" class="panel section editor-section" tabindex="-1">
     <div class="section-heading"><h2>HTTP request</h2>
       <div class="actions">
-        <button type="button" onclick={() => { curlOpen = !curlOpen; curlError = ''; }}>{curlOpen ? 'Close cURL' : 'Import cURL'}</button>
+        <button type="button" onclick={() => { curlOpen = !curlOpen; curlError = ''; if (!curlOpen) curlWarnings = []; }}>{curlOpen ? 'Close cURL' : 'Import cURL'}</button>
         <button type="button" disabled={testingRequest || approvingHost} onclick={runTestRequest}>{testingRequest ? 'Testing…' : 'Test request'}</button>
         {#if draftJob}<label class="check"><input type="checkbox" disabled={approvingHost} bind:checked={editingRequest}/> Edit request</label>{/if}
       </div>
@@ -441,6 +484,12 @@
       <div class="stack">
         <label>Paste cURL command<textarea bind:value={curlInput} rows="3" placeholder="curl -X POST https://api.example.com/hook -H 'Authorization: Bearer ...'"></textarea></label>
         {#if curlError}<p class="field-error" role="alert">{curlError}</p>{/if}
+        {#if curlWarnings.length}
+          <div class="notice" role="status">
+            <strong>Imported with adjustments</strong>
+            <ul class="plain-list">{#each curlWarnings as warning}<li>{warning}</li>{/each}</ul>
+          </div>
+        {/if}
         <div class="actions"><button type="button" onclick={applyCurl}>Apply cURL</button></div>
       </div>
     {/if}
@@ -508,27 +557,27 @@
           {#if !draftJob || replaceQuery}<label>Query parameters<textarea bind:value={params} rows="3" placeholder="limit=20"></textarea><small>One name=value per line</small></label>{/if}
         </div>
       </details>
-      <details>
+      <details bind:this={authDetails}>
         <summary>Authentication</summary>
         {#if draftJob}<label class="check"><input bind:checked={replaceAuth} type="checkbox"/> {draftJob.request.hasAuth ? 'Replace or clear saved authentication' : 'Add authentication'}</label>{/if}
         {#if !draftJob || replaceAuth}
           <div class="fields">
             <label>Authentication type<select bind:value={request.auth.type}><option value="none">None</option><option value="bearer">Bearer token</option><option value="basic">Basic authentication</option></select></label>
-            {#if request.auth.type === 'bearer'}<label>Bearer token<input type="password" autocomplete="off" bind:value={request.auth.token} required/></label>{/if}
+            {#if request.auth.type === 'bearer'}<label>Bearer token<input id="auth-bearer-token" type="password" autocomplete="off" bind:value={request.auth.token}/></label>{/if}
             {#if request.auth.type === 'basic'}
-              <label>Username<input bind:value={request.auth.username} autocomplete="off" required/></label>
+              <label>Username<input id="auth-username" bind:value={request.auth.username} autocomplete="off"/></label>
               <label>Password<input type="password" autocomplete="off" bind:value={request.auth.password}/></label>
             {/if}
           </div>
         {/if}
       </details>
-      <details open={!!wakeCheck}>
+      <details open={!!wakeCheck} bind:this={timingDetails}>
         <summary>{wakeCheck ? 'Timeout and cold-start retries' : 'Timeout, retries and assertions'}</summary>
         <div class="fields">
-          <label>Timeout (ms)<input type="number" min="100" max="30000" bind:value={request.timeout} required/></label>
-          {#if !wakeCheck}<label>Expected statuses<input bind:value={request.expected} placeholder="200-299, 404" required/></label>{/if}
-          <label>Retry count<input type="number" min="0" max="3" bind:value={request.retries} required/></label>
-          <label>Retry delay (ms)<input type="number" min="1000" max="3600000" bind:value={request.delay} required/></label>
+          <label>Timeout (ms)<input id="request-timeout" type="number" min="100" max="30000" bind:value={request.timeout}/></label>
+          {#if !wakeCheck}<label>Expected statuses<input id="request-expected" bind:value={request.expected} placeholder="200-299, 404"/></label>{/if}
+          <label>Retry count<input id="request-retries" type="number" min="0" max="3" bind:value={request.retries}/></label>
+          <label>Retry delay (ms)<input id="request-delay" type="number" min="1000" max="3600000" bind:value={request.delay}/></label>
         </div>
         <label class="check"><input type="checkbox" bind:checked={request.exponential}/> Exponential backoff</label>
         <label class="check"><input type="checkbox" bind:checked={request.follow}/> Follow same-origin redirects</label>
@@ -553,7 +602,7 @@
       <label>Timezone<input bind:value={form.zone} list="timezones" required/></label>
       <datalist id="timezones">{#each [...new Set(['Asia/Kolkata', 'UTC', ...Intl.supportedValuesOf('timeZone')])] as zone}<option value={zone}></option>{/each}</datalist>
       {#if form.kind === 'interval'}
-        <label>Interval<input type="number" min="1" max="525600" bind:value={form.interval} required/></label>
+        <label>Interval<input type="number" min={intervalFloor} max="525600" bind:value={form.interval} required/></label>
         <label>Unit<select bind:value={unit}><option value={1}>Minutes</option><option value={60}>Hours</option><option value={1440}>Days</option></select></label>
       {:else if form.kind === 'random'}
         <label>Minimum delay (minutes)<input type="number" min={minDelayFloor} max="525600" bind:value={form.minMinutes} required/></label>

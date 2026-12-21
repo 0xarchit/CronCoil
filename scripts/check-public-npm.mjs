@@ -9,6 +9,11 @@ export async function checkPublicNpm(version, options = {}) {
     now = () => Date.now(),
   } = options;
   if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error('Use a stable MAJOR.MINOR.PATCH version');
+  for (const [name, value] of [['--timeout-ms', timeoutMs], ['--interval-ms', intervalMs]]) {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+      throw new Error(name + ' must be a positive finite number of milliseconds');
+    }
+  }
   const endpoint = new URL('/croncoil/' + encodeURIComponent(version), registry.endsWith('/') ? registry : registry + '/');
   const deadline = now() + timeoutMs;
   let last = 'not checked';

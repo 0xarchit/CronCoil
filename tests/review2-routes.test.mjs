@@ -1,0 +1,341 @@
+// Regression coverage for Code Review 2 findings owned by the Scheduler routes:
+// L1, L8, L9, L13, R5, S1 (job part), S2 (boot re-arm), N2 and M1.
+import assert from 'node:assert/strict';
+import { mkdtemp } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { before, test } from 'node:test';
+import { bundleWorker, eventually, openDatabase, owner, putSettings, receiver, runtime, sessionClient } from './runtime.mjs';
+
+before(bundleWorker);
+const origin = 'https://croncoil.example.com';
+const schedule = { timezone: 'UTC', kind: { type: 'interval', minutes: 60 } };
+
+async function login(mf) {
+  const api = sessionClient(mf);
+  const response = await api('login', 'POST', { token: owner });
+  assert.equal(response.status, 200);
+  // Session material for direct fetch calls (HEAD responses have no JSON body).
+  api.cookie = response.cookie;
+  api.csrf = response.result.csrf;
+  return api;
+}
+
+async function preferences(api, changes = {}) {
+  const { result } = await api('settings');
+  const response = await putSettings(api, { ...result, ...changes });
+  assert.equal(response.status, 200, JSON.stringify(response.result));
+  return response.result;
+}
+
+test('L1 · removing a notification bumps job revisions and keeps unknown config keys', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'review2-routes-l1-'));
+  let mf = await runtime({ persist, onFetch: () => new Response(null, { status: 204 }) });
+  t.after(async () => { await mf?.dispose(); });
+  let api = await login(mf);
+  await preferences(api, { allowlist: [receiver] });
+  const notification = (await api('notifications', 'POST', {
+    type: 'webhook', name: 'Fixture', url: 'https://' + receiver + '/notify',
+  })).result;
+  const created = (await api('jobs', 'POST', {
+    name: 'Notify me', enabled: false, schedule,
+    notificationIds: [notification.id], notificationMode: 'custom',
+    request: { url: 'https://' + receiver + '/' },
+  })).result;
+  await mf.dispose();
+  mf = undefined;
+
+  const db = await openDatabase(persist);
+  let revision;
+  try {
+    const row = db.prepare('SELECT config, revision FROM jobs WHERE id = ?').get(created.id);
+    revision = row.revision;
+    const config = JSON.parse(row.config);
+    config.futureField = { keep: true };
+    db.prepare('UPDATE jobs SET config = ? WHERE id = ?').run(JSON.stringify(config), created.id);
+  } finally { db.close(); }
+
+  mf = await runtime({ persist, onFetch: () => new Response(null, { status: 204 }) });
+  api = await login(mf);
+  assert.equal((await api('notifications/' + notification.id, 'DELETE')).status, 200);
+  const after = (await api('jobs/' + created.id)).result;
+  assert.deepEqual(after.notificationIds, []);
+  assert.ok(after.revision > revision, 'rewriting the config bumps the job revision');
+  await mf.dispose();
+  mf = undefined;
+
+  const check = await openDatabase(persist);
+  try {
+    const stored = JSON.parse(check.prepare('SELECT config FROM jobs WHERE id = ?').get(created.id).config);
+    assert.deepEqual(stored.futureField, { keep: true }, 'unknown config keys survive the rewrite');
+  } finally { check.close(); }
+});
+
+test('S2 · boot always reconciles enabled jobs so a cleared next slot re-arms', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'review2-routes-s2-'));
+  let mf = await runtime({ persist });
+  t.after(async () => { await mf?.dispose(); });
+  let api = await login(mf);
+  await preferences(api, { allowlist: [receiver] });
+  const created = (await api('jobs', 'POST', {
+    name: 'Blocked', enabled: true, schedule, request: { url: 'https://' + receiver + '/' },
+  })).result;
+  assert.notEqual(created.next, null);
+  await mf.dispose();
+  mf = undefined;
+
+  const db = await openDatabase(persist);
+  try { db.prepare('UPDATE jobs SET next = NULL WHERE id = ?').run(created.id); } finally { db.close(); }
+
+  mf = await runtime({ persist });
+  api = await login(mf);
+  const after = (await api('jobs/' + created.id)).result;
+  assert.notEqual(after.next, null, 'a valid enabled schedule is re-armed at boot without a migration');
+});
+
+test('L8 · resuming keeps a queued manual run and still executes it', async t => {
+  let release;
+  const held = new Promise(resolveHeld => { release = resolveHeld; });
+  const mf = await runtime({ onFetch: async req => {
+    if (new URL(req.url).pathname === '/hold') await held;
+    return new Response(null, { status: 204 });
+  } });
+  t.after(async () => { release(); await mf.dispose(); });
+  const api = await login(mf);
+  await preferences(api, { allowlist: [receiver], concurrency: 1 });
+  const blocker = (await api('jobs', 'POST', {
+    name: 'Blocker', enabled: false, schedule, request: { url: 'https://' + receiver + '/hold', timeout: 30000 },
+  })).result;
+  const queued = (await api('jobs', 'POST', {
+    name: 'Queued manual', enabled: true, schedule, request: { url: 'https://' + receiver + '/queued' },
+  })).result;
+  assert.equal((await api('jobs/' + blocker.id + '/run', 'POST')).status, 202);
+  await eventually(async () => (await api('jobs/' + blocker.id)).result.queue.state === 'running');
+  assert.equal((await api('jobs/' + queued.id + '/pause', 'POST')).status, 200);
+  assert.equal((await api('jobs/' + queued.id + '/run', 'POST')).status, 202);
+  assert.equal((await api('jobs/' + queued.id)).result.queue.state, 'queued');
+  assert.equal((await api('jobs/' + queued.id + '/resume', 'POST')).status, 200);
+  assert.equal((await api('jobs/' + queued.id)).result.queue.state, 'queued', 'resume does not cancel the manual run');
+  release();
+  const run = await eventually(async () => {
+    const page = (await api('jobs/' + queued.id + '/runs')).result;
+    return page.rows.find(row => row.source === 'manual' && row.state === 'success');
+  }, 15000);
+  assert.ok(run, 'the kept manual run executes after the resume');
+});
+
+test('L9 · an invalid status is rejected even when a JSON body is sent', async t => {
+  const mf = await runtime();
+  t.after(() => mf.dispose());
+  const api = await login(mf);
+  const created = (await api('heartbeats', 'POST', { name: 'Bogus status', interval: 10, grace: 0 })).result;
+  const response = await mf.dispatchFetch(origin + '/api/v1/heartbeat/' + created.monitor.id + '?status=bogus', {
+    method: 'POST',
+    headers: { authorization: 'Bearer ' + created.token, 'content-type': 'application/json' },
+    body: JSON.stringify({ message: 'deploy finished' }),
+  });
+  assert.equal(response.status, 400);
+  const details = (await api('heartbeats/' + created.monitor.id)).result;
+  assert.equal(details.monitor.state, 'waiting', 'the invalid report never becomes a success ping');
+});
+
+test('L13 · HEAD mirrors cheap GETs and unsupported methods return 405 with Allow', async t => {
+  const mf = await runtime();
+  t.after(() => mf.dispose());
+  const api = await login(mf);
+  await preferences(api, { allowlist: [receiver] });
+  const get = await mf.dispatchFetch(origin + '/api/v1/jobs', { headers: { cookie: api.cookie } });
+  assert.equal(get.status, 200);
+  const head = await mf.dispatchFetch(origin + '/api/v1/jobs', { method: 'HEAD', headers: { cookie: api.cookie } });
+  assert.equal(head.status, get.status);
+  assert.equal(head.headers.get('content-type'), get.headers.get('content-type'));
+  assert.equal(await head.text(), '');
+
+  const patch = await mf.dispatchFetch(origin + '/api/v1/jobs', {
+    method: 'PATCH',
+    headers: { cookie: api.cookie, origin, 'x-csrf-token': api.csrf, 'content-type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(patch.status, 405);
+  assert.match(patch.headers.get('allow') ?? '', /\bGET\b/);
+  assert.match(patch.headers.get('allow') ?? '', /\bPOST\b/);
+
+  const runs = await mf.dispatchFetch(origin + '/api/v1/jobs/' + crypto.randomUUID() + '/runs', {
+    method: 'POST', headers: { cookie: api.cookie, origin, 'x-csrf-token': api.csrf },
+  });
+  assert.equal(runs.status, 405);
+  assert.match(runs.headers.get('allow') ?? '', /^GET$/i);
+
+  const ping = await mf.dispatchFetch(origin + '/api/v1/heartbeat/' + crypto.randomUUID(), {
+    headers: { cookie: api.cookie },
+  });
+  assert.equal(ping.status, 405);
+  assert.match(ping.headers.get('allow') ?? '', /POST/);
+
+  // Expensive GET routes never run for HEAD.
+  const analytics = await mf.dispatchFetch(origin + '/api/v1/analytics', { method: 'HEAD', headers: { cookie: api.cookie } });
+  assert.equal(analytics.status, 405);
+  assert.match(analytics.headers.get('allow') ?? '', /GET/);
+
+  const created = (await api('jobs', 'POST', {
+    name: 'Head target', enabled: false, schedule, request: { url: 'https://' + receiver + '/' },
+  })).result;
+  const detail = await mf.dispatchFetch(origin + '/api/v1/jobs/' + created.id, { method: 'HEAD', headers: { cookie: api.cookie } });
+  assert.equal(detail.status, 200);
+  assert.equal(await detail.text(), '');
+  const missing = await mf.dispatchFetch(origin + '/api/v1/jobs/' + crypto.randomUUID(), { method: 'HEAD', headers: { cookie: api.cookie } });
+  assert.equal(missing.status, 404);
+
+  const page = (await api('status-pages', 'POST', { title: 'Head page', slug: 'head-page', published: true })).result;
+  assert.equal((await mf.dispatchFetch(origin + '/status/' + page.slug, { method: 'HEAD' })).status, 200);
+  assert.equal((await mf.dispatchFetch(origin + '/status/not-published', { method: 'HEAD' })).status, 404);
+});
+
+test('R5 · pause, resume and execution edits reset failure streaks', async t => {
+  const mf = await runtime({ onFetch: () => new Response('failure', { status: 500 }) });
+  t.after(() => mf.dispose());
+  const api = await login(mf);
+  await preferences(api, { allowlist: [receiver] });
+  const created = (await api('jobs', 'POST', {
+    name: 'Streaks', enabled: true, schedule, request: { url: 'https://' + receiver + '/fail', retries: 0, delay: 1000 },
+  })).result;
+  const failOnce = async () => {
+    assert.equal((await api('jobs/' + created.id + '/run', 'POST')).status, 202);
+    return eventually(async () => {
+      const current = (await api('jobs/' + created.id)).result;
+      return current.failures > 0 ? current : undefined;
+    });
+  };
+
+  await failOnce();
+  assert.equal((await api('jobs/' + created.id + '/pause', 'POST')).status, 200);
+  assert.equal((await api('jobs/' + created.id)).result.failures, 0, 'pause resets the failure streak');
+  await failOnce();
+  assert.equal((await api('jobs/' + created.id + '/resume', 'POST')).status, 200);
+  assert.equal((await api('jobs/' + created.id)).result.failures, 0, 'resume resets the failure streak');
+  await failOnce();
+  const current = (await api('jobs/' + created.id)).result;
+  const edited = await api('jobs/' + created.id, 'PUT', {
+    ...current, request: { url: 'https://' + receiver + '/fail', headers: [['x-generation', '2']], retries: 0, delay: 1000 },
+  });
+  assert.equal(edited.status, 200, JSON.stringify(edited.result));
+  assert.equal((await api('jobs/' + created.id)).result.failures, 0, 'a request edit resets the failure streak');
+});
+
+test('L12 · changing the minimum interval invalidates cached public status views', async t => {
+  const mf = await runtime();
+  t.after(() => mf.dispose());
+  const api = await login(mf);
+  await preferences(api, { allowlist: [receiver] });
+  const job = (await api('jobs', 'POST', {
+    name: 'Frequent', enabled: true,
+    schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 1 } },
+    request: { url: 'https://' + receiver + '/' },
+  })).result;
+  const page = (await api('status-pages', 'POST', {
+    title: 'Cached', slug: 'cached-view', published: true,
+    components: [{ sourceId: job.id, sourceType: 'job', label: 'Frequent job' }],
+  })).result;
+  const first = await (await mf.dispatchFetch(origin + '/status/' + page.slug)).text();
+  assert.doesNotMatch(first, /Schedule blocked/);
+  await preferences(api, { minInterval: 2 });
+  const second = await (await mf.dispatchFetch(origin + '/status/' + page.slug)).text();
+  assert.match(second, /Schedule blocked/, 'the cached public view is recomputed after the interval change');
+});
+
+test('S1 · pausing keeps a maintenance-pending failure and the open incident', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'review2-routes-s1-'));
+  let mf = await runtime({ persist, onFetch: () => new Response('failure', { status: 500 }) });
+  t.after(async () => { await mf?.dispose(); });
+  const api = await login(mf);
+  await preferences(api, { allowlist: [receiver] });
+  const notification = (await api('notifications', 'POST', {
+    type: 'webhook', name: 'Ops', url: 'https://' + receiver + '/notify',
+  })).result;
+  const created = (await api('jobs', 'POST', {
+    name: 'Monitored', enabled: true, schedule,
+    monitor: { enabled: true, failureThreshold: 1, recoveryThreshold: 1 },
+    notificationIds: [notification.id], notificationMode: 'custom', events: ['failure'], threshold: 2,
+    request: { url: 'https://' + receiver + '/fail', retries: 0, delay: 1000 },
+  })).result;
+  const window = await api('maintenance', 'POST', {
+    name: 'Window', subjects: [created.id], starts: Date.now() - 1000, ends: Date.now() + 3_600_000,
+  });
+  assert.equal(window.status, 201, JSON.stringify(window.result));
+  assert.equal((await api('jobs/' + created.id + '/run', 'POST')).status, 202);
+  await eventually(async () => (await api('jobs/' + created.id)).result.failures > 0);
+  assert.equal((await api('monitoring')).result.openCount, 1);
+  assert.equal((await api('jobs/' + created.id + '/pause', 'POST')).status, 200);
+  assert.equal((await api('monitoring')).result.openCount, 1, 'pause keeps the open incident');
+  await mf.dispose();
+  mf = undefined;
+
+  const db = await openDatabase(persist);
+  try {
+    const row = db.prepare('SELECT pending_failure_id FROM jobs WHERE id = ?').get(created.id);
+    assert.ok(row.pending_failure_id, 'pause keeps the pending failure pointer');
+    const incident = db.prepare('SELECT resolved FROM incidents WHERE subject = ?').get(created.id);
+    assert.equal(incident.resolved, null, 'the incident stays open');
+  } finally { db.close(); }
+});
+
+test('N2 · test requests are bounded per minute and by the daily budget', async t => {
+  const mf = await runtime({ onFetch: () => new Response(null, { status: 204 }) });
+  t.after(() => mf.dispose());
+  const api = await login(mf);
+  await preferences(api, { allowlist: [receiver] });
+  const request = { url: 'https://' + receiver + '/test' };
+  for (let index = 0; index < 10; index++) {
+    assert.equal((await api('jobs/test', 'POST', { request })).status, 200, 'test ' + (index + 1) + ' is allowed');
+  }
+  assert.equal((await api('jobs/test', 'POST', { request })).status, 429);
+  const notification = (await api('notifications', 'POST', {
+    type: 'webhook', name: 'Fixture', url: 'https://' + receiver + '/notify',
+  })).result;
+  assert.equal((await api('notifications/' + notification.id + '/test', 'POST')).status, 429,
+    'job and notification tests share one allowance');
+});
+
+test('N2 · test requests are refused when the daily attempt budget is exhausted', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'review2-routes-budget-'));
+  let mf = await runtime({ persist });
+  t.after(async () => { await mf?.dispose(); });
+  let api = await login(mf);
+  await preferences(api, { allowlist: [receiver], dailyAttempts: 1 });
+  await mf.dispose();
+  mf = undefined;
+
+  const db = await openDatabase(persist);
+  try {
+    const day = Math.floor(Date.now() / 86400000) * 86400000;
+    db.prepare('INSERT INTO daily_attempts (day, attempts) VALUES (?, 1) ON CONFLICT(day) DO UPDATE SET attempts = 1').run(day);
+  } finally { db.close(); }
+
+  mf = await runtime({ persist });
+  api = await login(mf);
+  const response = await api('jobs/test', 'POST', { request: { url: 'https://' + receiver + '/test' } });
+  assert.equal(response.status, 429);
+  assert.match(response.result.message, /budget|attempt/i);
+});
+
+test('M1 · import refuses jobs without a request payload and keeps templates working', async t => {
+  const mf = await runtime();
+  t.after(() => mf.dispose());
+  const api = await login(mf);
+  await preferences(api, { allowlist: [receiver] });
+  const legacy = await api('import', 'POST', {
+    jobs: [{ name: 'Legacy template', method: 'POST', url: 'https://' + receiver + '/webhook/paid', schedule }],
+  });
+  assert.equal(legacy.status, 200);
+  assert.equal(legacy.result.importedJobs, 0);
+  assert.equal(legacy.result.skippedJobs, 1);
+  assert.match(legacy.result.errors.join(' '), /request/i);
+  assert.equal((await api('jobs')).result.some(job => job.name === 'Legacy template'), false, 'no job is retargeted');
+
+  const template = await api('import', 'POST', {
+    jobs: [{ name: 'Template import', schedule, request: { url: 'https://' + receiver + '/template' } }],
+  });
+  assert.equal(template.result.importedJobs, 1);
+  const imported = (await api('jobs')).result.find(job => job.name === 'Template import');
+  assert.ok(imported);
+  assert.equal(imported.enabled, false);
+});

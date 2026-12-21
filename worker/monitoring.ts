@@ -14,8 +14,13 @@ type HeartbeatRow = Omit<HeartbeatMonitor, 'lastPing' | 'lastStart' | 'lastMisse
 type WindowRow = Omit<MaintenanceWindow, 'subjects'> & { subjects: string };
 type Transition = { id: string; sequence: number };
 type HeartbeatCustomPolicy = { mode: 'off' | 'custom'; notificationIds: string[]; events?: HeartbeatAlertEvent[] };
+/** History entries carry the monitor revision that produced them so a rotate or edit is not mistaken for a duplicate ping. */
+type StoredHeartbeatEvent = HeartbeatEvent & { revision?: number };
+type MaintenanceWindowNow = { subjects: string[]; ends: number };
 
 export function monitorTags(tags: string[]) { return tags.some(tag => tag.toLowerCase() === 'monitor'); }
+/** One repeated-alert predicate shared by the queue and maintenance reevaluation (R10). */
+export function repeatedFailure(failures: number, threshold: number) { return failures >= threshold; }
 
 export class Monitoring {
   constructor(private db: Store) {}
@@ -50,7 +55,28 @@ export class Monitoring {
   }
   maintenanceWindows(now: number) {
     return this.db.rows<WindowRow>('SELECT * FROM maintenance WHERE ends > ? ORDER BY starts, id', now)
-      .map(row => ({ ...row, subjects: JSON.parse(row.subjects) as string[] }));
+      .map(row => ({ ...row, subjects: this.windowSubjects(row.subjects) }));
+  }
+  /** Tolerate malformed legacy window subjects: a bad row must never throw from a read or the alarm. */
+  private windowSubjects(value: string): string[] {
+    try {
+      const parsed = JSON.parse(value) as unknown;
+      return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string') : [];
+    } catch { return []; }
+  }
+  private windowsNow(now: number): MaintenanceWindowNow[] {
+    return this.db.rows<{ subjects: string; ends: number }>(
+      'SELECT subjects, ends FROM maintenance WHERE starts <= ? AND ends > ? ORDER BY starts, id', now, now)
+      .map(row => ({ subjects: this.windowSubjects(row.subjects), ends: row.ends }));
+  }
+  /** Latest end of the windows covering a subject, or null when it is uncovered. */
+  private windowEnd(subject: string, windows: MaintenanceWindowNow[]): number | null {
+    let ends: number | null = null;
+    for (const window of windows) {
+      if (!window.subjects.includes(subject)) continue;
+      ends = ends === null ? window.ends : Math.max(ends, window.ends);
+    }
+    return ends;
   }
   transitions(limit: number, cutoff?: number): MonitorTransition[] {
     return cutoff === undefined
@@ -144,12 +170,12 @@ export class Monitoring {
   }
 
   inMaintenance(subject: string, now: number) {
-    return !!this.db.one(`SELECT 1 FROM maintenance WHERE starts <= ? AND ends > ?
-      AND EXISTS (SELECT 1 FROM json_each(subjects) WHERE value = ?) LIMIT 1`, now, now, subject);
+    return this.db.rows<{ subjects: string }>('SELECT subjects FROM maintenance WHERE starts <= ? AND ends > ?', now, now)
+      .some(row => this.windowSubjects(row.subjects).includes(subject));
   }
   activeMaintenanceSubjects(now: number) {
     return new Set(this.db.rows<{ subjects: string }>('SELECT subjects FROM maintenance WHERE starts <= ? AND ends > ?', now, now)
-      .flatMap(row => JSON.parse(row.subjects) as string[]));
+      .flatMap(row => this.windowSubjects(row.subjects)));
   }
   private isMonitor(id: string) {
     const job = this.db.job(id);
@@ -220,8 +246,13 @@ export class Monitoring {
     return { monitor: this.heartbeatView(row), history: this.history(row) };
   }
   private history(row: HeartbeatRow, entries: HeartbeatEvent[] = []): HeartbeatEvent[] {
-    const history = JSON.parse(row.history) as HeartbeatEvent[];
-    return [...entries, ...history].slice(0, 40);
+    let stored: HeartbeatEvent[] = [];
+    try {
+      const parsed = JSON.parse(row.history) as unknown;
+      if (Array.isArray(parsed)) stored = parsed.filter(
+        (entry): entry is HeartbeatEvent => !!entry && typeof entry === 'object' && !Array.isArray(entry));
+    } catch { /* Tolerate malformed legacy history instead of failing a ping or the alarm. */ }
+    return [...entries, ...stored].slice(0, 40);
   }
   private customPolicy(row: HeartbeatRow): HeartbeatCustomPolicy | null {
     if (!row.notification_policy) return null;
@@ -263,16 +294,20 @@ export class Monitoring {
   /** The alert policy a heartbeat effectively uses, including default-event gaps (M07). */
   private heartbeatDeliveryPolicy(row: HeartbeatRow, defaults = this.db.notificationDefaults()): NotificationPolicy {
     const custom = this.customPolicy(row);
-    if (custom?.mode === 'off') return { notificationIds: [], events: [], threshold: defaults.threshold };
+    const source = defaults && typeof defaults === 'object' ? defaults : {} as NotificationPolicy;
+    const defaultIds = Array.isArray(source.notificationIds) ? source.notificationIds : [];
+    const defaultEvents = Array.isArray(source.events) ? source.events : [];
+    const threshold = typeof source.threshold === 'number' ? source.threshold : 3;
+    if (custom?.mode === 'off') return { notificationIds: [], events: [], threshold };
     if (custom) {
       const events = (custom.events ?? []).filter((event): event is HeartbeatAlertEvent => event === 'failure' || event === 'recovery');
       return {
         notificationIds: custom.notificationIds.filter(id => !!this.db.one('SELECT 1 FROM notifications WHERE id = ?', id)),
-        events: events.length ? events : ['failure', 'recovery'], threshold: defaults.threshold };
+        events: events.length ? events : ['failure', 'recovery'], threshold };
     }
-    return { notificationIds: defaults.notificationIds,
-      events: defaults.events.filter((event): event is HeartbeatAlertEvent => event === 'failure' || event === 'recovery'),
-      threshold: defaults.threshold };
+    return { notificationIds: defaultIds,
+      events: defaultEvents.filter((event): event is HeartbeatAlertEvent => event === 'failure' || event === 'recovery'),
+      threshold };
   }
   editHeartbeat(id: string, input: Record<string, unknown>, now: number) {
     const row = this.heartbeat(id);
@@ -296,7 +331,8 @@ export class Monitoring {
     if (!row) throw new ApiError(404, 'not_found', 'Heartbeat monitor not found');
     if (row.state === 'disabled') invalid('Generate a new token before resuming this monitor');
     if (paused && row.state !== 'paused' || !paused && row.state === 'paused') {
-      this.db.write('UPDATE heartbeats SET state = ?, deadline = ?, last_ping = ?, history = ?, pending_failure_id = NULL, revision = revision + 1 WHERE id = ?',
+      // Pause/resume never fabricate a recovery: the incident and any suppressed failure stay until a ping or a window end decides them.
+      this.db.write('UPDATE heartbeats SET state = ?, deadline = ?, last_ping = ?, history = ?, revision = revision + 1 WHERE id = ?',
         paused ? 'paused' : 'waiting', paused ? null : now + (row.interval + row.grace) * minute, paused ? row.last_ping : null,
         JSON.stringify(this.history(row, [{ event: paused ? 'paused' : 'resumed', at: now }])), id);
     }
@@ -311,10 +347,13 @@ export class Monitoring {
     const notificationIds = mode === 'custom'
       ? storedIds.filter(id => !!this.db.one('SELECT 1 FROM notifications WHERE id = ?', id)) : storedIds;
     const customEvents = [...(custom?.events ?? [])];
+    const source = defaults && typeof defaults === 'object' ? defaults : {} as NotificationPolicy;
+    const defaultIds = Array.isArray(source.notificationIds) ? source.notificationIds : [];
+    const defaultEvents = Array.isArray(source.events) ? source.events : [];
     const configured: HeartbeatAlertEvent[] = mode === 'off' ? [] : mode === 'custom'
       ? (customEvents.length ? customEvents : ['failure', 'recovery'])
-      : defaults.events.filter((event): event is HeartbeatAlertEvent => event === 'failure' || event === 'recovery');
-    const destinationIds = mode === 'default' ? defaults.notificationIds : notificationIds;
+      : defaultEvents.filter((event): event is HeartbeatAlertEvent => event === 'failure' || event === 'recovery');
+    const destinationIds = mode === 'default' ? defaultIds : notificationIds;
     const warning = mode === 'off' ? null
       : !destinationIds.length ? (mode === 'custom' ? 'No destinations are selected, so this monitor stays silent.'
         : 'Workspace defaults have no notification destinations yet.')
@@ -379,11 +418,24 @@ export class Monitoring {
   release(slot: { key: string; minute: number }) {
     this.db.write('UPDATE heartbeat_failures SET count = MAX(count - 1, 0) WHERE client = ? AND minute = ?', slot.key, slot.minute);
   }
+  /** The duplicate-success debounce only applies while healthy, with no episode, and on the same monitor revision. */
+  private duplicateSuccess(row: HeartbeatRow, now: number) {
+    if (row.last_ping === null || now - row.last_ping >= row.interval * minute / 2) return false;
+    if (row.state !== 'healthy' || this.hasOpenIncident(row.id)) return false;
+    const [last] = this.history(row);
+    if (!last || last.event === 'failed' || last.event === 'missed') return false;
+    // Rotating a token, editing timing or any monitor save bumps the revision, so the next ping is fresh.
+    // Entries written before revisions were recorded are not proof of a duplicate.
+    const revision = (last as StoredHeartbeatEvent).revision;
+    return revision !== undefined && revision === row.revision;
+  }
   private pingTarget(id: string, digest: string, now: number, status: 'start' | 'success' | 'fail' = 'success') {
     const row = this.heartbeat(id);
     if (!row?.token_digest || row.token_digest !== digest) throw new ApiError(401, 'heartbeat_credentials', 'Invalid heartbeat credentials');
     if (row.state === 'paused') return undefined;
-    if (status === 'success' && row.last_ping !== null && now - row.last_ping < row.interval * minute / 2) return undefined;
+    if (status === 'success' && this.duplicateSuccess(row, now)) return undefined;
+    // A second /fail for the same overdue episode is an idempotent no-op: one failed entry, one transition, one alert (R9).
+    if (status === 'fail' && row.state === 'overdue') return undefined;
     return row;
   }
   canPing(id: string, digest: string, now: number, status: 'start' | 'success' | 'fail' = 'success') {
@@ -395,7 +447,7 @@ export class Monitoring {
     if (!row) return;
     if (status === 'start') {
       this.db.write('UPDATE heartbeats SET last_start = ?, history = ? WHERE id = ?',
-        now, JSON.stringify(this.history(row, [{ event: 'started', at: now }])), id);
+        now, JSON.stringify(this.history(row, [{ event: 'started', at: now, revision: row.revision } as StoredHeartbeatEvent])), id);
       return;
     }
     if (status === 'fail') {
@@ -405,32 +457,31 @@ export class Monitoring {
       this.openIncident(row.id, row.name, now);
       this.heartbeatAlert({ ...row, state: 'overdue' }, 'failure', now, failure);
       this.db.write(`UPDATE heartbeats SET state = 'overdue', last_missed = ?, history = ? WHERE id = ?`,
-        now, JSON.stringify(this.history(row, [{ event: 'failed', at: now, id: failure.id, sequence: failure.sequence }])), id);
+        now, JSON.stringify(this.history(row,
+          [{ event: 'failed', at: now, id: failure.id, sequence: failure.sequence, revision: row.revision } as StoredHeartbeatEvent])), id);
       return;
     }
     const missed = row.state !== 'overdue' && row.deadline !== null && row.deadline <= now;
-    const recovered = missed || row.state === 'overdue' || this.hasOpenIncident(row.id);
+    const episode = row.state === 'overdue' || this.hasOpenIncident(row.id);
     const entries: HeartbeatEvent[] = [];
-    let failure: Transition | undefined;
     let recovery: Transition | undefined;
-    if (missed) {
-      failure = this.recordTransition(row.id, 'heartbeat', 'failure', row.name + ' missed its heartbeat deadline', now, 'ping');
-      entries.push({ event: 'missed', at: row.deadline!, id: failure.id, sequence: failure.sequence });
-      this.openIncident(row.id, row.name, now);
-    }
-    if (recovered) {
+    if (missed && !episode) {
+      // A late ping that answers the deadline before the alarm records the miss but never opens an incident
+      // or pages anyone for a failure that the same ping recovers (R4/S5).
+      entries.push({ event: 'received', at: now, revision: row.revision } as StoredHeartbeatEvent);
+      entries.push({ event: 'missed', at: row.deadline! });
+    } else if (episode) {
       recovery = this.recordTransition(row.id, 'heartbeat', 'recovery', row.name + ' heartbeat recovered', now, 'ping');
-      // Latest-first history: a boundary ping records both transitions in chronological order.
-      entries.unshift({ event: 'recovered', at: now, id: recovery.id, sequence: recovery.sequence });
+      entries.push({ event: 'recovered', at: now, id: recovery.id, sequence: recovery.sequence, revision: row.revision } as StoredHeartbeatEvent);
+      if (missed) entries.push({ event: 'missed', at: row.deadline! });
       this.closeIncident(row.id, now);
+    } else {
+      entries.push({ event: 'received', at: now, revision: row.revision } as StoredHeartbeatEvent);
     }
-    if (!missed && !recovered) entries.push({ event: 'received', at: now });
-    // Record failure before recovery so maintenance suppression never resurrects a recovered failure.
-    if (missed) this.heartbeatAlert(row, 'failure', now, failure);
-    if (recovered) this.heartbeatAlert(row, 'recovery', now, recovery);
+    if (recovery) this.heartbeatAlert(row, 'recovery', now, recovery);
     this.db.write(`UPDATE heartbeats SET last_ping = ?, deadline = ?, state = 'healthy',
       last_missed = ?, last_recovered = ?, history = ? WHERE id = ?`, now, now + (row.interval + row.grace) * minute,
-      missed ? row.deadline : row.last_missed, recovered ? now : row.last_recovered,
+      missed ? row.deadline : row.last_missed, recovery ? now : row.last_recovered,
       JSON.stringify(this.history(row, entries)), id);
   }
   heartbeatDue() {
@@ -443,41 +494,42 @@ export class Monitoring {
       ...this.db.rows<{ id: string }>('SELECT id FROM jobs WHERE pending_failure_id IS NOT NULL AND deleted = 0'),
     ].map(row => row.id));
     if (!pending.size) return Infinity;
-    const windows: { subjects: string[]; ends: number }[] = [];
-    for (const window of this.db.rows<{ subjects: string; ends: number }>(
-      'SELECT subjects, ends FROM maintenance WHERE starts <= ? AND ends > ? ORDER BY starts, id', now, now)) {
-      try {
-        const subjects = JSON.parse(window.subjects) as unknown;
-        if (Array.isArray(subjects)) windows.push({ subjects: subjects.filter((id): id is string => typeof id === 'string'), ends: window.ends });
-      } catch { /* Ignore malformed legacy window subjects. */ }
-    }
+    const windows = this.windowsNow(now);
     let wait: number | null = null;
     for (const subject of pending) {
-      let ends: number | null = null;
-      for (const window of windows) {
-        if (window.subjects.includes(subject)) ends = ends === null ? window.ends : Math.max(ends, window.ends);
-      }
-      // A cancelled or already-ended window leaves pending failures due immediately.
+      const ends = this.windowEnd(subject, windows);
+      // An uncovered row is processed by the alarm that asked, so it is due now. Everything else
+      // waits for the earliest window end instead of re-arming a no-progress 5 ms alarm (M8).
       if (ends === null) return 0;
       wait = wait === null ? ends : Math.min(wait, ends);
     }
-    return wait ?? 0;
+    return wait ?? Infinity;
   }
   /** Reevaluate failure alerts that maintenance suppressed once the window is over (M02). */
   reevaluateMaintenance(now: number) {
     let changed = false;
+    const windows = this.windowsNow(now);
     const clearHeartbeat = (id: string) => {
       this.db.write('UPDATE heartbeats SET pending_failure_id = NULL WHERE id = ?', id);
       changed = true;
     };
-    for (const row of this.db.rows<HeartbeatRow & { pending_failure_id: string | null }>(
-      'SELECT * FROM heartbeats WHERE pending_failure_id IS NOT NULL LIMIT 20')) {
+    // Every uncovered row is processed in this alarm; covered rows stay in one bounded batch (M8).
+    const heartbeatPlan = this.db.rows<HeartbeatRow>('SELECT * FROM heartbeats WHERE pending_failure_id IS NOT NULL')
+      .map(row => ({ row, ends: this.windowEnd(row.id, windows) }))
+      .sort((a, b) => Number(a.ends !== null) - Number(b.ends !== null));
+    let coveredHeartbeats = 0;
+    for (const { row, ends } of heartbeatPlan) {
+      if (ends !== null && coveredHeartbeats++ >= 20) continue;
       const pending = row.pending_failure_id;
-      if (!pending) continue;
-      if (row.state !== 'overdue' || this.inMaintenance(row.id, now)) {
-        if (row.state !== 'overdue') clearHeartbeat(row.id);
+      if (!pending) {
+        clearHeartbeat(row.id);
         continue;
       }
+      if (row.state !== 'overdue') {
+        clearHeartbeat(row.id);
+        continue;
+      }
+      if (ends !== null) continue;
       const transition = this.db.one<{ detail: string | null; sequence: number }>(
         'SELECT detail, sequence FROM monitor_transitions WHERE id = ?', pending);
       const newer = transition && this.db.one(
@@ -491,9 +543,7 @@ export class Monitoring {
       }
       // Suppressed deliveries never reached a recipient; replace them with the reevaluated delivery.
       this.db.write("DELETE FROM deliveries WHERE event_id = ? AND error = 'Suppressed by maintenance' AND finished IS NOT NULL AND lease IS NULL", pending);
-      const run = crypto.randomUUID();
-      this.db.write(`INSERT INTO runs (id, job_id, job_name, revision, source, scheduled, state, finished)
-        VALUES (?, ?, ?, 0, 'heartbeat-failure', ?, 'heartbeat', ?)`, run, row.id, row.name, now, now);
+      const run = this.alertRun(row.id, row.name, 'heartbeat-failure', now);
       this.deliver(run, policy, 'failure', transition.detail ?? row.name + ' missed its heartbeat deadline', now, pending);
       clearHeartbeat(row.id);
     }
@@ -501,23 +551,34 @@ export class Monitoring {
       this.db.write('UPDATE jobs SET pending_failure_id = NULL WHERE id = ?', id);
       changed = true;
     };
-    for (const job of this.db.rows<JobRow>('SELECT * FROM jobs WHERE pending_failure_id IS NOT NULL LIMIT 20')) {
+    const jobPlan = this.db.rows<JobRow>('SELECT * FROM jobs WHERE pending_failure_id IS NOT NULL')
+      .map(job => ({ job, ends: this.windowEnd(job.id, windows) }))
+      .sort((a, b) => Number(a.ends !== null) - Number(b.ends !== null));
+    let coveredJobs = 0;
+    for (const { job, ends } of jobPlan) {
+      if (ends !== null && coveredJobs++ >= 20) continue;
       const pending = job.pending_failure_id;
-      if (!pending) continue;
+      if (!pending) {
+        clearJob(job.id);
+        continue;
+      }
       if (job.deleted || job.failures === 0 || job.last === 'success') {
         clearJob(job.id);
         continue;
       }
-      if (this.inMaintenance(job.id, now)) continue;
+      if (ends !== null) continue;
       const transition = this.db.one<{ detail: string | null; sequence: number; batch: string | null }>(
         'SELECT detail, sequence, batch FROM monitor_transitions WHERE id = ?', pending);
       const newer = transition && this.db.one(
         'SELECT 1 FROM monitor_transitions WHERE subject = ? AND sequence > ? LIMIT 1', job.id, transition.sequence);
       const config = this.db.config(job);
       const policy = config.notificationMode === 'default' ? this.db.notificationDefaults() : config;
-      const events = (['failure', ...(job.failures >= policy.threshold ? ['repeated'] : [])] as ('failure' | 'repeated')[])
-        .filter(event => policy.events.includes(event));
-      if (!transition || newer || config.notificationMode === 'off' || !policy.notificationIds.length || !events.length) {
+      const targets = Array.isArray(policy.notificationIds) ? policy.notificationIds : [];
+      const selected = Array.isArray(policy.events) ? policy.events : [];
+      const threshold = typeof policy.threshold === 'number' ? policy.threshold : 3;
+      const events = (['failure', ...(repeatedFailure(job.failures, threshold) ? ['repeated'] : [])] as ('failure' | 'repeated')[])
+        .filter(event => selected.includes(event));
+      if (!transition || newer || config.notificationMode === 'off' || !targets.length || !events.length) {
         clearJob(job.id);
         continue;
       }
@@ -535,7 +596,7 @@ export class Monitoring {
           AND (error IS NULL OR error <> 'Suppressed by maintenance') LIMIT 1`, pending, event)) continue;
         const message = event === 'repeated' ? job.name + ' has failed ' + job.failures + ' times in a row'
           : job.name + ' failed';
-        this.deliver(run, policy, event, message, now, pending);
+        this.deliver(run, { ...policy, notificationIds: targets }, event, message, now, pending);
       }
       clearJob(job.id);
     }
@@ -551,6 +612,20 @@ export class Monitoring {
       this.heartbeatAlert({ ...row, state: 'overdue' }, 'failure', now, transition);
     }
   }
+  /** Insert a finished run for a heartbeat alert without aborting on the runs unique key (R18). */
+  private alertRun(subject: string, name: string, source: string, now: number) {
+    const run = crypto.randomUUID();
+    for (let offset = 0; offset < 5; offset++) {
+      const inserted = this.db.write(`INSERT INTO runs (id, job_id, job_name, revision, source, scheduled, state, finished)
+        VALUES (?, ?, ?, 0, ?, ?, 'heartbeat', ?) ON CONFLICT(job_id, revision, source, scheduled) DO NOTHING`,
+        run, subject, name, source, now + offset, now);
+      if (inserted) return run;
+    }
+    // Pathological density: give the source a suffix instead of throwing from the alarm transaction.
+    this.db.write(`INSERT INTO runs (id, job_id, job_name, revision, source, scheduled, state, finished)
+      VALUES (?, ?, ?, 0, ?, ?, 'heartbeat', ?)`, run, subject, name, source + ':' + run.slice(0, 8), now, now);
+    return run;
+  }
   private heartbeatAlert(row: HeartbeatRow, event: HeartbeatAlertEvent, now: number, transition?: Transition) {
     const policy = this.heartbeatDeliveryPolicy(row);
     if (!transition || !policy.notificationIds.length || !policy.events.includes(event)) return;
@@ -563,10 +638,8 @@ export class Monitoring {
       }
       return;
     }
-    const run = crypto.randomUUID();
     // Attach queued deliveries to a finished transition so existing delivery retention applies.
-    this.db.write(`INSERT INTO runs (id, job_id, job_name, revision, source, scheduled, state, finished)
-      VALUES (?, ?, ?, 0, ?, ?, 'heartbeat', ?)`, run, row.id, row.name, 'heartbeat-' + event, now, now);
+    const run = this.alertRun(row.id, row.name, 'heartbeat-' + event, now);
     this.db.invalidateCleanup(now);
     this.deliver(run, policy, event,
       row.name + (event === 'failure' ? ' missed its heartbeat deadline' : ' heartbeat recovered'), now, transition.id);

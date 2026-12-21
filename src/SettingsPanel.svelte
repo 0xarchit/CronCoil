@@ -158,11 +158,19 @@
       const data = await api<unknown>('export');
       const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
       const href = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = href;
-      link.download = 'croncoil-export.json';
-      link.click();
-      URL.revokeObjectURL(href);
+      try {
+        const link = document.createElement('a');
+        link.href = href;
+        link.download = 'croncoil-export.json';
+        link.rel = 'noopener';
+        link.style.display = 'none';
+        // Some browsers only start the download for a connected anchor; revoke after it has begun (L28).
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      } finally {
+        setTimeout(() => URL.revokeObjectURL(href), 1000);
+      }
     }, 'Workspace exported.');
   }
   function importWorkspace(event: SubmitEvent) {

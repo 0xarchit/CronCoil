@@ -1,0 +1,198 @@
+// Regression coverage for the Code Review 2 queue findings owned by this change set:
+// L3 (attempt evidence), L4 (expired one-time bookkeeping), M5 (generation isolation),
+// R11 (interrupted is not a failure) and R16 (Retry-After and jitter).
+import assert from 'node:assert/strict';
+import { mkdtemp } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { before, test } from 'node:test';
+import { backoff, retryDelay } from '../worker/engine.ts';
+import { bundleWorker, eventually, openDatabase, owner, receiver, runtime, sessionClient, putSettings } from './runtime.mjs';
+
+before(bundleWorker);
+
+async function login(mf) {
+  const api = sessionClient(mf);
+  const response = await api('login', 'POST', { token: owner });
+  assert.equal(response.status, 200);
+  return api;
+}
+
+async function preferences(api, changes = {}) {
+  const { result } = await api('settings');
+  const response = await putSettings(api, { ...result, ...changes });
+  assert.equal(response.status, 200);
+  return response.result;
+}
+
+test('R16 · Retry-After wins over backoff, stays under the one-hour cap and jitter only delays', () => {
+  // A server-directed delay is honored even when the configured backoff is much larger.
+  assert.equal(retryDelay(3_600_000, 1, false, 5_000, () => 0), 5_000);
+  assert.equal(retryDelay(30_000, 1, true, 300_000, () => 0.5), 315_000);
+  assert.equal(retryDelay(30_000, 1, true, 7_200_000, () => 0), 3_600_000);
+  // Without Retry-After the configured backoff applies, spread upward but never shortened.
+  assert.equal(retryDelay(30_000, 3, true, null, () => 0), backoff(30_000, 3, true));
+  assert.equal(retryDelay(30_000, 3, true, null, () => 0.5), 126_000);
+  const spread = retryDelay(30_000, 3, true, null, () => 0.999);
+  assert.ok(spread > backoff(30_000, 3, true) && spread <= 132_000);
+  assert.ok(retryDelay(30_000, 1, true, 300_000, () => 0.999) >= 300_000, 'never earlier than the server asks');
+});
+
+test('M5/L3 · a superseded queued run counts only dispatched attempts and its alert is suppressed', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'review2-superseded-'));
+  let mf = await runtime({ persist });
+  t.after(() => mf?.dispose());
+  let api = await login(mf);
+  await preferences(api, { allowlist: [receiver] });
+  const notification = (await api('notifications', 'POST', {
+    type: 'webhook', name: 'Generation fixture', url: 'https://' + receiver + '/notify',
+  })).result;
+  const created = await api('jobs', 'POST', {
+    name: 'Superseded run', enabled: false,
+    schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 60 } },
+    request: { url: 'https://' + receiver + '/old' },
+    notificationIds: [notification.id], notificationMode: 'custom',
+  });
+  assert.equal(created.status, 201);
+  await mf.dispose();
+  mf = undefined;
+
+  const runId = crypto.randomUUID();
+  const deliveryId = crypto.randomUUID();
+  const now = Date.now();
+  const db = await openDatabase(persist);
+  try {
+    const job = db.prepare('SELECT execution_revision FROM jobs WHERE id = ?').get(created.result.id);
+    // The run belongs to the previous execution generation and its second attempt was never dispatched.
+    db.prepare(`INSERT INTO runs (id, job_id, job_name, revision, source, scheduled, state)
+      VALUES (?, ?, ?, ?, 'manual', ?, 'queued')`)
+      .run(runId, created.result.id, created.result.name, job.execution_revision - 1, now - 5000);
+    db.prepare('INSERT INTO pending (run_id, due, attempt) VALUES (?, ?, 2)').run(runId, now - 1000);
+    db.prepare(`INSERT INTO attempts (id, run_id, job_id, job_name, source, scheduled, started, finished, drift, attempt, outcome)
+      VALUES (?, ?, ?, ?, 'manual', ?, ?, ?, 0, 1, 'failure')`)
+      .run(crypto.randomUUID(), runId, created.result.id, created.result.name, now - 5000, now - 5000, now - 4000);
+    db.prepare(`INSERT INTO deliveries (id, run_id, target, event, message, due, target_revision)
+      VALUES (?, ?, ?, 'failure', 'old generation alert', ?, 1)`)
+      .run(deliveryId, runId, notification.id, now - 1000);
+  } finally { db.close(); }
+
+  mf = await runtime({ persist });
+  api = await login(mf);
+  await api('session');
+  const run = await eventually(async () => {
+    const response = await api('jobs/' + created.result.id + '/runs?run=' + runId);
+    return response.status === 200 ? response.result.run : undefined;
+  }, 15000);
+  assert.equal(run.state, 'cancelled');
+  assert.equal(run.attempts, 1, 'the never-dispatched pending attempt is not counted');
+  const history = (await api('jobs/' + created.result.id + '/runs')).result.rows.find(row => row.id === runId);
+  assert.equal(history.reason, 'Superseded by a new job configuration');
+  const job = (await api('jobs/' + created.result.id)).result;
+  assert.equal(job.failures, 0, 'an old generation does not touch current counters');
+  const delivery = await eventually(async () =>
+    (await api('notifications')).result.deliveries.find(row => row.id === deliveryId && row.finished != null));
+  assert.equal(delivery.error, 'Alert superseded by a new job configuration');
+
+  await mf.dispose();
+  mf = undefined;
+  const check = await openDatabase(persist);
+  try {
+    assert.equal(check.prepare('SELECT COUNT(*) AS count FROM attempts WHERE run_id = ?').get(runId).count, 1);
+  } finally { check.close(); }
+});
+
+test('L4 · a scheduled one-time run that expires before dispatch is recorded as missed', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'review2-once-expired-'));
+  let mf = await runtime({ persist });
+  t.after(() => mf?.dispose());
+  let api = await login(mf);
+  await preferences(api, { allowlist: [receiver] });
+  const created = await api('jobs', 'POST', {
+    name: 'Expired once', enabled: true,
+    schedule: { timezone: 'UTC', kind: { type: 'once', at: Date.now() + 120_000 } },
+    request: { url: 'https://' + receiver + '/once' },
+  });
+  assert.equal(created.status, 201);
+  await mf.dispose();
+  mf = undefined;
+
+  const runId = crypto.randomUUID();
+  const now = Date.now();
+  const db = await openDatabase(persist);
+  try {
+    const job = db.prepare('SELECT execution_revision, config FROM jobs WHERE id = ?').get(created.result.id);
+    const config = JSON.parse(job.config);
+    // Keep the persisted schedule renderable: once.at must stay inside [start, end).
+    config.schedule.kind.at = now - 5000;
+    config.schedule.end = now - 1000;
+    db.prepare('UPDATE jobs SET config = ?, next = ? WHERE id = ?')
+      .run(JSON.stringify(config), now - 500, created.result.id);
+    db.prepare(`INSERT INTO runs (id, job_id, job_name, revision, source, scheduled, state)
+      VALUES (?, ?, ?, ?, 'scheduled', ?, 'queued')`)
+      .run(runId, created.result.id, created.result.name, job.execution_revision, now - 500);
+    db.prepare('INSERT INTO pending (run_id, due, attempt) VALUES (?, ?, 1)').run(runId, now - 500);
+  } finally { db.close(); }
+
+  mf = await runtime({ persist });
+  api = await login(mf);
+  await api('session');
+  const job = await eventually(async () => {
+    const { result } = await api('jobs/' + created.result.id);
+    return result.state === 'completed' ? result : undefined;
+  }, 15000);
+  assert.equal(job.next, null);
+  assert.equal(job.scheduleOutcome, 'missed');
+  assert.equal(job.failures, 0, 'a missed occurrence is not a failure');
+  const run = (await api('jobs/' + created.result.id + '/runs')).result.rows.find(row => row.id === runId);
+  assert.equal(run.state, 'cancelled');
+  assert.equal(run.scheduleOutcome, 'missed');
+});
+
+test('R11 · an interrupted recovery records unknown delivery without a failure streak, incident or alert', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'review2-interrupted-'));
+  let mf = await runtime({ persist });
+  t.after(() => mf?.dispose());
+  let api = await login(mf);
+  await preferences(api, { allowlist: [receiver] });
+  const notification = (await api('notifications', 'POST', {
+    type: 'webhook', name: 'Interrupted fixture', url: 'https://' + receiver + '/notify',
+  })).result;
+  const created = await api('jobs', 'POST', {
+    name: 'Interrupted', enabled: false,
+    schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 60 } },
+    monitor: { enabled: true, failureThreshold: 1, recoveryThreshold: 1 },
+    notificationIds: [notification.id], notificationMode: 'custom', events: ['failure'],
+    request: { url: 'https://' + receiver + '/slow', retries: 0 },
+  });
+  assert.equal(created.status, 201);
+  await mf.dispose();
+  mf = undefined;
+
+  // Simulate a Worker eviction after the request started but before its result was finalized.
+  const runId = crypto.randomUUID();
+  const expired = Date.now() - 1000;
+  const db = await openDatabase(persist);
+  try {
+    const job = db.prepare('SELECT execution_revision FROM jobs WHERE id = ?').get(created.result.id);
+    db.prepare(`INSERT INTO runs (id, job_id, job_name, revision, source, scheduled, state)
+      VALUES (?, ?, ?, ?, 'manual', ?, 'queued')`)
+      .run(runId, created.result.id, created.result.name, job.execution_revision, expired - 5000);
+    db.prepare('INSERT INTO pending (run_id, due, attempt, lease, lease_until) VALUES (?, ?, 1, ?, ?)')
+      .run(runId, expired - 5000, 'expired-lease', expired);
+  } finally { db.close(); }
+
+  mf = await runtime({ persist });
+  api = await login(mf);
+  await api('session');
+  const evidence = await eventually(async () => {
+    const response = await api('jobs/' + created.result.id + '/runs?run=' + runId);
+    return response.status === 200 ? response.result : undefined;
+  }, 15000);
+  assert.equal(evidence.run.state, 'interrupted');
+  assert.equal(evidence.attempts.length, 1);
+  assert.equal(evidence.attempts[0].outcome, 'interrupted');
+  const job = (await api('jobs/' + created.result.id)).result;
+  assert.equal(job.failures, 0, 'delivery unknown does not increment the failure streak');
+  assert.equal(job.last, 'interrupted');
+  assert.equal((await api('monitoring')).result.openCount, 0, 'no incident is opened');
+  assert.equal((await api('notifications')).result.deliveries.length, 0, 'no failure alert is queued');
+});

@@ -178,3 +178,15 @@ export function backoff(delay: number, attempt: number, exponential: boolean) {
   const factor = exponential ? 2 ** Math.min(10, Math.max(0, attempt - 1)) : 1;
   return Math.min(3_600_000, delay * factor);
 }
+
+/**
+ * Delay before a job run is retried. A server-provided Retry-After wins over the configured
+ * backoff, both stay under the one-hour cap, and upward-only jitter de-synchronizes jobs
+ * without ever retrying earlier than the server asked (R16).
+ */
+export function retryDelay(delay: number, attempt: number, exponential: boolean,
+    retryAfter?: number | null, random: () => number = Math.random) {
+  const base = typeof retryAfter === 'number' && Number.isFinite(retryAfter) && retryAfter >= 0
+    ? Math.min(retryAfter, 3_600_000) : backoff(delay, attempt, exponential);
+  return Math.min(3_600_000, Math.round(base * (1 + random() * 0.1)));
+}

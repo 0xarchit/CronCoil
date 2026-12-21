@@ -85,8 +85,24 @@ jobs:
           fi
           npmrc="$RUNNER_TEMP/croncoil-stage.npmrc"
           printf '%s\n' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' > "$npmrc"
+          # Never move the latest dist-tag backwards: an older maintenance release gets its own tag.
+          tag=latest
+          published=""
+          if ! published="$(npm view croncoil@latest version --registry=https://registry.npmjs.org --prefer-online 2>/dev/null)"; then
+            published=""
+          fi
+          if [[ -n "$published" ]]; then
+            order="$(node --input-type=module -e '
+              import { compare } from "./cli/release.mjs";
+              console.log(compare(process.argv[1], process.argv[2]));
+            ' "$RELEASE_VERSION" "$published")"
+            if [[ "$order" -lt 0 ]]; then
+              tag=maintenance
+            fi
+          fi
+          echo "Publishing croncoil@$RELEASE_VERSION with dist-tag $tag (latest is ${published:-not published})."
           NPM_CONFIG_USERCONFIG="$npmrc" npm stage publish ".wrangler/cli-release/croncoil-$RELEASE_VERSION.tgz" \
-            --registry=https://registry.npmjs.org --access public --tag latest --ignore-scripts
+            --registry=https://registry.npmjs.org --access public --tag "$tag" --ignore-scripts
   public-npm:
     needs: stage
     runs-on: ubuntu-latest

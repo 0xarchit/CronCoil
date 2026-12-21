@@ -142,16 +142,46 @@ async function current(api, account, name, tag) {
   return api.active(account, worker);
 }
 
-async function switchVersion(api, account, worker, versionId) {
+export class DeploymentConflictError extends Error {
+  constructor(message, details = {}) {
+    super(message);
+    this.name = 'DeploymentConflictError';
+    this.code = 'concurrent_deployment';
+    Object.assign(this, details);
+  }
+}
+
+export async function switchVersion(api, account, worker, versionId, expectedDeployment) {
+  // Re-read immediately before the POST so a deployment that landed after the
+  // baseline check is not silently overwritten.
+  if (expectedDeployment) {
+    const before = await current(api, account, worker.id, worker.tag);
+    if (before?.deploymentId !== expectedDeployment) {
+      throw new DeploymentConflictError('Active deployment changed to ' + (before?.deploymentId ?? 'none') +
+        ' before switching (expected ' + expectedDeployment + '). Another deployment may be in progress; review Cloudflare Deployments and run update again.',
+        { expected: expectedDeployment, active: before?.deploymentId ?? null });
+    }
+  }
+  let promotedId;
   try {
     const promoted = await api.promote(account, worker.id, versionId);
-    if (promoted?.id) return promoted.id;
+    promotedId = promoted?.id;
   }
   catch {
     // A failed reply can follow a successful switch. Reconcile through a read.
   }
   const state = await current(api, account, worker.id, worker.tag);
-  if (state?.versionId !== versionId) throw new Error('Could not confirm deployment. Inspect the active Cloudflare deployment before retrying.');
+  if (state?.versionId !== versionId) {
+    throw new DeploymentConflictError('Could not confirm deployment: the active version is ' +
+      (state?.versionId ?? 'unknown') + ', not the requested ' + versionId + '. Inspect Cloudflare Deployments before retrying.',
+      { requested: versionId, promoted: promotedId ?? null, active: state?.versionId ?? null });
+  }
+  // A successful reply is not enough: confirm the deployment it named is the one now active.
+  if (promotedId && state.deploymentId !== promotedId) {
+    throw new DeploymentConflictError('Cloudflare reported deployment ' + promotedId + ' but ' + state.deploymentId +
+      ' is active now. Another deployment may have superseded this switch; inspect Cloudflare Deployments.',
+      { requested: versionId, promoted: promotedId, active: state.deploymentId });
+  }
   return state.deploymentId;
 }
 
@@ -167,6 +197,15 @@ function showTarget(io, account, worker, release, installed, url) {
   if (installed) io.print('Installed Worker release: ' + installed);
   io.print('Selected Worker release: ' + release);
   if (url) io.print('Dashboard: ' + url);
+}
+
+// A recovered pending deployment is only "verified" for the release it actually runs.
+export function pendingDeploymentLines(activeRelease, selectedRelease, url) {
+  if (activeRelease === selectedRelease) return ['Deployment verified: ' + url + '/login'];
+  return [
+    'Pending Worker verified: ' + url + '/login is running ' + activeRelease + '.',
+    'The selected release ' + selectedRelease + ' is not installed yet. Run update to install it.',
+  ];
 }
 
 async function reportCredentials(io, options, journal) {
@@ -223,7 +262,7 @@ async function deploy(options, ctx) {
           journal.backup + '. ' + backupManualInstructions(journal.backup));
       }
       await journal.saveRecord({ uuid: active.uuid, tag: occupied.tag, url });
-      io.print('Deployment verified: ' + url + '/login');
+      for (const line of pendingDeploymentLines(active.release, release.version, url)) io.print(line);
       await reportCredentials(io, options, journal);
       return;
     }
@@ -275,32 +314,38 @@ async function deploy(options, ctx) {
   });
 }
 
-async function verifyPending({ api, account, io, journal, worker, baseline, saved, headers }) {
+export async function verifyPending({ api, account, io, journal, worker, baseline, saved, headers }) {
   const url = saved.url ?? await api.dashboard(account.id, worker.id);
   const candidate = saved.candidate;
   const expectedRelease = saved.candidateRelease ?? baseline.release;
   const checkScheduler = saved.schedulerHealth === true;
   const activeBefore = await current(api, account.id, worker.id, worker.tag);
-  if (activeBefore?.versionId !== candidate) {
+  // A version match alone never proves ownership: the install id must match too.
+  if (activeBefore?.versionId !== candidate || activeBefore.uuid !== saved.uuid) {
     throw new Error('Active deployment changed before pending verification could run. Run update again to review the new baseline.');
   }
   const live = await io.stage(checkScheduler ? 'Rechecking the pending live dashboard and scheduler.' : 'Rechecking the pending live dashboard.',
     () => probe(io, url, expectedRelease, { headers, checkScheduler }), result => result === 'ready');
   const active = await current(api, account.id, worker.id, worker.tag);
-  if (live === 'ready' && active?.versionId === candidate && active.uuid === saved.uuid &&
-      (!saved.promoted || active.deploymentId === saved.promoted)) {
-    await journal.saveRecord({ uuid: saved.uuid, tag: saved.tag, url, previous: saved.previous, candidate, verifiedAt: Date.now() });
+  const ownsActive = active?.versionId === candidate && active.uuid === saved.uuid;
+  if (ownsActive && active.deploymentId !== saved.promoted) {
+    // Re-promoting the same candidate only changes the deployment id. Reconcile
+    // the journal from the owned active deployment instead of requiring the old id.
+    saved = { ...saved, promoted: active.deploymentId, reconciledAt: Date.now() };
+    await journal.saveRecord(saved);
+  }
+  if (live === 'ready' && ownsActive) {
+    await journal.saveRecord({ uuid: saved.uuid, tag: saved.tag, url, previous: saved.previous,
+      candidate, promoted: saved.promoted, verifiedAt: Date.now() });
     io.print('Verified ' + expectedRelease + ': ' + url);
     return;
   }
   if (live === 'ready') {
     throw new Error('Pending update could not be confirmed because the active deployment changed. Inspect Cloudflare Deployments.');
   }
-  const owned = active?.versionId === candidate && active.uuid === saved.uuid &&
-    !!saved.promoted && active.deploymentId === saved.promoted;
   if (live === 'failed' || live === 'incompatible') {
-    if (owned && saved.rollbackCompatible && saved.previous) {
-      const rollback = await switchVersion(api, account.id, worker, saved.previous);
+    if (ownsActive && saved.rollbackCompatible && saved.previous) {
+      const rollback = await switchVersion(api, account.id, worker, saved.previous, active.deploymentId);
       const restored = await current(api, account.id, worker.id, worker.tag);
       if (restored?.versionId === saved.previous && restored.deploymentId === rollback) {
         await journal.saveRecord({ uuid: saved.uuid, tag: saved.tag, url, previous: saved.previous, candidate, rolledBackAt: Date.now() });
@@ -311,7 +356,7 @@ async function verifyPending({ api, account, io, journal, worker, baseline, save
       throw new Error('Rollback could not be verified. Inspect Cloudflare Deployments. Previous version: ' + saved.previous);
     }
     throw new Error('Pending live update could not be rolled back safely (' +
-      (owned ? 'rollback compatibility is not confirmed' : 'candidate deployment ownership is not confirmed') +
+      (ownsActive ? 'rollback compatibility is not confirmed' : 'candidate deployment ownership is not confirmed') +
       '). Inspect Cloudflare Deployments. Previous version: ' + (saved.previous ?? 'unknown'));
   }
   if (live === 'unavailable') {
@@ -437,22 +482,40 @@ async function update(options, ctx) {
       throw new Error('Candidate release or runtime flags do not match the update');
     }
     if (headers && /^[a-f0-9]{8}-/i.test(candidate)) {
-      const preview = new URL(url);
-      preview.hostname = candidate.slice(0, 8) + '-' + preview.hostname;
-      const previewStatus = await probe(io, preview, release.version, { headers });
-      if (previewStatus !== 'ready') throw new Error('Protected Version URL health check failed');
+      // Never enable preview URLs just for the probe: only use them when the Worker already has them.
+      const previews = await api.previewUrls(account.id, worker.id);
+      if (!previews) {
+        io.print('Version preview URLs are disabled for this Worker; skipping the protected preview probe. ' +
+          'The live Access-authenticated health check still runs after promotion.');
+      } else {
+        const preview = new URL(url);
+        preview.hostname = candidate.slice(0, 8) + '-' + preview.hostname;
+        const previewStatus = await probe(io, preview, release.version, { headers });
+        if (previewStatus !== 'ready') throw new Error('Protected Version URL health check failed');
+      }
     }
     await requireBaseline();
     const pendingRecord = {
       uuid: baseline.uuid, tag: worker.tag, url,
       previous: baseline.versionId, previousRelease: baseline.release,
+      baselineDeployment: baseline.deploymentId,
       candidate, candidateRelease: release.version,
       schedulerHealth: release.schedulerHealth, rollbackCompatible: release.rollbackCompatible,
       pendingVerification: true,
     };
     await journal.saveRecord(pendingRecord);
-    await requireBaseline();
-    const promoted = await io.stage('Candidate checks passed. Switching production traffic.', () => switchVersion(api, account.id, worker, candidate));
+    let promoted;
+    try {
+      promoted = await io.stage('Candidate checks passed. Switching production traffic.',
+        () => switchVersion(api, account.id, worker, candidate, baseline.deploymentId));
+    } catch (error) {
+      if (error?.code === 'concurrent_deployment') {
+        await journal.saveRecord({ ...pendingRecord, conflict: {
+          expected: baseline.deploymentId, active: error.active ?? null, promoted: error.promoted ?? null, at: Date.now(),
+        } });
+      }
+      throw error;
+    }
     await journal.saveRecord({ ...pendingRecord, promoted });
     const live = await io.stage(release.schedulerHealth ? 'Checking the live dashboard and scheduler.' : 'Checking the live dashboard.',
       () => probe(io, url, release.version, { headers, checkScheduler: release.schedulerHealth }), result => result === 'ready');
@@ -465,7 +528,7 @@ async function update(options, ctx) {
     }
     if ((live === 'failed' || live === 'incompatible') && active?.versionId === candidate &&
         active.uuid === baseline.uuid && active.deploymentId === promoted && release.rollbackCompatible) {
-      const rollback = await switchVersion(api, account.id, worker, baseline.versionId);
+      const rollback = await switchVersion(api, account.id, worker, baseline.versionId, active.deploymentId);
       const restored = await current(api, account.id, worker.id, worker.tag);
       if (restored?.versionId === baseline.versionId && restored.deploymentId === rollback) {
         await journal.saveRecord({ uuid: baseline.uuid, tag: worker.tag, url, previous: baseline.versionId, candidate, rolledBackAt: Date.now() });
@@ -525,7 +588,8 @@ export async function run(args, overrides = {}) {
     ]));
     io.print('Latest Worker release: ' + (options.release ? latest ?? 'unavailable' : release.version));
     io.print('Checking Cloudflare access and available accounts.');
-    const token = await (overrides.authenticate ?? authenticate)(env, io.interactive && !options['dry-run']);
+    const token = await (overrides.authenticate ?? authenticate)(env, io.interactive && !options['dry-run'],
+      message => io.print(message));
     const api = cloudflare(token, fetcher);
     const accounts = await io.stage('Reading available Cloudflare accounts.', () => api.accounts());
     const account = requested ? accounts.find(row => row.id === requested) :

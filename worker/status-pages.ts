@@ -28,6 +28,9 @@ type ProjectionScope = 'list' | 'detail' | 'public';
 const HISTORY_TTL = 5 * 60_000;
 const HEALTH_TTL = 30_000;
 const INCIDENT_LIMIT = 200;
+// Archived incidents are an audit-adjacent trail kept separately from execution-log retention.
+// Each page keeps at most this many; the oldest archive rows are pruned as new ones are archived.
+export const INCIDENT_ARCHIVE_LIMIT = 500;
 const INCIDENT_PAGE = 50;
 const OPEN_BATCH = 100;
 const OPEN_BATCHES = 20;
@@ -56,12 +59,23 @@ const finite = (value: unknown, fallback: number, low: number, high: number) =>
   typeof value === 'number' && Number.isFinite(value) && value >= low && value <= high ? Math.floor(value) : fallback;
 const optionalFinite = (value: unknown, low: number, high: number) =>
   typeof value === 'number' && Number.isFinite(value) && value >= low && value <= high ? Math.floor(value) : null;
+function validTimezone(value: unknown): value is string {
+  if (typeof value !== 'string' || !value || value.length > 64) return false;
+  try { new Intl.DateTimeFormat('en', { timeZone: value }).format(0); return true; }
+  catch { return false; }
+}
+const settingFields = ['title', 'description', 'logo', 'theme', 'timezone', 'layout', 'published', 'showLatency', 'historyDays'] as const;
 
-function settings(input: Record<string, unknown>): Omit<StatusPageSettings, 'slug'> {
+function settings(input: Record<string, unknown>, full = false): Omit<StatusPageSettings, 'slug'> {
+  // Updates are full replacements: an omitted field would otherwise silently reset to its default.
+  if (full) {
+    for (const field of settingFields) if (input[field] == null) invalid(field + ' is required');
+    if (typeof input.published !== 'boolean') invalid('published is invalid');
+    if (typeof input.showLatency !== 'boolean') invalid('showLatency is invalid');
+  }
   const theme = choice(input.theme ?? 'system', ['system', 'light', 'dark'] as const, 'Theme');
   const timezone = string(input.timezone ?? 'UTC', 'Timezone', 64, 1);
-  try { new Intl.DateTimeFormat('en', { timeZone: timezone }).format(0); }
-  catch { invalid('Choose a valid timezone'); }
+  if (!validTimezone(timezone)) invalid('Choose a valid timezone');
   const logo = string(input.logo ?? '', 'Logo', 2048);
   if (logo) {
     let url: URL;
@@ -86,14 +100,14 @@ function component(input: Record<string, unknown>, id: string, label: string): S
     staleMinutes: optional(input.staleMinutes, 'Staleness in minutes', 1, 43_200) };
 }
 function parseComponent(value: unknown, fallbackId: string): StatusComponent {
-  const input = (value && typeof value === 'object' ? value : {}) as Partial<StatusComponent>;
+  const input = (value && typeof value === 'object' && !Array.isArray(value) ? value : {}) as Partial<StatusComponent>;
   return {
-    id: typeof input.id === 'string' ? input.id : fallbackId,
-    sourceId: typeof input.sourceId === 'string' ? input.sourceId : '',
+    id: typeof input.id === 'string' && input.id ? input.id.slice(0, 64) : fallbackId,
+    sourceId: typeof input.sourceId === 'string' ? input.sourceId.slice(0, 64) : '',
     sourceType: input.sourceType === 'heartbeat' ? 'heartbeat' : 'job',
-    label: typeof input.label === 'string' ? input.label : '',
-    description: typeof input.description === 'string' ? input.description : '',
-    group: typeof input.group === 'string' ? input.group : '',
+    label: typeof input.label === 'string' ? input.label.slice(0, 100) : '',
+    description: typeof input.description === 'string' ? input.description.slice(0, 500) : '',
+    group: typeof input.group === 'string' ? input.group.slice(0, 100) : '',
     visible: input.visible !== false,
     failureThreshold: finite(input.failureThreshold, 2, 1, 20),
     recoveryThreshold: finite(input.recoveryThreshold, 1, 1, 20),
@@ -104,27 +118,44 @@ function parseComponent(value: unknown, fallbackId: string): StatusComponent {
   };
 }
 function parseConfig(value: string): PageConfig {
-  const raw = JSON.parse(value) as Partial<PageConfig>;
+  let raw: Partial<PageConfig> = {};
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) raw = parsed as Partial<PageConfig>;
+  } catch { /* Tolerate malformed persisted state; defaults keep the page readable. */ }
   const removed = raw.removedComponents && typeof raw.removedComponents === 'object' && !Array.isArray(raw.removedComponents)
-    ? Object.fromEntries(Object.entries(raw.removedComponents).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
+    ? Object.fromEntries(Object.entries(raw.removedComponents)
+      .filter((entry): entry is [string, string] => typeof entry[1] === 'string' && entry[1].length > 0)
+      .map(([id, label]) => [id.slice(0, 64), label.slice(0, 100)]))
     : undefined;
+  const groups = Array.isArray(raw.groups) ? raw.groups.filter((group): group is string => typeof group === 'string')
+    .slice(0, 20).map(group => group.slice(0, 100)) : [];
+  const components = Array.isArray(raw.components) ? raw.components.slice(0, 30).flatMap((item, index) => {
+    try {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return [];
+      return [parseComponent(item, 'legacy-' + index)];
+    } catch { return []; }
+  }) : [];
   return {
-    title: typeof raw.title === 'string' ? raw.title : '',
-    description: typeof raw.description === 'string' ? raw.description : '',
-    logo: typeof raw.logo === 'string' ? raw.logo : '',
+    title: typeof raw.title === 'string' ? raw.title.slice(0, 100) : '',
+    description: typeof raw.description === 'string' ? raw.description.slice(0, 1000) : '',
+    logo: typeof raw.logo === 'string' ? raw.logo.slice(0, 2048) : '',
     theme: raw.theme === 'light' || raw.theme === 'dark' ? raw.theme : 'system',
     layout: raw.layout === 'compact' ? 'compact' : 'expanded',
     published: raw.published === true,
     showLatency: raw.showLatency === true,
     historyDays: raw.historyDays === 0 || raw.historyDays === 7 || raw.historyDays === 30 ? raw.historyDays : 7,
-    timezone: typeof raw.timezone === 'string' && raw.timezone ? raw.timezone : 'UTC',
-    groups: Array.isArray(raw.groups) ? raw.groups.filter((group): group is string => typeof group === 'string') : [],
-    components: Array.isArray(raw.components) ? raw.components.map((item, index) => parseComponent(item, 'legacy-' + index)) : [],
+    timezone: validTimezone(raw.timezone) ? raw.timezone : 'UTC',
+    groups, components,
     ...(removed && Object.keys(removed).length ? { removedComponents: removed } : {}),
   };
 }
 function parseIncident(value: string): StatusIncident {
-  const raw = JSON.parse(value) as Partial<StatusIncident>;
+  let raw: Partial<StatusIncident> = {};
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) raw = parsed as Partial<StatusIncident>;
+  } catch { /* A malformed incident row must not take down the page. */ }
   const componentIds = Array.isArray(raw.componentIds) ? raw.componentIds.filter((id): id is string => typeof id === 'string') : [];
   const componentLabels = raw.componentLabels && typeof raw.componentLabels === 'object' && !Array.isArray(raw.componentLabels)
     ? Object.fromEntries(Object.entries(raw.componentLabels).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
@@ -158,21 +189,39 @@ export class StatusPages {
   constructor(private db: Store, private monitoring: Monitoring) {}
 
   migrateLegacy(now: number) {
-    const old = this.db.get<StatusPage | null>('publicStatusPage', null);
-    if (!old || this.db.one('SELECT 1 FROM status_pages WHERE id = ? OR slug = ?', legacyId, old.slug)) return;
-    const components = old.entries.map(({ id, label }) => {
-      const alias = this.db.one<{ job_id: string }>('SELECT job_id FROM job_monitors WHERE id = ?', id);
-      const sourceId = alias?.job_id ?? id;
-      const sourceType = this.db.job(sourceId) || alias ? 'job' as const : 'heartbeat' as const;
-      return {
-        id: crypto.randomUUID(), sourceId, sourceType, label: typeof label === 'string' && label.trim() ? label.trim() : 'Service',
-        description: '', group: '', visible: true, failureThreshold: 2, recoveryThreshold: 1, successThreshold: null,
-        latencyThreshold: null, latencyPercentile: 95 as const, staleMinutes: null,
-      };
-    });
-    const config: PageConfig = { ...settings({ title: old.title, published: true, timezone: this.db.settings().timezone }), groups: [], components };
-    this.db.write('INSERT INTO status_pages VALUES (?, ?, 1, ?, ?)', legacyId, old.slug, now, JSON.stringify(config));
-    this.db.write("DELETE FROM settings WHERE key = 'publicStatusPage'");
+    let legacy: unknown;
+    try { legacy = this.db.get<unknown>('publicStatusPage', null); }
+    catch { return; } // Malformed JSON: leave the legacy row untouched instead of failing startup.
+    if (!legacy || typeof legacy !== 'object' || Array.isArray(legacy)) return;
+    const old = legacy as Partial<StatusPage>;
+    try {
+      const slug = typeof old.slug === 'string' && publicSlug.test(old.slug) ? old.slug : randomToken().slice(0, 22);
+      if (this.db.one('SELECT 1 FROM status_pages WHERE id = ? OR slug = ?', legacyId, slug)) return;
+      const components: StatusComponent[] = [];
+      for (const entry of (Array.isArray(old.entries) ? old.entries.slice(0, 30) : [])) {
+        try {
+          if (!entry || typeof entry !== 'object') continue;
+          const id = typeof entry.id === 'string' ? entry.id : '';
+          if (!id) continue;
+          const alias = this.db.one<{ job_id: string }>('SELECT job_id FROM job_monitors WHERE id = ?', id);
+          const sourceId = alias?.job_id ?? id;
+          const sourceType = this.db.job(sourceId) || alias ? 'job' as const : 'heartbeat' as const;
+          const label = typeof entry.label === 'string' && entry.label.trim() ? entry.label.trim().slice(0, 100) : 'Service';
+          components.push({
+            id: crypto.randomUUID(), sourceId: sourceId.slice(0, 64), sourceType, label,
+            description: '', group: '', visible: true, failureThreshold: 2, recoveryThreshold: 1, successThreshold: null,
+            latencyThreshold: null, latencyPercentile: 95 as const, staleMinutes: null,
+          });
+        } catch { /* Skip one unreadable legacy entry. */ }
+      }
+      let timezone = 'UTC';
+      try { const stored = this.db.settings().timezone; if (validTimezone(stored)) timezone = stored; }
+      catch { /* Fall back to UTC when preferences are unreadable. */ }
+      const title = typeof old.title === 'string' && old.title.trim() ? old.title.trim().slice(0, 100) : 'Service status';
+      const config: PageConfig = { ...settings({ title, published: true, timezone }), groups: [], components };
+      this.db.write('INSERT INTO status_pages VALUES (?, ?, 1, ?, ?)', legacyId, slug, now, JSON.stringify(config));
+      this.db.write("DELETE FROM settings WHERE key = 'publicStatusPage'");
+    } catch { /* Never abort Durable Object startup because a legacy singleton is malformed. */ }
   }
 
   private row(id: string) { return this.db.one<PageRow>('SELECT * FROM status_pages WHERE id = ?', id) ?? notFound(); }
@@ -235,7 +284,24 @@ export class StatusPages {
         VALUES (?, ?, ?, ?, ?, ?)`, row.id, pageId, row.started, row.resolved, now, row.config);
       this.db.write('DELETE FROM status_incidents WHERE id = ?', row.id);
     }
+    this.pruneArchive(pageId);
     return rows.length;
+  }
+  private pruneArchive(pageId: string) {
+    // Independent of execution-log retention: keep the newest INCIDENT_ARCHIVE_LIMIT rows per page.
+    this.db.write(`DELETE FROM status_incident_archive WHERE page_id = ? AND id NOT IN (
+      SELECT id FROM status_incident_archive WHERE page_id = ? ORDER BY started DESC, id DESC LIMIT ?)`,
+      pageId, pageId, INCIDENT_ARCHIVE_LIMIT);
+  }
+  private incidentComponentIds(pageId: string) {
+    const ids = new Set<string>();
+    for (const table of ['status_incidents', 'status_incident_archive'] as const) {
+      for (const row of this.db.rows<{ config: string }>(`SELECT config FROM ${table} WHERE page_id = ?`, pageId)) {
+        try { for (const id of parseIncident(row.config).componentIds) ids.add(id); }
+        catch { /* Ignore one malformed history row. */ }
+      }
+    }
+    return ids;
   }
   private summary(row: PageRow, config: PageConfig, health: PublicHealth): StatusPageSummary {
     const { components, groups: _, removedComponents: __, ...fields } = config;
@@ -265,12 +331,17 @@ export class StatusPages {
     const before = id ? this.row(id) : undefined;
     if (before && input.revision !== before.revision) throw new ApiError(409, 'conflict', 'This page changed. Reload it before saving.');
     if (!before && this.db.value('SELECT COUNT(*) AS value FROM status_pages') >= 20) invalid('Remove a status page first');
-    const slug = string(input.slug ?? before?.slug ?? '', 'Public URL slug', 64).trim() || randomToken().slice(0, 22);
+    // An empty slug keeps the current public URL on update; only creation generates one.
+    const requestedSlug = string(input.slug ?? '', 'Public URL slug', 64).trim();
+    const slug = requestedSlug || (before ? before.slug : randomToken().slice(0, 22));
     if (!publicSlug.test(slug)) invalid('Use 3–64 letters, numbers, hyphens or underscores in the public URL');
     if (this.db.one('SELECT 1 FROM status_pages WHERE slug = ? AND id <> ?', slug, id ?? '')) {
       throw new ApiError(409, 'conflict', 'That public URL is already in use');
     }
     const old = before ? parseConfig(before.config) : undefined;
+    // PUT is a full replacement: every settings field and both collections must be explicit.
+    if (before && input.groups == null) invalid('groups is required');
+    if (before && input.components == null) invalid('components is required');
     const groups = array(input.groups ?? old?.groups ?? [], 20, 'Groups').map(group => required(group, 'Group name', 100));
     if (new Set(groups).size !== groups.length) invalid('Group names must be distinct');
     const seen = new Set<string>();
@@ -296,13 +367,18 @@ export class StatusPages {
     if (old) for (const previous of old.components) {
       if (previous.visible && !components.some(item => item.id === previous.id)) removed[previous.id] = previous.label;
     }
-    const config = JSON.stringify({ ...settings(input), groups, components,
+    if (before) {
+      // Keep only labels that live or archived incident history still needs, and prune the rest.
+      const referenced = this.incidentComponentIds(before.id);
+      for (const componentId of Object.keys(removed)) if (!referenced.has(componentId)) delete removed[componentId];
+    }
+    const config = JSON.stringify({ ...settings(input, !!before), groups, components,
       ...(Object.keys(removed).length ? { removedComponents: removed } : {}) });
     const pageId = id ?? crypto.randomUUID();
     if (before) this.db.write('UPDATE status_pages SET slug = ?, revision = revision + 1, updated = ?, config = ? WHERE id = ?', slug, now, config, pageId);
     else this.db.write('INSERT INTO status_pages VALUES (?, ?, 1, ?, ?)', pageId, slug, now, config);
-    this.cache.delete(slug);
-    if (before) this.cache.delete(before.slug);
+    this.invalidatePublic(slug);
+    if (before) this.invalidatePublic(before.slug);
     return { pageId, slugs: before && before.slug !== slug ? [before.slug, slug] : [slug] };
   }
   remove(id: string) {
@@ -310,7 +386,7 @@ export class StatusPages {
     this.db.write('DELETE FROM status_incident_archive WHERE page_id = ?', id);
     this.db.write('DELETE FROM status_incidents WHERE page_id = ?', id);
     this.db.write('DELETE FROM status_pages WHERE id = ?', id);
-    this.cache.delete(row.slug);
+    this.invalidatePublic(row.slug);
     return row.slug;
   }
   saveIncident(pageId: string, input: Record<string, unknown>, now: number, edit: boolean) {
@@ -349,8 +425,26 @@ export class StatusPages {
     if (before) for (const componentId of before.componentIds) allowed.add(componentId);
     if (!componentIds.every(componentId => allowed.has(componentId))) invalid('Choose components on this page');
     const updates = (before?.updates ?? []).map(update => ({ ...update }));
-    const message = string(input.message ?? '', 'Update', 1000).trim();
+    // Clients that omit the revision may carry a stale updates array: merge it instead of replacing
+    // the newer history already stored. Omitted updates (legacy clients) are still accepted.
+    const incoming = Array.isArray(input.updates) ? array(input.updates, 30, 'Updates') : [];
+    for (const value of incoming) {
+      const entry = object(value);
+      const update = {
+        at: integer(entry.at, 'Update time', 0, Number.MAX_SAFE_INTEGER),
+        state: choice(entry.state, incidentStates, 'Incident state'),
+        message: string(entry.message ?? '', 'Update', 1000),
+      };
+      if (!updates.some(item => item.at === update.at && item.state === update.state && item.message === update.message)) {
+        updates.push(update);
+      }
+    }
+    updates.sort((a, b) => a.at - b.at);
     if (updates.length && updates[updates.length - 1].at > now) invalid('Incident updates must be in chronological order');
+    if (updates.length && startedAt > updates[updates.length - 1].at) {
+      invalid('Start time must not be after the latest recorded update');
+    }
+    const message = string(input.message ?? '', 'Update', 1000).trim();
     if (message || before && before.state !== state) updates.push({ at: now, state, message });
     const componentLabels: Record<string, string> = { ...(before?.componentLabels ?? {}) };
     for (const componentId of componentIds) {
@@ -368,12 +462,18 @@ export class StatusPages {
       ON CONFLICT(id) DO UPDATE SET started = excluded.started, resolved = excluded.resolved, config = excluded.config`,
       id, pageId, startedAt, resolvedAt, JSON.stringify(incident));
     this.db.write('UPDATE status_pages SET updated = ?, revision = revision + 1 WHERE id = ?', now, pageId);
-    this.cache.delete(page.slug);
+    this.invalidatePublic(page.slug);
     return page.slug;
   }
 
+  /** Drop cached public views. Pass a slug to invalidate one page; omit it to clear every page. */
+  invalidatePublic(slug?: string) {
+    if (slug === undefined) this.cache.clear();
+    else this.cache.delete(slug);
+  }
+
   invalidateHistory() {
-    this.cache.clear();
+    this.invalidatePublic();
     this.histories.clear();
     this.latencies.clear();
     this.rates.clear();
@@ -586,7 +686,8 @@ export class StatusPages {
       return labels.length ? [{ starts: window.starts, ends: window.ends, components: labels }] : [];
     });
     const { title, description, logo, theme, layout, timezone } = config;
-    const page = { title, description, logo, theme, layout, timezone, health, updatedAt: now, components, incidents, maintenance };
+    // The footer reports when the underlying page data changed, not when this view was rendered.
+    const page = { title, description, logo, theme, layout, timezone, health, updatedAt: row.updated, components, incidents, maintenance };
     this.cache.delete(slug);
     if (this.cache.size >= 20) this.cache.delete(this.cache.keys().next().value!);
     this.cache.set(slug, { expires: now + HEALTH_TTL, page });

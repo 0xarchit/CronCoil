@@ -338,6 +338,8 @@ button.row-link { min-height: 1.8rem; border: 0; padding: 0; background: none; t
 .row-link:hover { color: var(--accent); }
 .log-toggle svg { color: var(--muted); transform: rotate(-90deg); }
 .log-toggle[aria-expanded="true"] svg { transform: rotate(0); }
+.log-toggle { display: inline-flex; align-items: center; justify-content: center; min-width: 1.6rem; padding: 0; border: 0; background: none; }
+.log-identity-head { display: flex; align-items: center; gap: .3rem; }
 td small.job-summary { display: flex; gap: .36rem; align-items: baseline; }
 .job-summary > span:last-child { min-width: 0; }
 .method { padding: .07rem .27rem; border: 1px solid var(--border); border-radius: .28rem; font-size: .68rem; font-weight: 690; color: var(--muted); }
@@ -360,6 +362,7 @@ td small.job-summary { display: flex; gap: .36rem; align-items: baseline; }
 .badge.failure, .badge.interrupted, .error { background: var(--negative-bg); color: var(--negative); }
 .badge.paused, .badge.running, .badge.blocked { background: var(--warning-bg); color: var(--warning); }
 .toolbar { @apply flex flex-wrap items-center gap-2; padding: .78rem .95rem; }
+.toolbar-select-all { display: none; }
 .toolbar-count { margin-left: auto; color: var(--muted); font-size: .78rem; font-variant-numeric: tabular-nums; }
 .search { display: flex; position: relative; align-items: center; color: var(--muted); min-width: min(100%, 12rem); }
 .search svg { position: absolute; left: .65rem; pointer-events: none; }
@@ -526,6 +529,9 @@ summary { cursor: pointer; font-weight: 650; }
   .table-scroll { overflow: clip; }
   table, tbody { display: block; }
   thead { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  /* The header select-all is clipped here, so keep it out of the tab order and use the toolbar control (L26). */
+  thead .header-select { visibility: hidden; }
+  .toolbar-select-all { display: flex; }
   tbody tr { display: grid; gap: .45rem .75rem; padding: .8rem .95rem; border-top: 1px solid var(--border); }
   td { padding: 0; border-top: 0; min-width: 0; white-space: normal; }
   .mobile-label { display: block; color: var(--muted); font: 630 .68rem/1.3 system-ui, sans-serif; margin-bottom: .12rem; }

@@ -8,13 +8,19 @@ import { assetRouting, statusCacheExports } from './cloudflare.mjs';
 
 const require = createRequire(import.meta.url);
 const wranglerBin = () => join(dirname(require.resolve('wrangler/package.json')), 'bin', 'wrangler.js');
-const safeEnv = env => Object.fromEntries(Object.entries(env).filter(([name]) =>
-  !['WRANGLER_OUTPUT_FILE_PATH', 'WRANGLER_OUTPUT_FILE_DIRECTORY', 'NODE_OPTIONS', 'CRONCOIL_CLOUDFLARE_BUILDS_TOKEN'].includes(name)));
+// Windows environment names are case-insensitive, so compare uppercase.
+const blockedEnvNames = new Set(['WRANGLER_OUTPUT_FILE_PATH', 'WRANGLER_OUTPUT_FILE_DIRECTORY',
+  'NODE_OPTIONS', 'CRONCOIL_CLOUDFLARE_BUILDS_TOKEN']);
+export const safeEnv = env => Object.fromEntries(Object.entries(env).filter(([name]) =>
+  !blockedEnvNames.has(name.toUpperCase())));
 const activeTempDirs = new Set();
 const activeChildren = new Set();
 const activeLocks = new Map();
 const subprocessOutputLimit = 64 * 1024;
 const subprocessTimeoutMs = 120_000;
+// Interactive children (the browser login) wait for the user; 0 disables the timer.
+const interactiveTimeoutMs = 0;
+const interactiveTimeoutEnv = 'CRONCOIL_INTERACTIVE_TIMEOUT_MS';
 
 export function copyOwnerToken(token) {
   const writers = {
@@ -84,7 +90,10 @@ export function installSignalHandlers() {
 
 export function runProcess(command, args, options = {}) {
   const { cwd, env, interactive = false, timeoutMs = subprocessTimeoutMs,
+    interactiveTimeout = interactiveTimeoutMs,
     outputLimit = subprocessOutputLimit, label = command } = options;
+  // Interactive calls get their own (usually disabled) timer; ordinary children keep the strict bound.
+  const effectiveTimeoutMs = interactive ? interactiveTimeout : timeoutMs;
   return new Promise((resolve, reject) => {
     let child;
     try {
@@ -126,14 +135,16 @@ export function runProcess(command, args, options = {}) {
       child.stdout?.on('data', chunk => collect('stdout', chunk));
       child.stderr?.on('data', chunk => collect('stderr', chunk));
     }
-    timer = setTimeout(() => {
-      timedOut = true;
-      terminateChild(child);
-    }, timeoutMs);
-    timer.unref?.();
+    if (Number.isFinite(effectiveTimeoutMs) && effectiveTimeoutMs > 0) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        terminateChild(child);
+      }, effectiveTimeoutMs);
+      timer.unref?.();
+    }
     child.once('error', error => finish(error));
     child.once('close', (code, signal) => {
-      if (timedOut) return finish(new Error(label + ' timed out after ' + Math.ceil(timeoutMs / 1000) + 's'));
+      if (timedOut) return finish(new Error(label + ' timed out after ' + Math.ceil(effectiveTimeoutMs / 1000) + 's'));
       if (overflow) return finish(new Error(label + ' output limit exceeded'));
       if (code === 0) return finish(null, stdout);
       const diagnostic = stderr.replace(/\u001b\[[0-9;]*m/g, '')
@@ -146,8 +157,10 @@ export function runProcess(command, args, options = {}) {
 }
 
 function wrangler(args, { cwd, env, interactive = false }) {
+  const configured = Number(env?.[interactiveTimeoutEnv]);
   return runProcess(process.execPath, [wranglerBin(), ...args], {
     cwd, env: { ...safeEnv(env), WRANGLER_SEND_METRICS: 'false' }, interactive,
+    ...(interactive && Number.isFinite(configured) && configured > 0 ? { interactiveTimeout: configured } : {}),
     label: 'Wrangler ' + args[0],
   });
 }
@@ -179,7 +192,7 @@ export async function withTemp(run) {
   }
 }
 
-export async function authenticate(env, interactive) {
+export async function authenticate(env, interactive, notify = () => {}) {
   if (env.CLOUDFLARE_API_TOKEN) return env.CLOUDFLARE_API_TOKEN;
   if (env.CLOUDFLARE_API_KEY || env.CLOUDFLARE_EMAIL) throw new Error('Use a scoped Cloudflare API token or Wrangler login');
   return withTemp(async cwd => {
@@ -187,6 +200,8 @@ export async function authenticate(env, interactive) {
     try { await wrangler(['whoami', '--json'], options); }
     catch {
       if (!interactive) throw new Error('Cloudflare login required. Run npx wrangler login first.');
+      notify('Waiting for Cloudflare browser sign-in. Finish it in the browser; press Ctrl+C to cancel.');
+      // Interactive login inherits the terminal and has no generic timeout, so a slow sign-in can finish.
       await wrangler(['login'], { ...options, interactive: true });
     }
     const credentials = JSON.parse(await wrangler(['auth', 'token', '--json'], options));

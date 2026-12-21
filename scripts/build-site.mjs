@@ -1,15 +1,27 @@
 import { copyFile, cp, lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { basename, dirname, resolve } from 'node:path';
+import { basename, dirname, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { normalizeRepository } from '../site/setup.mjs';
 
 const source = fileURLToPath(new URL('../site/', import.meta.url));
 const threeBuild = fileURLToPath(new URL('../node_modules/three/build/', import.meta.url));
+// Windows paths compare case-insensitively; resolve() does not normalize case.
+const canonical = path => process.platform === 'win32' ? path.toLowerCase() : path;
 
 export async function buildSite(output, repositoryUrl) {
   const repository = normalizeRepository(repositoryUrl);
   if (!repository) throw new Error('The Pages build requires a valid public GitHub repository URL.');
   const directory = resolve(output);
+  const siteSource = resolve(source);
+  // Validate before mkdir/rm: the output must never be the source itself, an ancestor of it, or inside it.
+  if (canonical(directory) === canonical(siteSource) || canonical(siteSource).startsWith(canonical(directory) + sep)) {
+    throw new Error('Refusing to build the landing page into ' + directory +
+      ': it is the site source or contains it. Choose a dedicated output directory.');
+  }
+  if (canonical(directory).startsWith(canonical(siteSource) + sep)) {
+    throw new Error('Refusing to build the landing page into ' + directory +
+      ': the output must not be inside the site source. Choose a dedicated output directory.');
+  }
   await mkdir(dirname(directory), { recursive: true });
   // Reusing an output directory must not fail or leave stale files from a previous build.
   await rm(directory, { recursive: true, force: true });

@@ -24,6 +24,7 @@
   let resolvedCount = $state(0);
   let incidentView = $state<'open' | 'resolved'>('open');
   let loadingIncidents = $state(false);
+  let incidentRequest = 0;
   let pending = $state('');
   let confirmation = $state<ConfirmAction>();
   let feedback = $state('');
@@ -43,6 +44,10 @@
   let rows = $derived(incidentView === 'open' ? openIncidents : resolvedIncidents);
   let nextCursor = $derived(incidentView === 'open' ? openNext : resolvedNext);
   let monitoredJobs = $derived(jobs.filter(job => job.monitor?.enabled));
+  let heartbeatIds = $derived(new Set((workspace?.heartbeats ?? []).map(item => item.id)));
+  // A failed jobs list must not disable a heartbeat-only maintenance window (L27).
+  let maintenanceBlocked = $derived(!!pending || !subjects.length ||
+    (!!jobsIssue && subjects.some(id => !heartbeatIds.has(id))));
   let deliveryGroups = $derived.by(() => {
     const recent = workspace?.deliveries?.recent ?? [];
     return [
@@ -57,13 +62,14 @@
 
   async function loadIncidents(state: 'open' | 'resolved', append: boolean, signal = controller?.signal) {
     if (signal?.aborted) return;
+    const request = ++incidentRequest;
     loadingIncidents = true;
     incidentsIssue = '';
     try {
       const cursor = append ? (state === 'open' ? openNext : resolvedNext) : null;
       const page = await api<MonitoringIncidentPage>('incidents?state=' + state +
         (cursor ? '&cursor=' + encodeURIComponent(cursor) : ''), 'GET', undefined, signal);
-      if (signal?.aborted) return;
+      if (signal?.aborted || request !== incidentRequest) return;
       openCount = page.counts.open;
       resolvedCount = page.counts.resolved;
       if (state === 'open') {
@@ -73,8 +79,8 @@
         resolvedIncidents = append ? [...resolvedIncidents, ...page.rows] : page.rows;
         resolvedNext = page.next;
       }
-    } catch (error) { if (!signal?.aborted) incidentsIssue = message(error); }
-    finally { if (!signal?.aborted) loadingIncidents = false; }
+    } catch (error) { if (!signal?.aborted && request === incidentRequest) incidentsIssue = message(error); }
+    finally { if (request === incidentRequest) loadingIncidents = false; }
   }
   async function refresh(includeJobs = false) {
     controller?.abort();
@@ -205,11 +211,11 @@
           <div class="fields"><label>Starts ({timezone})<input required type="datetime-local" bind:value={starts}/></label>
             <label>Ends ({timezone})<input required type="datetime-local" bind:value={ends}/></label></div>
           <fieldset class="operation-choices"><legend>Jobs and heartbeats</legend>
-            {#if jobsIssue}<p class="error" role="alert">Reload jobs before choosing subjects for a maintenance window.</p>{/if}
+            {#if jobsIssue}<p class="error" role="alert">Job subjects are unavailable: {jobsIssue}<button type="button" onclick={() => refresh(true)}>Retry jobs</button></p>{/if}
             {#each choices as choice (choice.id)}<label class="check"><input type="checkbox" value={choice.id} bind:group={subjects}/> {choice.name}</label>
             {:else}<p class="help">Create a monitor first.</p>{/each}
           </fieldset>
-          <div class="actions"><button class="primary" disabled={!!pending || !subjects.length || !!jobsIssue}>Save window</button></div>
+          <div class="actions"><button class="primary" disabled={maintenanceBlocked}>Save window</button></div>
         </form>
       </details>
     </Panel>

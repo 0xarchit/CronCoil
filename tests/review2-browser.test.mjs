@@ -1,0 +1,154 @@
+// Code Review 2 browser checks. They skip unless CRONCOIL_CHROME points at Chromium,
+// matching the existing browser suite.
+import assert from 'node:assert/strict';
+import { access } from 'node:fs/promises';
+import { test } from 'node:test';
+import { chromium } from 'playwright-core';
+import { bundleWorker, eventually, owner, receiver, runtime, sessionClient } from './runtime.mjs';
+
+const executablePath = process.env.CRONCOIL_CHROME;
+const skip = !executablePath && 'Set CRONCOIL_CHROME to run the browser tests';
+
+async function open(browser, origin, viewport = { width: 1440, height: 900 }) {
+  const page = await browser.newPage({ viewport, reducedMotion: 'reduce' });
+  await page.goto(origin);
+  await page.getByLabel('Owner token', { exact: true }).fill(owner);
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  return page;
+}
+
+function fixture(api, name, request = {}) {
+  return api('jobs', 'POST', {
+    name, enabled: false,
+    schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 5 } },
+    request: { url: 'https://' + receiver + '/fixture', ...request },
+  });
+}
+
+test('the editor draft restores the interval unit instead of turning hours into minutes',
+  { skip, timeout: 60_000 }, async t => {
+    await access(executablePath);
+    await bundleWorker();
+    const mf = await runtime({ onFetch: () => new Response(null, { status: 204 }) });
+    t.after(() => mf.dispose());
+    const api = sessionClient(mf);
+    await api('login', 'POST', { token: owner });
+    await api('settings', 'PUT', { ...(await api('settings')).result, allowlist: [receiver] });
+    const browser = await chromium.launch({ executablePath, headless: true });
+    t.after(() => browser.close());
+    const page = await open(browser, (await mf.ready).origin);
+
+    await page.getByRole('link', { name: 'New job', exact: true }).click();
+    await page.getByLabel('Name', { exact: true }).fill('Draft interval');
+    await page.getByLabel('Request URL').fill('https://' + receiver + '/draft');
+    await page.getByLabel('Interval').fill('2');
+    await page.getByLabel('Unit').selectOption('60');
+    await page.waitForFunction(() => Object.keys(sessionStorage).some(key => key.startsWith('croncoil-draft:job-editor:')));
+
+    await page.reload();
+    await page.getByText('Restored unsaved changes from this tab.').waitFor();
+    assert.equal(await page.getByLabel('Interval').inputValue(), '2');
+    assert.equal(await page.getByLabel('Unit').inputValue(), '60');
+  });
+
+test('a test result clears on request edits and a collapsed required field is revealed and focused',
+  { skip, timeout: 60_000 }, async t => {
+    await access(executablePath);
+    await bundleWorker();
+    const mf = await runtime({ onFetch: () => new Response(null, { status: 204 }) });
+    t.after(() => mf.dispose());
+    const api = sessionClient(mf);
+    await api('login', 'POST', { token: owner });
+    await api('settings', 'PUT', { ...(await api('settings')).result, allowlist: [receiver] });
+    const browser = await chromium.launch({ executablePath, headless: true });
+    t.after(() => browser.close());
+    const page = await open(browser, (await mf.ready).origin);
+
+    await page.getByRole('link', { name: 'New job', exact: true }).click();
+    await page.getByLabel('Name', { exact: true }).fill('Focused validation');
+    await page.getByLabel('Request URL').fill('https://' + receiver + '/first');
+    await page.getByRole('button', { name: 'Test request' }).click();
+    const result = page.getByText('Test succeeded');
+    await result.waitFor();
+
+    await page.getByLabel('Request URL').fill('https://' + receiver + '/second');
+    await result.waitFor({ state: 'detached' });
+
+    await page.getByText('Authentication', { exact: true }).click();
+    await page.getByLabel('Authentication type').selectOption('bearer');
+    await page.getByText('Authentication', { exact: true }).click();
+    await page.getByRole('button', { name: 'Save job' }).click();
+    const token = page.getByLabel('Bearer token');
+    await eventually(() => token.evaluate(input => input === document.activeElement));
+    assert.equal(await token.evaluate(input => input.closest('details')?.open), true);
+  });
+
+test('on mobile the clipped header select-all leaves the tab order and the toolbar control is shown',
+  { skip, timeout: 60_000 }, async t => {
+    await access(executablePath);
+    await bundleWorker();
+    const mf = await runtime({ onFetch: () => new Response(null, { status: 204 }) });
+    t.after(() => mf.dispose());
+    const api = sessionClient(mf);
+    await api('login', 'POST', { token: owner });
+    await fixture(api, 'Mobile selection');
+    const browser = await chromium.launch({ executablePath, headless: true });
+    t.after(() => browser.close());
+    const origin = (await mf.ready).origin;
+    const page = await open(browser, origin, { width: 390, height: 844 });
+
+    await page.goto(origin + '/jobs');
+    await page.getByRole('table', { name: 'Scheduled jobs' }).waitFor();
+    const header = page.locator('thead .header-select');
+    assert.equal(await header.evaluate(input => getComputedStyle(input).visibility), 'hidden');
+    assert.equal(await header.evaluate(input => { input.focus(); return input === document.activeElement; }), false);
+    const toolbar = page.locator('.toolbar-select-all input');
+    assert.equal(await toolbar.isVisible(), true);
+    await toolbar.check();
+    await page.getByRole('region', { name: 'Bulk job actions' }).waitFor();
+    await page.getByText('1 selected', { exact: true }).waitFor();
+  });
+
+test('workspace export starts a real download', { skip, timeout: 60_000 }, async t => {
+  await access(executablePath);
+  await bundleWorker();
+  const mf = await runtime({ onFetch: () => new Response(null, { status: 204 }) });
+  t.after(() => mf.dispose());
+  const api = sessionClient(mf);
+  await api('login', 'POST', { token: owner });
+  const browser = await chromium.launch({ executablePath, headless: true });
+  t.after(() => browser.close());
+  const page = await open(browser, (await mf.ready).origin);
+
+  await page.getByRole('link', { name: 'Settings', exact: true }).click();
+  const button = page.getByRole('button', { name: 'Export workspace JSON' });
+  await button.waitFor();
+  const [download] = await Promise.all([page.waitForEvent('download'), button.click()]);
+  assert.equal(download.suggestedFilename(), 'croncoil-export.json');
+  await page.getByText('Workspace exported.').waitFor();
+});
+
+test('a log job name opens the retained history of a deleted job',
+  { skip, timeout: 60_000 }, async t => {
+    await access(executablePath);
+    await bundleWorker();
+    const mf = await runtime({ onFetch: () => new Response(null, { status: 204 }) });
+    t.after(() => mf.dispose());
+    const api = sessionClient(mf);
+    await api('login', 'POST', { token: owner });
+    await api('settings', 'PUT', { ...(await api('settings')).result, allowlist: [receiver] });
+    const created = await fixture(api, 'Deleted log source');
+    const id = created.result.id;
+    assert.equal((await api('jobs/' + id + '/run', 'POST')).status, 202);
+    await eventually(async () => (await api('jobs/' + id)).result.last === 'success');
+    assert.equal((await api('jobs/' + id, 'DELETE')).status, 200);
+    const browser = await chromium.launch({ executablePath, headless: true });
+    t.after(() => browser.close());
+    const page = await open(browser, (await mf.ready).origin);
+
+    await page.getByRole('link', { name: 'Logs', exact: true }).click();
+    await page.getByRole('link', { name: 'Deleted log source', exact: true }).click();
+    await page.waitForURL('**/jobs/' + id + '/history');
+    await page.getByRole('heading', { name: 'Retained history', exact: true }).waitFor();
+    await page.getByRole('heading', { name: 'Run history', exact: true }).waitFor();
+  });

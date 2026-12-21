@@ -147,14 +147,16 @@ test('usage views, readiness report, test requests, bulk controls, import/export
     heartbeats: [{ name: 'Imported Heartbeat', interval: 5, grace: 1 }],
   });
   assert.equal(imported.status, 200);
-  assert.equal(imported.result.importedJobs, 1);
+  assert.equal(imported.result.importedJobs, 0, 'an export without request configuration is refused');
+  assert.equal(imported.result.skippedJobs, 1);
+  assert.match(imported.result.errors[0], /request configuration is required/);
   assert.equal(imported.result.importedHeartbeats, 1);
   const heartbeats = (await api('heartbeats')).result;
   const restored = heartbeats.find(heartbeat => heartbeat.name === 'Imported Heartbeat');
   assert.equal(restored.state, 'disabled');
   assert.equal(restored.deadline, null);
   const allJobs = await api('jobs');
-  assert.equal(allJobs.result.length, 3);
+  assert.equal(allJobs.result.length, 2);
 
   // Bulk delete
   const bulkDel = await api('jobs/bulk', 'POST', { ids: [j2.result.id], action: 'delete' });

@@ -52,6 +52,10 @@ test('confirmed incidents follow final runs, preserve acknowledgement, and respe
     assert.equal((await api(path + '/run', 'POST')).status, 202);
     await eventually(async () => (await api(path)).result.failures === failures);
   }
+  async function runToSuccess() {
+    assert.equal((await api(path + '/run', 'POST')).status, 202);
+    await eventually(async () => (await api(path)).result.last === 'success');
+  }
   await runTo(1);
   assert.equal(calls, 2);
   assert.deepEqual((await operationState(api)).incidents, []);
@@ -91,7 +95,8 @@ test('confirmed incidents follow final runs, preserve acknowledgement, and respe
   assert.equal((await api(path, 'PUT', { ...input, revision: current.revision, request: { ...input.request, method: 'GET' } })).status, 200);
   status = 204;
   const acks = Promise.all([1, 2].map(() => api('incidents/' + incidents[0].id + '/acknowledge', 'POST')));
-  await runTo(0);
+  // A streak reset makes failures 0 before the recovering run finishes, so wait for the run itself.
+  await runToSuccess();
   const [first, repeated] = await acks;
   assert.equal(first.result.acknowledged, repeated.result.acknowledged);
   const resolved = (await operationState(api)).incidents[0];
@@ -588,6 +593,9 @@ test('public health follows execution identity, interruptions, period aggregatio
   const highFrequency = await fixture('High frequency', 'high-frequency', { successThreshold: 100 });
   const fortnight = await fixture('Fortnight', 'fortnight', { staleMinutes: 20160 });
   const explicitStale = await fixture('Explicit stale', 'explicit-stale', { staleMinutes: 60 });
+  // Keep the 10-day-old seeded run inside retention from the moment it is written.
+  const { result: preSeed } = await api('settings');
+  assert.equal((await putSettings(api, { ...preSeed, retention: 30 })).status, 200);
   await mf.dispose();
   mf = undefined;
   const db = await openDatabase(persist);
@@ -873,7 +881,7 @@ test('maintenance suppresses job failures and reevaluates them once after the wi
   assert.equal(alerts.length, 2, 'Failures resolved before maintenance end are not replayed');
 });
 
-test('a deadline-boundary heartbeat ping records both transitions and delivers only the recovery', async t => {
+test('a late heartbeat ping that answers its deadline records the miss without an incident or alert', async t => {
   const persist = await mkdtemp(resolve('.wrangler', 'heartbeat-boundary-'));
   const alerts = [];
   const onFetch = async req => {
@@ -895,9 +903,10 @@ test('a deadline-boundary heartbeat ping records both transitions and delivers o
   mf = undefined;
   const db = await openDatabase(persist);
   const now = Date.now();
+  const deadline = now - 1500;
   try {
-    db.prepare("UPDATE heartbeats SET state = 'healthy', deadline = ?, last_ping = ?, last_recovered = ? WHERE id = ?")
-      .run(now - 1500, now - 6 * 60_000, now - 6 * 60_000, heartbeat.id);
+    db.prepare("UPDATE heartbeats SET state = 'healthy', deadline = ?, last_ping = ?, last_recovered = NULL WHERE id = ?")
+      .run(deadline, now - 6 * 60_000, heartbeat.id);
   } finally { db.close(); }
   mf = await runtime({ persist, onFetch });
   api = await login(mf);
@@ -907,23 +916,16 @@ test('a deadline-boundary heartbeat ping records both transitions and delivers o
   assert.equal(response.status, 204);
   const detail = (await api('heartbeats/' + heartbeat.id)).result;
   assert.equal(detail.monitor.state, 'healthy');
-  assert.equal(detail.history[0].event, 'recovered');
-  assert.equal(detail.history[1].event, 'missed');
-  assert.ok(detail.history[0].id && detail.history[1].id);
-  assert.notEqual(detail.history[0].id, detail.history[1].id);
+  assert.deepEqual(detail.history.slice(0, 2).map(entry => entry.event), ['received', 'missed']);
+  assert.equal(detail.history[1].id, undefined, 'the miss is history, not a failure transition');
+  assert.equal(detail.monitor.lastMissed, deadline);
+  assert.equal(detail.monitor.lastRecovered, null);
   const state = await operationState(api);
-  const transitions = state.transitions.filter(item => item.subject === heartbeat.id);
-  assert.deepEqual(transitions.map(item => item.event), ['recovery', 'failure']);
-  assert.equal(detail.history[0].id, transitions[0].id);
-  assert.equal(detail.history[1].id, transitions[1].id);
-  assert.ok(transitions[1].sequence < transitions[0].sequence);
+  assert.equal(state.transitions.filter(item => item.subject === heartbeat.id).length, 0);
   const incidents = (await api('incidents?state=resolved')).result;
   assert.equal(incidents.counts.open, 0);
-  assert.ok(incidents.rows.some(item => item.subject === heartbeat.id && item.resolved !== null));
-  await eventually(() => alerts.length >= 1, 5000);
   await new Promise(resolve => setTimeout(resolve, 300));
-  assert.equal(alerts.length, 1, 'Superseded failure delivery is suppressed');
-  assert.match(alerts[0], /Boundary task heartbeat recovered/);
+  assert.equal(alerts.length, 0, 'a miss answered by the same ping never pages anyone');
 });
 
 test('heartbeat timing edits preserve overdue health and incidents until a ping', async t => {

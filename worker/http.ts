@@ -17,6 +17,19 @@ export interface Result {
   error: string | null;
   preview: string | null;
   retryable: boolean;
+  /** Server-directed retry delay in milliseconds, when the response carried Retry-After. */
+  retryAfter?: number | null;
+}
+/** Retry-After in milliseconds: delta-seconds or an HTTP date. The caller applies the cap. */
+function retryAfterMs(response: Response): number | null {
+  const value = response.headers.get('retry-after')?.trim();
+  if (!value) return null;
+  if (/^\d+$/.test(value)) {
+    const seconds = Number(value);
+    return Number.isFinite(seconds) ? seconds * 1000 : null;
+  }
+  const at = Date.parse(value);
+  return Number.isFinite(at) ? Math.max(0, at - Date.now()) : null;
 }
 export function failed(error: string, retryable: boolean, outcome: Result['outcome'] = 'failure'): Result {
   return { status: null, outcome, error, preview: null, retryable };
@@ -143,7 +156,8 @@ export async function executeHttp(config: RequestConfig, run: string, hosts: str
       }
       retryable = allowed(retryable);
     }
-    return { status, error, preview, outcome: error ? 'failure' : 'success', retryable };
+    return { status, error, preview, outcome: error ? 'failure' : 'success', retryable,
+      retryAfter: retryable ? retryAfterMs(response) : null };
   } catch (error) {
     const blocked = error instanceof DestinationError;
     const retryable = allowed(!blocked);
