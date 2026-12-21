@@ -369,8 +369,11 @@ export class Queue {
     }
     const succeeded = result.outcome === 'success';
     const failures = succeeded ? 0 : job.failures + 1;
+    // An interrupted run means delivery is unknown, not a failure, so it preserves the prior
+    // success streak; it never counts as a success itself (R11).
+    const priorSuccesses = job.last === 'success' || job.last === 'interrupted' ? job.successes ?? 0 : 0;
     // Reset a stale success streak left by rollback when the previous finalized run was not a success.
-    const successes = succeeded ? (job.last === 'success' ? job.successes ?? 0 : 0) + 1 : 0;
+    const successes = succeeded ? priorSuccesses + 1 : 0;
     const clearPending = succeeded ? 1 : 0;
     if (next !== job.next) {
       this.db.write(`UPDATE jobs SET next = ?, failures = ?, successes = ?, last = ?, completed = MAX(completed, ?),
@@ -534,9 +537,12 @@ export class Queue {
         const next = active.size < settings.concurrency ? this.dueAt(settings, now, budget >= RUN_COST) : Infinity;
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
-          await (Number.isFinite(next)
-            ? Promise.race([changed, new Promise<void>(resolve => { timer = setTimeout(resolve, Math.max(5, next - now)); })])
-            : changed);
+          if (Number.isFinite(next)) {
+            // WebIDL converts the delay to a signed long: above 2^31-1 ms it overflows to 1 ms and
+            // a far-future deadline becomes a hot loop. Not reproduced in workerd; cheap guard (R3).
+            const delay = Math.min(2 ** 31 - 1, Math.max(5, next - now));
+            await Promise.race([changed, new Promise<void>(resolve => { timer = setTimeout(resolve, delay); })]);
+          } else await changed;
         } finally { clearTimeout(timer); }
       }
     } catch (error) {

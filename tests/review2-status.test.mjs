@@ -270,3 +270,59 @@ test('L12 · public updatedAt reports stored data time, not render time', async 
   const third = await (await mf.dispatchFetch(origin + '/status/timestamp')).text();
   assert.match(third, /Timestamp updated/, 'a page mutation invalidates the cached public view');
 });
+
+test('L12 · invalidateSources evicts only matching pages and source caches', async () => {
+  // The worker modules use TypeScript parameter properties and extensionless imports, which the
+  // default strip-only test loader cannot import. Register a small transform loader for this unit test.
+  const { register } = await import('node:module');
+  const resolver = `export async function resolve(specifier, context, nextResolve) {
+    try { return await nextResolve(specifier, context); }
+    catch (error) {
+      if (error.code === 'ERR_MODULE_NOT_FOUND' && (specifier.startsWith('.') || specifier.startsWith('..'))) {
+        return nextResolve(specifier + '.ts', context);
+      }
+      throw error;
+    }
+  }`;
+  const loader = `export async function load(url, context, nextLoad) {
+    if (url.endsWith('.ts')) {
+      const { readFile } = await import('node:fs/promises');
+      const { stripTypeScriptTypes } = await import('node:module');
+      const source = await readFile(new URL(url), 'utf8');
+      return { format: 'module', source: stripTypeScriptTypes(source, { mode: 'transform' }), shortCircuit: true };
+    }
+    return nextLoad(url, context);
+  }`;
+  register('data:text/javascript,' + encodeURIComponent(resolver));
+  register('data:text/javascript,' + encodeURIComponent(loader));
+  const { StatusPages } = await import('../worker/status-pages.ts');
+  const pages = [
+    { slug: 'matched', config: JSON.stringify({ components: [{ sourceId: 'job-1' }] }) },
+    { slug: 'unrelated', config: JSON.stringify({ components: [{ sourceId: 'job-2' }] }) },
+  ];
+  let scans = 0;
+  const db = { rows(sql, ...args) {
+    scans++;
+    assert.match(sql, /FROM status_pages/);
+    assert.equal(args.at(-1), 20, 'the page scan is bounded');
+    return pages;
+  } };
+  const status = new StatusPages(db, {});
+  const view = { expires: Date.now() + 30_000, page: { title: 'cached' } };
+  status.cache.set('matched', view);
+  status.cache.set('unrelated', view);
+  status.histories.set('job-1:1:7:7:0', { at: 0, rows: [] });
+  status.histories.set('job-2:1:7:7:0', { at: 0, rows: [] });
+  status.latencies.set('job-1:1:7', { at: 0, rows: [] });
+  status.rates.set('job-1:1:7', { at: 0, rows: [] });
+  status.invalidateSources([]);
+  assert.equal(scans, 0, 'an empty id list does nothing');
+  assert.ok(status.cache.has('matched') && status.cache.has('unrelated'));
+  status.invalidateSources(['job-1']);
+  assert.equal(status.cache.has('matched'), false, 'the referencing page view is evicted');
+  assert.equal(status.cache.has('unrelated'), true, 'an unrelated page stays cached');
+  assert.equal(status.histories.has('job-1:1:7:7:0'), false, 'matching history is evicted');
+  assert.equal(status.histories.has('job-2:1:7:7:0'), true, 'unrelated history stays cached');
+  assert.equal(status.latencies.has('job-1:1:7'), false);
+  assert.equal(status.rates.has('job-1:1:7'), false);
+});

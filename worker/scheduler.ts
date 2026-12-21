@@ -222,6 +222,11 @@ export class Scheduler extends DurableObject<Env> {
     const settings = this.db.settings();
     const previous = old && this.db.config(old);
     const config = readJob(input, old ? { ...settings, minInterval: 1 } : settings, now, previous?.schedule);
+    // A quarantined stored schedule is a UI sentinel, not owner data: writing it back would
+    // destroy the original raw config. Only an explicit valid replacement may repair the job.
+    if (old && previous && isQuarantinedSchedule(previous.schedule) && isQuarantinedSchedule(config.schedule)) {
+      invalid('Re-enter a valid schedule to repair this job');
+    }
     if (input.monitor === undefined && previous?.monitor) config.monitor = previous.monitor;
     const previousMonitor = old && previous ? this.monitoring.jobMonitor(old.id, previous) : undefined;
     const scheduleChanged = !previous || JSON.stringify(config.schedule) !== JSON.stringify(previous.schedule);
@@ -316,8 +321,11 @@ export class Scheduler extends DurableObject<Env> {
   private applyJobAction(id: string, action: string, now: number): string {
     const old = this.required(id);
     if (action === 'duplicate') {
+      const stored = this.db.config(old);
+      // Copying would persist the sentinel as if it were the owner's schedule.
+      if (isQuarantinedSchedule(stored.schedule)) invalid('Repair the stored schedule before duplicating this job');
       this.capacity();
-      const config = { ...this.db.config(old), enabled: false, name: old.name.slice(0, 93) + ' (copy)' };
+      const config = { ...stored, enabled: false, name: old.name.slice(0, 93) + ' (copy)' };
       const copyId = crypto.randomUUID();
       this.db.write('INSERT INTO jobs (id, name, config, method, origin, has_auth, revision, enabled) VALUES (?, ?, ?, ?, ?, ?, 1, 0)',
         copyId, config.name, JSON.stringify(config), old.method, old.origin, old.has_auth);
@@ -333,7 +341,10 @@ export class Scheduler extends DurableObject<Env> {
       this.statusPages.invalidateHistory();
     } else {
       const config = this.db.config(old);
+      const quarantined = isQuarantinedSchedule(config.schedule);
       config.enabled = action === 'resume';
+      // The sentinel has no next occurrence: resuming must repair the schedule, never persist it.
+      if (config.enabled && quarantined) conflict('Update the schedule before enabling this job');
       if (!config.enabled && !old.enabled) return id;
       if (config.enabled && old.enabled && (old.next !== null || this.db.one(
         "SELECT 1 FROM runs WHERE job_id = ? AND source = 'scheduled' AND finished IS NULL", id))) return id;
@@ -348,10 +359,17 @@ export class Scheduler extends DurableObject<Env> {
       // the suppressed failure (only a recovery transition, a newer failure, or disabling
       // monitoring clears pending_failure_id), while retiring the old generation's incident
       // below without claiming recovery. Neither action fabricates a recovery.
-      this.db.write(`UPDATE jobs SET config = ?, enabled = ?, next = ?,
-        failures = 0, successes = 0, last = NULL,
-        revision = revision + 1, execution_revision = execution_revision + 1 WHERE id = ?`,
-        JSON.stringify(config), Number(config.enabled), next, id);
+      if (quarantined) {
+        // Never persist the sentinel over the stored raw config: pause updates row columns only.
+        this.db.write(`UPDATE jobs SET enabled = 0, next = NULL,
+          failures = 0, successes = 0, last = NULL,
+          revision = revision + 1, execution_revision = execution_revision + 1 WHERE id = ?`, id);
+      } else {
+        this.db.write(`UPDATE jobs SET config = ?, enabled = ?, next = ?,
+          failures = 0, successes = 0, last = NULL,
+          revision = revision + 1, execution_revision = execution_revision + 1 WHERE id = ?`,
+          JSON.stringify(config), Number(config.enabled), next, id);
+      }
       if (action === 'resume') {
         this.db.write(`UPDATE runs SET revision = (SELECT execution_revision FROM jobs WHERE id = ?)
           WHERE job_id = ? AND finished IS NULL AND source = 'manual'
@@ -716,6 +734,10 @@ export class Scheduler extends DurableObject<Env> {
       config: string(entry.config, 'Status page configuration', 65536, 1),
     }));
     if (new Set(statusPages.map(page => page.slug)).size !== statusPages.length) invalid('Backup status pages contain duplicate slugs');
+    // Slugs become public paths and edge-cache purge tags, so validate them before any write.
+    for (const page of statusPages) {
+      if (!publicSlug.test(page.slug)) invalid(`Backup status page slug "${page.slug}" is invalid`);
+    }
     const statusIncidents = this.backupRows(input.statusIncidents, 'status incidents', 10000, entry => ({
       id: string(entry.id, 'Status incident ID', 64, 1),
       page_id: string(entry.page_id, 'Status incident page', 64, 1),
@@ -771,11 +793,16 @@ export class Scheduler extends DurableObject<Env> {
       }
       for (const item of jobs) {
         // `next` is not trusted from the backup and a job without a request cannot run: restore it paused.
+        const enabled = item.encryptedRequest === null ? 0 : item.enabled;
+        // reconcileIntervals skips one-time schedules, so re-arm an enabled one explicitly from
+        // its configured time. A past slot then follows the normal missed/latest bookkeeping.
+        const restored = this.db.config(item).schedule;
+        const next = enabled && !item.completed && restored.kind.type === 'once' ? restored.kind.at : null;
         this.db.write(`INSERT INTO jobs (id, name, config, method, origin, has_auth, revision, enabled, next, last,
           failures, successes, pending_failure_id, completed, deleted, execution_revision, trigger_digest)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, ?, 0, ?, ?)`,
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 0, ?, ?)`,
           item.id, item.name, item.config, item.method, item.origin, item.has_auth, item.revision,
-          item.encryptedRequest === null ? 0 : item.enabled, item.last, item.failures, item.successes,
+          enabled, next, item.last, item.failures, item.successes,
           item.completed, item.execution_revision, item.trigger_digest);
         // Ciphertext is copied verbatim: never decrypt then re-encrypt.
         if (item.encryptedRequest !== null) {
@@ -830,7 +857,8 @@ export class Scheduler extends DurableObject<Env> {
     this.statusPages.invalidateHistory();
     this.analyticsCache.clear();
     this.historyRefreshAt = 0;
-    return { result, slugs: statusPages.map(page => page.slug) };
+    // Only validated slugs are purged, and the entrypoint header stays within its two-slug contract.
+    return { result, slugs: statusPages.map(page => page.slug).filter(slug => publicSlug.test(slug)).slice(0, 2) };
   }
   async fetch(req: Request): Promise<Response> {
     try { return await this.route(req); }
@@ -953,7 +981,7 @@ export class Scheduler extends DurableObject<Env> {
       if (input.format === 'croncoil-backup') {
         const { result, slugs } = await this.backupImport(input, now);
         // Edge caches are purged by the entrypoint from this header when a page was restored.
-        return json(result, 200, slugs.length > 0 && slugs.length <= 2 ? { 'x-croncoil-purge-status': slugs.join(',') } : undefined);
+        return json(result, 200, slugs.length ? { 'x-croncoil-purge-status': slugs.join(',') } : undefined);
       }
       return json(await this.templateImport(input, url.hostname, now));
     }
@@ -1024,11 +1052,26 @@ export class Scheduler extends DurableObject<Env> {
       if (!id) {
         if (method !== 'POST') methodNotAllowed('POST');
         const input = await body(req);
-        return json(await this.queue.change(() => this.monitoring.scheduleMaintenance(input, now)), 201);
+        const window = await this.queue.change(() => this.monitoring.scheduleMaintenance(input, now));
+        // Only pages that display an affected monitor need recomputing.
+        this.statusPages.invalidateSources(window.subjects);
+        return json(window, 201);
       }
       if (!action) {
         if (method !== 'DELETE') methodNotAllowed('DELETE');
-        await this.queue.change(() => this.monitoring.cancelMaintenance(id, now));
+        const subjects = await this.queue.change(() => {
+          const row = this.db.one<{ subjects: string }>('SELECT subjects FROM maintenance WHERE id = ?', id);
+          let subjects: string[] = [];
+          if (row) {
+            try {
+              const parsed = JSON.parse(row.subjects) as unknown;
+              if (Array.isArray(parsed)) subjects = parsed.filter((item): item is string => typeof item === 'string');
+            } catch { /* Malformed legacy subjects match no public page. */ }
+          }
+          this.monitoring.cancelMaintenance(id, now);
+          return subjects;
+        });
+        this.statusPages.invalidateSources(subjects);
         return json({ ok: true });
       }
       notFound();
@@ -1049,27 +1092,36 @@ export class Scheduler extends DurableObject<Env> {
         if (method === 'GET') return json(this.monitoring.heartbeatDetails(id));
         if (method === 'PUT') {
           const input = await body(req);
-          return json(await this.queue.change(() => this.monitoring.editHeartbeat(id, input, now)));
+          const monitor = await this.queue.change(() => this.monitoring.editHeartbeat(id, input, now));
+          this.statusPages.invalidateSources([id]);
+          return json(monitor);
         }
         if (method === 'DELETE') {
-          return json(await this.queue.change(() => this.monitoring.changeHeartbeat(id, 'delete', null, now)));
+          const result = await this.queue.change(() => this.monitoring.changeHeartbeat(id, 'delete', null, now));
+          this.statusPages.invalidateSources([id]);
+          return json(result);
         }
         methodNotAllowed('GET, PUT, DELETE');
       }
       if (action === 'pause' || action === 'resume') {
         if (method !== 'POST') methodNotAllowed('POST');
-        return json(await this.queue.change(() => this.monitoring.pauseHeartbeat(id, action === 'pause', now)));
+        const monitor = await this.queue.change(() => this.monitoring.pauseHeartbeat(id, action === 'pause', now));
+        this.statusPages.invalidateSources([id]);
+        return json(monitor);
       }
       if (action === 'rotate') {
         if (method !== 'POST') methodNotAllowed('POST');
         const token = randomToken();
         const digest = await hash(token);
         await this.queue.change(() => this.monitoring.changeHeartbeat(id, 'rotate', digest, Date.now()));
+        this.statusPages.invalidateSources([id]);
         return json({ token });
       }
       if (action === 'revoke') {
         if (method !== 'POST') methodNotAllowed('POST');
-        return json(await this.queue.change(() => this.monitoring.changeHeartbeat(id, 'revoke', null, now)));
+        const result = await this.queue.change(() => this.monitoring.changeHeartbeat(id, 'revoke', null, now));
+        this.statusPages.invalidateSources([id]);
+        return json(result);
       }
       notFound();
     }

@@ -473,6 +473,33 @@ export class StatusPages {
     else this.cache.delete(slug);
   }
 
+  /**
+   * Selectively drop cached views for pages whose components reference any of these job or
+   * heartbeat ids, plus that page's history/latency/rate entries keyed by the matched source.
+   * The scan is bounded to the 20 most recently updated pages; an empty list is a no-op.
+   */
+  invalidateSources(ids: string[]) {
+    const wanted = new Set((Array.isArray(ids) ? ids : []).filter(id => typeof id === 'string' && id.length > 0));
+    if (!wanted.size) return;
+    const pages = this.db.rows<Pick<PageRow, 'slug' | 'config'>>(
+      'SELECT slug, config FROM status_pages ORDER BY updated DESC, id LIMIT ?', 20);
+    for (const page of pages) {
+      const config = parseConfig(page.config);
+      const matched = new Set(config.components.map(item => item.sourceId).filter(sourceId => wanted.has(sourceId)));
+      if (!matched.size) continue;
+      this.invalidatePublic(page.slug);
+      for (const sourceId of matched) {
+        const prefix = sourceId + ':';
+        const clear = <T>(cache: Map<string, T>) => {
+          for (const key of [...cache.keys()]) if (key.startsWith(prefix)) cache.delete(key);
+        };
+        clear(this.histories);
+        clear(this.latencies);
+        clear(this.rates);
+      }
+    }
+  }
+
   invalidateHistory() {
     this.invalidatePublic();
     this.histories.clear();

@@ -343,16 +343,18 @@ export class Store {
     const raw = this.get<unknown>('notificationDefaults', emptyNotificationDefaults);
     const stored: Partial<NotificationPolicy> = raw && typeof raw === 'object' && !Array.isArray(raw)
       ? raw as Partial<NotificationPolicy> : {};
+    // An explicitly empty array is a real policy ("notify nothing"), not legacy state:
+    // only a missing or non-array value falls back to the defaults.
     const ids = Array.isArray(stored.notificationIds)
       ? [...new Set(stored.notificationIds.filter((id): id is string => typeof id === 'string'))].slice(0, 8)
       : [...emptyNotificationDefaults.notificationIds];
     const events = Array.isArray(stored.events)
       ? [...new Set(stored.events.filter((event): event is NotificationPolicy['events'][number] =>
           event === 'failure' || event === 'repeated' || event === 'recovery'))]
-      : [];
+      : [...emptyNotificationDefaults.events];
     return {
       notificationIds: ids,
-      events: events.length ? events : [...emptyNotificationDefaults.events],
+      events,
       threshold: boundedInteger(stored.threshold, 1, 50, emptyNotificationDefaults.threshold),
     };
   }
@@ -475,19 +477,32 @@ export class Store {
     removed += this.write(`DELETE FROM attempts WHERE id IN (SELECT a.id FROM attempts a
       JOIN runs r ON r.id = a.run_id WHERE a.finished <= ? AND r.finished IS NOT NULL ORDER BY a.finished LIMIT 100)`, cutoff);
     removed += this.write('DELETE FROM deliveries WHERE id IN (SELECT id FROM deliveries WHERE finished <= ? ORDER BY finished LIMIT 100)', cutoff);
+    // Orphan queue rows for the same run batch would otherwise trip the pending -> runs foreign key.
+    // Both subqueries use the same predicate and order so they always address one batch.
+    removed += this.write(`DELETE FROM pending WHERE run_id IN (SELECT id FROM runs r WHERE finished <= ?
+      AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.run_id = r.id)
+      AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.run_id = r.id)
+      ORDER BY finished, id LIMIT 100)`, cutoff);
     removed += this.write(`DELETE FROM runs WHERE id IN (SELECT id FROM runs r WHERE finished <= ?
       AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.run_id = r.id)
-      AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.run_id = r.id) LIMIT 100)`, cutoff);
+      AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.run_id = r.id)
+      ORDER BY finished, id LIMIT 100)`, cutoff);
     removed += this.write(`DELETE FROM monitor_transitions WHERE id IN (SELECT t.id FROM monitor_transitions t
       WHERE t.at <= ? AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.event_id = t.id AND d.finished IS NULL)
         AND NOT EXISTS (SELECT 1 FROM heartbeats h WHERE h.pending_failure_id = t.id)
         AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.pending_failure_id = t.id)
       ORDER BY t.at LIMIT 100)`, cutoff);
-    removed += this.write(`DELETE FROM jobs WHERE id IN (SELECT id FROM jobs j WHERE deleted = 1
-      AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.job_id = j.id) LIMIT 100)`);
+    // Dependent rows of the same bounded job batch must go first (requests/job_monitors -> jobs).
+    const removableJobs = `SELECT id FROM jobs j WHERE deleted = 1
+      AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.job_id = j.id) ORDER BY id LIMIT 100`;
+    removed += this.write(`DELETE FROM requests WHERE job_id IN (${removableJobs})`);
+    removed += this.write(`DELETE FROM job_monitors WHERE job_id IN (${removableJobs})`);
+    removed += this.write(`DELETE FROM jobs WHERE id IN (${removableJobs})`);
     this.write('DELETE FROM daily_attempts WHERE day < ?', utcDay(now) - 30 * DAY);
     this.write('DELETE FROM sessions WHERE expires <= ?', now);
     this.write('DELETE FROM heartbeat_failures WHERE minute < ?', Math.floor(now / 60000) - 5);
+    // Failed login rows are otherwise only pruned by the next login attempt (L17).
+    this.write('DELETE FROM login_failures WHERE minute < ?', Math.floor(now / 60000));
     this.set('cleanupAt', removed >= 100 ? now + 300000 : 0);
   }
   logs(filters: URLSearchParams, now: number, retention = Infinity) {

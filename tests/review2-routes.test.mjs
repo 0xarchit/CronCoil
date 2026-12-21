@@ -317,6 +317,151 @@ test('N2 · test requests are refused when the daily attempt budget is exhausted
   assert.match(response.result.message, /budget|attempt/i);
 });
 
+test('quarantined job configs survive pause and are only repaired by a valid schedule', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'review2-routes-quarantine-'));
+  let mf = await runtime({ persist, onFetch: () => new Response(null, { status: 204 }) });
+  t.after(async () => { await mf?.dispose(); });
+  let api = await login(mf);
+  await preferences(api, { allowlist: [receiver] });
+  const created = (await api('jobs', 'POST', {
+    name: 'Broken schedule', enabled: true, schedule, request: { url: 'https://' + receiver + '/' },
+  })).result;
+  await mf.dispose();
+  mf = undefined;
+
+  let db = await openDatabase(persist);
+  let original;
+  let revision;
+  try {
+    const row = db.prepare('SELECT config, revision FROM jobs WHERE id = ?').get(created.id);
+    revision = row.revision;
+    const config = JSON.parse(row.config);
+    config.schedule = { timezone: 'UTC', kind: { type: 'unknown' }, start: null, end: null };
+    original = JSON.stringify(config);
+    db.prepare('UPDATE jobs SET config = ? WHERE id = ?').run(original, created.id);
+  } finally { db.close(); }
+
+  mf = await runtime({ persist, onFetch: () => new Response(null, { status: 204 }) });
+  api = await login(mf);
+  assert.equal((await api('jobs/' + created.id + '/pause', 'POST')).status, 200);
+  await mf.dispose();
+  mf = undefined;
+  db = await openDatabase(persist);
+  try {
+    const row = db.prepare('SELECT config, enabled, revision FROM jobs WHERE id = ?').get(created.id);
+    assert.equal(row.config, original, 'pause leaves the raw config byte-for-byte unchanged');
+    assert.equal(row.enabled, 0);
+    assert.ok(row.revision > revision, 'pause still bumps the revision');
+  } finally { db.close(); }
+
+  mf = await runtime({ persist, onFetch: () => new Response(null, { status: 204 }) });
+  api = await login(mf);
+  const duplicated = await api('jobs/' + created.id + '/duplicate', 'POST');
+  assert.equal(duplicated.status, 400);
+  assert.match(duplicated.result.message, /repair.*schedule|schedule.*repair/i);
+  const view = (await api('jobs/' + created.id)).result;
+  const { request, ...metadata } = view;
+  const rejected = await api('jobs/' + created.id, 'PUT', { ...metadata, schedule: view.schedule });
+  assert.equal(rejected.status, 400);
+  assert.equal(rejected.result.message, 'Re-enter a valid schedule to repair this job');
+  const repaired = await api('jobs/' + created.id, 'PUT', { ...metadata, schedule });
+  assert.equal(repaired.status, 200, JSON.stringify(repaired.result));
+  assert.equal(repaired.result.state, 'paused');
+});
+
+test('backup restore re-arms an enabled one-time job', async t => {
+  let source = await runtime();
+  t.after(async () => { await source?.dispose(); });
+  const sourceApi = await login(source);
+  await preferences(sourceApi, { allowlist: [receiver] });
+  const at = Date.now() + 3_600_000;
+  const created = (await sourceApi('jobs', 'POST', {
+    name: 'One time', enabled: true,
+    schedule: { timezone: 'UTC', kind: { type: 'once', at } },
+    request: { url: 'https://' + receiver + '/once' },
+  })).result;
+  const backup = (await sourceApi('export?mode=backup')).result;
+  await source.dispose();
+  source = undefined;
+
+  const target = await runtime();
+  t.after(() => target.dispose());
+  const targetApi = await login(target);
+  const imported = await targetApi('import', 'POST', backup);
+  assert.equal(imported.status, 200, JSON.stringify(imported.result));
+  const restored = (await targetApi('jobs/' + created.id)).result;
+  assert.equal(restored.enabled, true);
+  assert.equal(restored.next, at, 'the one-time occurrence is armed from the restored schedule');
+});
+
+test('backup restore validates status-page slugs and references before writing', async t => {
+  let source = await runtime();
+  t.after(async () => { await source?.dispose(); });
+  const sourceApi = await login(source);
+  await sourceApi('status-pages', 'POST', { title: 'Backup page', slug: 'backup-page', published: true });
+  const backup = (await sourceApi('export?mode=backup')).result;
+  assert.equal(backup.statusPages.length, 1);
+  await source.dispose();
+  source = undefined;
+
+  const target = await runtime();
+  t.after(() => target.dispose());
+  const api = await login(target);
+  const invalidSlug = { ...backup, statusPages: [{ ...backup.statusPages[0], slug: 'x' }] };
+  const rejected = await api('import', 'POST', invalidSlug);
+  assert.equal(rejected.status, 400);
+  assert.match(rejected.result.message, /slug/i);
+  assert.deepEqual((await api('status-pages')).result, []);
+
+  const missingPage = { ...backup, statusIncidents: [{
+    id: crypto.randomUUID(), page_id: crypto.randomUUID(), started: Date.now(), resolved: null, config: '{}',
+  }] };
+  const missing = await api('import', 'POST', missingPage);
+  assert.equal(missing.status, 400);
+  assert.match(missing.result.message, /missing status page/i);
+  assert.deepEqual((await api('status-pages')).result, []);
+});
+
+test('L13 · HEAD session mirrors GET and HEAD login is 405 with Allow', async t => {
+  const mf = await runtime();
+  t.after(() => mf.dispose());
+  const api = await login(mf);
+  const get = await mf.dispatchFetch(origin + '/api/v1/session', { headers: { cookie: api.cookie } });
+  const head = await mf.dispatchFetch(origin + '/api/v1/session', { method: 'HEAD', headers: { cookie: api.cookie } });
+  assert.equal(get.status, 200);
+  assert.equal(head.status, get.status);
+  assert.equal(head.headers.get('content-type'), get.headers.get('content-type'));
+  assert.equal(await head.text(), '');
+  const loginHead = await mf.dispatchFetch(origin + '/api/v1/login', { method: 'HEAD' });
+  assert.equal(loginHead.status, 405);
+  assert.match(loginHead.headers.get('allow') ?? '', /POST/);
+});
+
+test('L12 · maintenance changes invalidate the cached public page that uses them', async t => {
+  const mf = await runtime();
+  t.after(() => mf.dispose());
+  const api = await login(mf);
+  await preferences(api, { allowlist: [receiver] });
+  const job = (await api('jobs', 'POST', {
+    name: 'Maintained', enabled: false, schedule, request: { url: 'https://' + receiver + '/' },
+  })).result;
+  const page = (await api('status-pages', 'POST', {
+    title: 'Maintenance page', slug: 'maintenance-page', published: true,
+    components: [{ sourceId: job.id, sourceType: 'job', label: 'Maintained job' }],
+  })).result;
+  const first = await (await mf.dispatchFetch(origin + '/status/' + page.slug)).text();
+  assert.doesNotMatch(first, /Under Maintenance/);
+  const window = await api('maintenance', 'POST', {
+    name: 'Window', subjects: [job.id], starts: Date.now() - 1000, ends: Date.now() + 3_600_000,
+  });
+  assert.equal(window.status, 201, JSON.stringify(window.result));
+  const during = await (await mf.dispatchFetch(origin + '/status/' + page.slug)).text();
+  assert.match(during, /Under Maintenance/, 'the cached page reflects the new window immediately');
+  assert.equal((await api('maintenance/' + window.result.id, 'DELETE')).status, 200);
+  const after = await (await mf.dispatchFetch(origin + '/status/' + page.slug)).text();
+  assert.doesNotMatch(after, /Under Maintenance/, 'the cached page reflects the cancelled window immediately');
+});
+
 test('M1 · import refuses jobs without a request payload and keeps templates working', async t => {
   const mf = await runtime();
   t.after(() => mf.dispose());

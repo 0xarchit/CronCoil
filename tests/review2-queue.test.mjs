@@ -196,3 +196,92 @@ test('R11 · an interrupted recovery records unknown delivery without a failure 
   assert.equal((await api('monitoring')).result.openCount, 0, 'no incident is opened');
   assert.equal((await api('notifications')).result.deliveries.length, 0, 'no failure alert is queued');
 });
+
+// Seed a run whose lease expired without a final result, so recover() finalizes it as interrupted.
+async function seedInterruptedRun(persist, jobId, jobName) {
+  const runId = crypto.randomUUID();
+  const expired = Date.now() - 1000;
+  const db = await openDatabase(persist);
+  try {
+    const job = db.prepare('SELECT execution_revision FROM jobs WHERE id = ?').get(jobId);
+    db.prepare(`INSERT INTO runs (id, job_id, job_name, revision, source, scheduled, state)
+      VALUES (?, ?, ?, ?, 'manual', ?, 'queued')`)
+      .run(runId, jobId, jobName, job.execution_revision, expired - 5000);
+    db.prepare('INSERT INTO pending (run_id, due, attempt, lease, lease_until) VALUES (?, ?, 1, ?, ?)')
+      .run(runId, expired - 5000, 'expired-lease', expired);
+  } finally { db.close(); }
+}
+
+test('R11 · an interrupted run never counts as a success and preserves the prior success streak', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'review2-streak-'));
+  const alerts = [];
+  let failing = false;
+  const onFetch = async req => {
+    const url = new URL(req.url);
+    if (url.pathname === '/notify') {
+      alerts.push(await req.json());
+      return new Response(null, { status: 204 });
+    }
+    return new Response(null, { status: failing ? 503 : 204 });
+  };
+  let mf = await runtime({ persist, onFetch });
+  t.after(() => mf?.dispose());
+  let api = await login(mf);
+  await preferences(api, { allowlist: [receiver] });
+  const notification = (await api('notifications', 'POST', {
+    type: 'webhook', name: 'Streak fixture', url: 'https://' + receiver + '/notify',
+  })).result;
+  const created = await api('jobs', 'POST', {
+    name: 'Streak job', enabled: false,
+    schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 60 } },
+    monitor: { enabled: true, failureThreshold: 1, recoveryThreshold: 2 },
+    notificationIds: [notification.id], notificationMode: 'custom', events: ['failure', 'recovery'],
+    request: { url: 'https://' + receiver + '/ok', retries: 0 },
+  });
+  assert.equal(created.status, 201);
+  const path = 'jobs/' + created.result.id;
+  const run = async () => assert.equal((await api(path + '/run', 'POST')).status, 202);
+  const waitLast = value => eventually(async () => (await api(path)).result.last === value, 5000);
+  const open = async () => (await api('monitoring')).result.openCount;
+  const recoveries = () => alerts.filter(item => item.event === 'recovery').length;
+  const interrupt = async () => {
+    await mf.dispose();
+    mf = undefined;
+    await seedInterruptedRun(persist, created.result.id, created.result.name);
+    mf = await runtime({ persist, onFetch });
+    api = await login(mf);
+    await api('session');
+    await waitLast('interrupted');
+  };
+
+  // Failure opens the incident; interrupted is unknown, not a success.
+  failing = true;
+  await run();
+  await waitLast('failure');
+  assert.equal(await open(), 1);
+  await interrupt();
+  assert.equal(await open(), 1, 'an interrupted run leaves the incident alone');
+  failing = false;
+  await run();
+  await waitLast('success');
+  assert.equal(await open(), 1, 'one success is not recovery at threshold 2');
+  assert.equal(recoveries(), 0);
+  await run();
+  await eventually(async () => (await open()) === 0, 5000);
+  await eventually(() => recoveries() === 1, 5000);
+
+  // The case that distinguishes streak preservation: an interrupted run between two successes
+  // must not reset the streak, or recovery needs one extra success.
+  failing = true;
+  await run();
+  await waitLast('failure');
+  assert.equal(await open(), 1);
+  failing = false;
+  await run();
+  await waitLast('success');
+  await interrupt();
+  assert.equal(await open(), 1);
+  await run();
+  await eventually(async () => (await open()) === 0, 5000);
+  await eventually(() => recoveries() === 2, 5000);
+});

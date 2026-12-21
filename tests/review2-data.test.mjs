@@ -6,7 +6,7 @@ import { mkdtemp } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { before, test } from 'node:test';
 import { CADENCE_CACHE_LIMIT, cadenceCacheSize, cronCadence, meetsMinimumInterval } from '../worker/cadence.ts';
-import { bundleWorker, openDatabase, owner, putSettings, runtime, sessionClient } from './runtime.mjs';
+import { bundleWorker, eventually, openDatabase, owner, putSettings, runtime, sessionClient } from './runtime.mjs';
 
 before(bundleWorker);
 const origin = 'https://croncoil.example.com';
@@ -257,6 +257,89 @@ test('L18 · request flags are strict booleans and a destination change clears t
   });
   assert.equal(explicit.status, 200, JSON.stringify(explicit.result));
   assert.equal((await api('jobs/' + id)).result.request.proxy, 'relay');
+});
+
+// --- Follow-up: explicit empty defaults ------------------------------------------------------
+
+test('R1 · explicitly empty notification defaults stay empty and send no alert', async t => {
+  const calls = [];
+  const mf = await runtime({ onFetch: request => {
+    const path = new URL(request.url).pathname;
+    calls.push(path);
+    return new Response(null, { status: path === '/hook' ? 204 : 500 });
+  } });
+  t.after(() => mf.dispose());
+  const api = await login(mf);
+  const settings = (await api('settings')).result;
+  assert.equal((await putSettings(api, { ...settings, allowlist: ['receiver.example.com'] })).status, 200);
+
+  const cleared = await api('notifications/defaults', 'PUT', { notificationIds: [], events: [], threshold: 3 });
+  assert.equal(cleared.status, 200, JSON.stringify(cleared.result));
+  assert.deepEqual((await api('notifications')).result.defaults,
+    { notificationIds: [], events: [], threshold: 3 });
+
+  const target = (await api('notifications', 'POST', {
+    name: 'Alerts', type: 'webhook', url: 'https://receiver.example.com/hook',
+  })).result;
+  assert.equal((await api('notifications/defaults', 'PUT', {
+    notificationIds: [target.id], events: [], threshold: 3,
+  })).status, 200);
+
+  const created = await api('jobs', 'POST', {
+    name: 'Failing job',
+    schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 60 } },
+    request: { url: 'https://receiver.example.com/fail' },
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.result));
+  assert.equal((await api('jobs/' + created.result.id + '/run', 'POST')).status, 202);
+  await eventually(async () => (await api('jobs/' + created.result.id)).result.last === 'failure');
+  const deliveries = (await api('notifications/deliveries')).result.deliveries;
+  assert.equal(deliveries.filter(delivery => delivery.name === 'Alerts').length, 0,
+    'an empty event policy queues no failure alert');
+  assert.ok(!calls.includes('/hook'), 'the alert destination was never called');
+});
+
+// --- R14/L17: cleanup dependencies ----------------------------------------------------------
+
+test('R14/L17 · cleanup removes dependent rows before runs and jobs', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'review2-data-fk-'));
+  let mf = await runtime({ persist });
+  t.after(() => mf?.dispose());
+  await login(mf);
+  await mf.dispose();
+  mf = undefined;
+
+  const now = Date.now();
+  const old = now - 8 * DAY;
+  await editDatabase(persist, db => {
+    db.prepare(`INSERT INTO runs (id, job_id, job_name, revision, source, scheduled, state, finished)
+      VALUES ('run-fk', 'job-fk', 'FK', 1, 'scheduled', ?, 'failure', ?)`).run(old, old);
+    // A future lease keeps the alarm from claiming this orphan before cleanup sees it.
+    db.prepare(`INSERT INTO pending (run_id, due, attempt, lease, lease_until) VALUES ('run-fk', ?, 1, 'held', ?)`)
+      .run(old, now + DAY);
+    db.prepare(`INSERT INTO jobs (id, name, config, method, origin, has_auth, revision, enabled, next, last, failures, completed, deleted, execution_revision)
+      VALUES ('job-deleted', 'Deleted', '{}', 'GET', 'https://x.example.com', 0, 1, 0, NULL, NULL, 0, 0, 1, 1)`).run();
+    db.prepare(`INSERT INTO requests (job_id, encrypted) VALUES ('job-deleted', 'x')`).run();
+    db.prepare(`INSERT INTO job_monitors (id, job_id, name) VALUES ('mon', 'job-deleted', 'm')`).run();
+    db.prepare(`INSERT INTO login_failures (client, minute, count) VALUES ('client', ?, 1)`)
+      .run(Math.floor(now / 60000) - 10);
+  });
+
+  mf = await runtime({ persist });
+  const api = await login(mf);
+  assert.equal((await api('logs')).status, 200, 'cleanup completes instead of aborting on a foreign key');
+
+  await mf.dispose();
+  mf = undefined;
+  await editDatabase(persist, db => {
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM pending WHERE run_id = 'run-fk'").get().n, 0);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM runs WHERE id = 'run-fk'").get().n, 0);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM requests WHERE job_id = 'job-deleted'").get().n, 0);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM job_monitors WHERE job_id = 'job-deleted'").get().n, 0);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM jobs WHERE id = 'job-deleted'").get().n, 0);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM login_failures WHERE client = 'client'").get().n, 0,
+      'old failed-login rows are pruned');
+  });
 });
 
 // --- N1: delivery cursor bound --------------------------------------------------------------
