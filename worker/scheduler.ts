@@ -5,14 +5,39 @@ import { decrypt, encrypt, hash, randomToken, validToken, verifyEncryptionKey } 
 import { nextSchedule, scheduleInfo } from './engine';
 import type { Env } from './env';
 import { executeHttp, notify } from './http';
+import { MAX_ALLOWLIST_HOSTS, MAX_HEARTBEATS, MAX_NOTIFICATIONS, MAX_STATUS_PAGES } from './limits';
 import { Monitoring, objectId } from './monitoring';
 import { publicSlug, StatusPages } from './status-pages';
 import { boundedBody, destination } from './outbound';
 import { Queue } from './queue';
-import { DAY, Store, type JobRow } from './storage';
+import { DAY, isQuarantinedSchedule, Store, type JobRow } from './storage';
 import { ApiError, integer, invalid, meetsMinimumInterval, object, readHostname, readJob, readNotificationPolicy, readRequest, readSchedule, readSettings, string } from './validation';
 
 const BACKGROUND_HISTORY_READS_PER_DAY = 1_250_000;
+
+// Encrypted backup rows mirror the stored columns; see backupExport/backupImport.
+type BackupNotification = { id: string; name: string; type: string; topic_id: number | null; revision: number; encrypted: string };
+type BackupJob = { id: string; name: string; config: string; method: string; origin: string; has_auth: number;
+  revision: number; enabled: number; last: string | null; failures: number; successes: number;
+  pending_failure_id: string | null; completed: number; execution_revision: number; trigger_digest: string | null;
+  encryptedRequest: string | null };
+type BackupHeartbeat = { id: string; name: string; interval: number; grace: number; token_digest: string | null;
+  last_ping: number | null; deadline: number | null; state: string; last_missed: number | null;
+  last_recovered: number | null; history: string; notification_policy: string | null; revision: number;
+  pending_failure_id: string | null; last_start: number | null };
+type BackupPage = { id: string; slug: string; revision: number; updated: number; config: string };
+type BackupIncident = { id: string; page_id: string; started: number; resolved: number | null; config: string };
+type BackupMaintenance = { id: string; name: string; subjects: string; starts: number; ends: number };
+
+function backupInteger(value: unknown, fallback = 0): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : fallback;
+}
+function backupOptional(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+function backupText(value: unknown, max = 65536): string | null {
+  return typeof value === 'string' ? value.slice(0, max) : null;
+}
 
 function json(value: unknown, status = 200, headers?: Record<string, string>) {
   return Response.json(value, { status, headers: { 'cache-control': 'no-store', ...headers } });
@@ -157,9 +182,13 @@ export class Scheduler extends DurableObject<Env> {
   }
   private view(job: JobRow, now: number, minInterval = job.enabled && !job.completed ? this.db.settings().minInterval : 0): Job {
     const config = this.db.config(job);
+    // A stored schedule that cannot be evaluated is quarantined rather than shown as a real cron.
+    const quarantined = isQuarantinedSchedule(config.schedule);
     return { ...config, id: job.id, enabled: !!job.enabled, revision: job.revision, next: job.next, last: job.last,
       monitor: this.monitoring.jobMonitor(job.id, config),
-      failures: job.failures, scheduleDescription: scheduleInfo(config.schedule, now, 0).description,
+      failures: job.failures,
+      scheduleDescription: quarantined ? 'Stored schedule is invalid - reconfigure this job'
+        : scheduleInfo(config.schedule, now, 0).description,
       state: this.db.jobState(job, config.schedule, minInterval, now),
       ...(this.db.missedSchedule(job) ? { scheduleOutcome: 'missed' as const } : {}),
       queue: this.queue.status(job, now),
@@ -255,6 +284,11 @@ export class Scheduler extends DurableObject<Env> {
           Number(executionChanged), Number(config.enabled), next, completed,
           reset, reset, reset, executionChanged || !config.enabled ? 1 : 0, id);
         if (previousMonitor?.enabled && !this.monitoring.jobMonitor(id, config).enabled) this.monitoring.closeIncident(id, now);
+        // A changed execution generation retires the old incident without claiming recovery.
+        // Disabling the monitor above stays an administrative close with no supersede reason.
+        else if (executionChanged && this.monitoring.hasOpenIncident(id)) {
+          this.monitoring.supersedeIncident(id, now, 'Superseded by a new job configuration');
+        }
       } else {
         this.capacity();
         this.db.write('INSERT INTO jobs (id, name, config, method, origin, has_auth, revision, enabled, next) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
@@ -310,17 +344,23 @@ export class Scheduler extends DurableObject<Env> {
       if (config.enabled && next === null) conflict('Update the schedule before enabling this job');
       if (action === 'resume') this.cancelPreviousGeneration(id, now);
       else this.queue.cancelUnstarted(id, now);
-      // Pause keeps an open incident and any maintenance-pending failure; resume starts a
-      // fresh streak generation without claiming recovery (only fresh evidence may recover).
+      // Pause keeps the open incident and any maintenance-pending failure. Resume also keeps
+      // the suppressed failure (only a recovery transition, a newer failure, or disabling
+      // monitoring clears pending_failure_id), while retiring the old generation's incident
+      // below without claiming recovery. Neither action fabricates a recovery.
       this.db.write(`UPDATE jobs SET config = ?, enabled = ?, next = ?,
         failures = 0, successes = 0, last = NULL,
-        pending_failure_id = CASE WHEN ? = 1 THEN NULL ELSE pending_failure_id END,
         revision = revision + 1, execution_revision = execution_revision + 1 WHERE id = ?`,
-        JSON.stringify(config), Number(config.enabled), next, config.enabled ? 1 : 0, id);
+        JSON.stringify(config), Number(config.enabled), next, id);
       if (action === 'resume') {
         this.db.write(`UPDATE runs SET revision = (SELECT execution_revision FROM jobs WHERE id = ?)
           WHERE job_id = ? AND finished IS NULL AND source = 'manual'
             AND id IN (SELECT run_id FROM pending WHERE lease IS NULL) AND revision = ?`, id, id, old.execution_revision);
+        // Resuming is a new execution generation: supersede the old generation's incident with
+        // a reason instead of fabricating a recovery. A fresh failure reopens it normally.
+        if (this.monitoring.hasOpenIncident(id)) {
+          this.monitoring.supersedeIncident(id, now, 'Superseded by resuming the job');
+        }
       }
       this.statusPages.invalidateHistory();
     }
@@ -447,12 +487,350 @@ export class Scheduler extends DurableObject<Env> {
           config.name, payload, config.topicId ?? null, config.id, old.encrypted);
         if (!saved) conflict('Notification changed. Reload before saving.');
       } else {
-        if (this.db.value('SELECT COUNT(*) AS value FROM notifications') >= 20) invalid('Remove a notification destination first');
+        if (this.db.value('SELECT COUNT(*) AS value FROM notifications') >= MAX_NOTIFICATIONS) {
+          invalid('Remove a notification destination first');
+        }
         this.db.write('INSERT INTO notifications (id, name, type, encrypted, topic_id) VALUES (?, ?, ?, ?, ?)',
           config.id, config.name, type, payload, config.topicId ?? null);
       }
     });
     return json({ id: config.id, name: config.name, type, topicId: config.topicId ?? null }, id ? 200 : 201);
+  }
+  /** Informational status-page entry: settings and component labels only, never ids or source ids. */
+  private templatePage(slug: string, raw: string) {
+    let config: Record<string, unknown> = {};
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) config = parsed as Record<string, unknown>;
+    } catch { /* A malformed legacy page still exports its slug. */ }
+    const components = Array.isArray(config.components) ? config.components.flatMap(item => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return [];
+      const entry = item as Record<string, unknown>;
+      return [{
+        label: typeof entry.label === 'string' ? entry.label : '',
+        group: typeof entry.group === 'string' ? entry.group : '',
+        sourceType: entry.sourceType === 'heartbeat' ? 'heartbeat' as const : 'job' as const,
+      }];
+    }) : [];
+    return {
+      title: typeof config.title === 'string' ? config.title : '',
+      slug,
+      published: config.published === true,
+      layout: config.layout === 'compact' ? 'compact' : 'expanded',
+      theme: config.theme === 'light' || config.theme === 'dark' ? config.theme : 'system',
+      historyDays: config.historyDays === 0 || config.historyDays === 30 ? config.historyDays : 7,
+      components,
+    };
+  }
+  /** Default export: migration template with every existing field plus sanitized information. */
+  private templateExport(now: number) {
+    const settings = this.db.settings();
+    const jobs = this.db.rows<JobRow>('SELECT * FROM jobs WHERE deleted = 0 ORDER BY name').map(row => {
+      const config = this.db.config(row);
+      return { ...config, method: row.method, url: row.origin };
+    });
+    const heartbeats = this.monitoring.heartbeats().map(item => ({
+      name: item.name, interval: item.interval, grace: item.grace,
+      notificationMode: item.notificationMode ?? 'default',
+      notificationIds: item.notificationIds ?? [],
+      notificationEvents: item.notificationEvents ?? ['failure', 'recovery'],
+    }));
+    // Informational sections are sanitized for migration: no destination ids, webhook URLs, bot
+    // tokens, encrypted payloads, component source ids or maintenance subjects.
+    const notifications = this.db.rows<{ name: string; type: string; topic_id: number | null }>(
+      'SELECT name, type, topic_id FROM notifications ORDER BY name, id')
+      .map(row => ({ name: row.name, type: row.type, topicId: row.topic_id }));
+    const statusPages = this.db.rows<{ slug: string; config: string }>('SELECT slug, config FROM status_pages ORDER BY slug')
+      .map(row => this.templatePage(row.slug, row.config));
+    const maintenance = this.db.rows<{ name: string; starts: number; ends: number }>(
+      'SELECT name, starts, ends FROM maintenance ORDER BY starts, id')
+      .map(row => ({ name: row.name, starts: row.starts, ends: row.ends }));
+    return {
+      version: 1,
+      mode: 'template',
+      exportedAt: now,
+      settings: {
+        timezone: settings.timezone, allowlist: settings.allowlist, retention: settings.retention,
+        minInterval: settings.minInterval, saveWriteMode: settings.saveWriteMode,
+      },
+      notificationDefaults: this.db.notificationDefaults(),
+      jobs,
+      heartbeats,
+      notifications,
+      statusPages,
+      maintenance,
+    };
+  }
+  private async templateImport(input: Record<string, unknown>, own: string, now: number) {
+    const rawJobs = Array.isArray(input.jobs) ? input.jobs : [];
+    const rawHeartbeats = Array.isArray(input.heartbeats) ? input.heartbeats : [];
+    if (rawJobs.length > 100 || rawHeartbeats.length > MAX_HEARTBEATS) invalid('Import exceeds workspace limits');
+    let importedJobs = 0;
+    let skippedJobs = 0;
+    let importedHeartbeats = 0;
+    let skippedHeartbeats = 0;
+    const errors: string[] = [];
+    for (const item of rawJobs) {
+      try {
+        const entry = object(item);
+        // A template without a request object cannot be restored faithfully: refuse it
+        // instead of pointing the job at the origin root with default request settings.
+        if (!entry.request || typeof entry.request !== 'object' || Array.isArray(entry.request)) {
+          const name = typeof entry.name === 'string' && entry.name ? entry.name.slice(0, 100) : 'unnamed';
+          skippedJobs++;
+          errors.push(`Skipped job "${name}": request configuration is required; reconfigure the endpoint after import`);
+          continue;
+        }
+        await this.save({ ...entry, enabled: false }, own, now);
+        importedJobs++;
+      } catch (err) {
+        skippedJobs++;
+        errors.push(err instanceof Error ? err.message : 'Skipped invalid job');
+      }
+    }
+    for (const item of rawHeartbeats) {
+      try {
+        const entry = object(item);
+        await this.queue.change(() => this.monitoring.createHeartbeat(entry, null, Date.now(), own));
+        importedHeartbeats++;
+      } catch (err) {
+        skippedHeartbeats++;
+        errors.push(err instanceof Error ? err.message : 'Skipped invalid heartbeat');
+      }
+    }
+    // Informational template sections (notifications, statusPages, maintenance) are intentionally
+    // ignored: they carry no ids or secrets and must be configured on the target installation.
+    return { importedJobs, skippedJobs, importedHeartbeats, skippedHeartbeats, errors: errors.slice(0, 20) };
+  }
+  /**
+   * Full-fidelity backup: complete configuration with the installation's own ciphertext.
+   * Sessions and the owner token are deliberately absent - a backup restores a workspace, not identities.
+   */
+  private backupExport(now: number) {
+    return {
+      format: 'croncoil-backup',
+      version: 1,
+      mode: 'backup',
+      exportedAt: now,
+      settings: this.db.settings(),
+      notificationDefaults: this.db.notificationDefaults(),
+      notifications: this.db.rows<BackupNotification>(
+        'SELECT id, name, type, topic_id, revision, encrypted FROM notifications ORDER BY name, id'),
+      jobs: this.db.rows<JobRow>('SELECT * FROM jobs WHERE deleted = 0 ORDER BY name').map((row): BackupJob => ({
+        id: row.id, name: row.name, config: row.config, method: row.method, origin: row.origin,
+        has_auth: row.has_auth, revision: row.revision, enabled: row.enabled, last: row.last,
+        failures: row.failures, successes: row.successes, pending_failure_id: row.pending_failure_id,
+        completed: row.completed, execution_revision: row.execution_revision,
+        trigger_digest: row.trigger_digest ?? null,
+        encryptedRequest: this.db.encrypted(row.id) ?? null,
+      })),
+      heartbeats: this.db.rows<BackupHeartbeat>('SELECT * FROM heartbeats ORDER BY name, id'),
+      statusPages: this.db.rows<BackupPage>('SELECT id, slug, revision, updated, config FROM status_pages ORDER BY slug'),
+      statusIncidents: this.db.rows<BackupIncident>(
+        'SELECT id, page_id, started, resolved, config FROM status_incidents ORDER BY started, id'),
+      maintenance: this.db.rows<BackupMaintenance>('SELECT id, name, subjects, starts, ends FROM maintenance ORDER BY starts, id'),
+    };
+  }
+  /** A restore is disaster recovery for an empty installation, never a merge. */
+  private assertRestorableWorkspace() {
+    const counts = {
+      jobs: this.db.value('SELECT COUNT(*) AS value FROM jobs'),
+      heartbeats: this.db.value('SELECT COUNT(*) AS value FROM heartbeats'),
+      status_pages: this.db.value('SELECT COUNT(*) AS value FROM status_pages'),
+      maintenance: this.db.value('SELECT COUNT(*) AS value FROM maintenance'),
+      notifications: this.db.value('SELECT COUNT(*) AS value FROM notifications'),
+    };
+    const existing = Object.entries(counts).filter(([, count]) => count > 0);
+    if (!existing.length) return;
+    conflict('Restore into an empty workspace: ' +
+      existing.map(([name, count]) => `${count} ${name.replaceAll('_', ' ')}`).join(', ') + ' already exist');
+  }
+  private backupRows<T extends { id: string }>(input: unknown, label: string, max: number,
+      parse: (entry: Record<string, unknown>) => T): T[] {
+    if (input === undefined) return [];
+    if (!Array.isArray(input)) invalid(`Backup ${label} must be a list`);
+    if (input.length > max) invalid(`Backup ${label} exceeds the ${max} entry limit`);
+    const rows = input.map(entry => parse(object(entry)));
+    if (new Set(rows.map(row => row.id)).size !== rows.length) invalid(`Backup ${label} contains duplicate ids`);
+    return rows;
+  }
+  private async backupImport(input: Record<string, unknown>, now: number) {
+    if (input.format !== 'croncoil-backup') invalid('Import requires a CronCoil backup payload');
+    if (input.version !== 1) invalid('Unsupported backup version');
+    // Refuse merges before decrypting: a non-empty workspace is a 409, not a partial restore.
+    this.assertRestorableWorkspace();
+    const settings = input.settings === undefined ? undefined : object(input.settings);
+    const notificationDefaults = input.notificationDefaults === undefined ? undefined : object(input.notificationDefaults);
+    const notifications = this.backupRows(input.notifications, 'notifications', MAX_NOTIFICATIONS, entry => ({
+      id: string(entry.id, 'Notification ID', 64, 1),
+      name: string(entry.name, 'Notification name', 100, 1),
+      type: string(entry.type, 'Notification type', 20, 1),
+      topic_id: backupOptional(entry.topic_id),
+      revision: backupInteger(entry.revision, 1),
+      encrypted: string(entry.encrypted, 'Encrypted notification', 16384, 1),
+    }));
+    const jobs = this.backupRows(input.jobs, 'jobs', 100, entry => ({
+      id: string(entry.id, 'Job ID', 64, 1),
+      name: string(entry.name, 'Job name', 100, 1),
+      config: string(entry.config, 'Job configuration', 65536, 1),
+      method: string(entry.method, 'Job method', 16, 1),
+      origin: string(entry.origin, 'Job origin', 2048, 1),
+      has_auth: backupInteger(entry.has_auth) ? 1 : 0,
+      revision: backupInteger(entry.revision, 1),
+      enabled: backupInteger(entry.enabled) ? 1 : 0,
+      last: backupText(entry.last, 64),
+      failures: backupInteger(entry.failures),
+      successes: backupInteger(entry.successes),
+      pending_failure_id: backupText(entry.pending_failure_id, 64),
+      completed: backupInteger(entry.completed),
+      execution_revision: backupInteger(entry.execution_revision, 1),
+      trigger_digest: backupText(entry.trigger_digest, 256),
+      encryptedRequest: entry.encryptedRequest == null ? null : string(entry.encryptedRequest, 'Encrypted request', 131072, 1),
+    }));
+    const heartbeats = this.backupRows(input.heartbeats, 'heartbeats', MAX_HEARTBEATS, entry => {
+      const state = entry.state;
+      return {
+        id: string(entry.id, 'Heartbeat ID', 64, 1),
+        name: string(entry.name, 'Heartbeat name', 100, 1),
+        interval: integer(entry.interval ?? 5, 'Heartbeat interval', 1, 1440),
+        grace: integer(entry.grace ?? 0, 'Heartbeat grace', 0, 1440),
+        token_digest: backupText(entry.token_digest, 256),
+        last_ping: backupOptional(entry.last_ping),
+        deadline: backupOptional(entry.deadline),
+        state: state === 'waiting' || state === 'healthy' || state === 'overdue' || state === 'disabled' || state === 'paused'
+          ? state : 'paused',
+        last_missed: backupOptional(entry.last_missed),
+        last_recovered: backupOptional(entry.last_recovered),
+        history: backupText(entry.history) ?? '[]',
+        notification_policy: backupText(entry.notification_policy),
+        revision: backupInteger(entry.revision, 1),
+        pending_failure_id: backupText(entry.pending_failure_id, 64),
+        last_start: backupOptional(entry.last_start),
+      };
+    });
+    const statusPages = this.backupRows(input.statusPages, 'status pages', MAX_STATUS_PAGES, entry => ({
+      id: string(entry.id, 'Status page ID', 64, 1),
+      slug: string(entry.slug, 'Status page slug', 64, 1),
+      revision: backupInteger(entry.revision, 1),
+      updated: backupInteger(entry.updated, now),
+      config: string(entry.config, 'Status page configuration', 65536, 1),
+    }));
+    if (new Set(statusPages.map(page => page.slug)).size !== statusPages.length) invalid('Backup status pages contain duplicate slugs');
+    const statusIncidents = this.backupRows(input.statusIncidents, 'status incidents', 10000, entry => ({
+      id: string(entry.id, 'Status incident ID', 64, 1),
+      page_id: string(entry.page_id, 'Status incident page', 64, 1),
+      started: backupInteger(entry.started, now),
+      resolved: backupOptional(entry.resolved),
+      config: string(entry.config, 'Status incident configuration', 65536, 1),
+    }));
+    const pageIds = new Set(statusPages.map(page => page.id));
+    for (const incident of statusIncidents) {
+      if (!pageIds.has(incident.page_id)) invalid('Backup incident references a missing status page');
+    }
+    const maintenance = this.backupRows(input.maintenance, 'maintenance windows', 5000, entry => ({
+      id: string(entry.id, 'Maintenance ID', 64, 1),
+      name: string(entry.name, 'Maintenance name', 100, 1),
+      subjects: typeof entry.subjects === 'string' ? entry.subjects.slice(0, 65536)
+        : JSON.stringify(Array.isArray(entry.subjects) ? entry.subjects : []),
+      starts: backupInteger(entry.starts, now),
+      ends: backupInteger(entry.ends, now),
+    }));
+
+    // Decrypt everything before the first write: a wrong installation key must change nothing.
+    for (const job of jobs) {
+      if (job.encryptedRequest === null) continue;
+      try {
+        const value = await decrypt<unknown>(job.encryptedRequest, this.env.CRONCOIL_ENCRYPTION_KEY);
+        if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('invalid request payload');
+      } catch {
+        invalid(`This backup cannot be restored: the request for job "${job.name}" was encrypted with a different key. Nothing was imported.`);
+      }
+    }
+    for (const notification of notifications) {
+      try {
+        const value = await decrypt<unknown>(notification.encrypted, this.env.CRONCOIL_ENCRYPTION_KEY);
+        if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('invalid notification payload');
+      } catch {
+        invalid(`This backup cannot be restored: notification "${notification.name}" was encrypted with a different key. Nothing was imported.`);
+      }
+    }
+
+    const result = await this.queue.change(() => {
+      // Re-check inside the write transaction: another request may have committed while decryption yielded.
+      this.assertRestorableWorkspace();
+      if (settings) {
+        const current = this.db.settings().revision ?? 0;
+        const stored = backupInteger(settings.revision);
+        // Bump past both generations so an editor holding either one reloads.
+        this.db.set('preferences', { ...settings, revision: Math.max(current, stored) + 1 });
+      }
+      if (notificationDefaults) this.db.set('notificationDefaults', notificationDefaults);
+      for (const item of notifications) {
+        this.db.write('INSERT INTO notifications (id, name, type, encrypted, topic_id, revision) VALUES (?, ?, ?, ?, ?, ?)',
+          item.id, item.name, item.type, item.encrypted, item.topic_id, item.revision);
+      }
+      for (const item of jobs) {
+        // `next` is not trusted from the backup and a job without a request cannot run: restore it paused.
+        this.db.write(`INSERT INTO jobs (id, name, config, method, origin, has_auth, revision, enabled, next, last,
+          failures, successes, pending_failure_id, completed, deleted, execution_revision, trigger_digest)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, ?, 0, ?, ?)`,
+          item.id, item.name, item.config, item.method, item.origin, item.has_auth, item.revision,
+          item.encryptedRequest === null ? 0 : item.enabled, item.last, item.failures, item.successes,
+          item.completed, item.execution_revision, item.trigger_digest);
+        // Ciphertext is copied verbatim: never decrypt then re-encrypt.
+        if (item.encryptedRequest !== null) {
+          this.db.write('INSERT INTO requests (job_id, encrypted) VALUES (?, ?)', item.id, item.encryptedRequest);
+        }
+      }
+      for (const item of heartbeats) {
+        // A restored healthy/waiting monitor with a past deadline would fire a false alert on the
+        // first alarm, so give it one full interval. Genuinely overdue monitors stay overdue.
+        const deadline = (item.state === 'waiting' || item.state === 'healthy') &&
+          item.deadline !== null && item.deadline < now
+          ? now + (item.interval + item.grace) * 60000 : item.deadline;
+        this.db.write(`INSERT INTO heartbeats (id, name, interval, grace, token_digest, last_ping, deadline, state,
+          last_missed, last_recovered, history, notification_policy, revision, pending_failure_id, last_start)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+          item.id, item.name, item.interval, item.grace, item.token_digest, item.last_ping, deadline, item.state,
+          item.last_missed, item.last_recovered, item.history, item.notification_policy, item.revision, item.last_start);
+      }
+      for (const item of statusPages) {
+        this.db.write('INSERT INTO status_pages (id, slug, revision, updated, config) VALUES (?, ?, ?, ?, ?)',
+          item.id, item.slug, item.revision, item.updated, item.config);
+      }
+      for (const item of statusIncidents) {
+        this.db.write('INSERT INTO status_incidents (id, page_id, started, resolved, config) VALUES (?, ?, ?, ?, ?)',
+          item.id, item.page_id, item.started, item.resolved, item.config);
+      }
+      for (const item of maintenance) {
+        this.db.write('INSERT INTO maintenance (id, name, subjects, starts, ends) VALUES (?, ?, ?, ?, ?)',
+          item.id, item.name, item.subjects, item.starts, item.ends);
+      }
+      // Re-arm schedules from the restored configuration instead of trusting exported `next` values.
+      this.queue.reconcileIntervals(now);
+      // Retained history arrived wholesale; cached cleanup deadlines were computed for the old state.
+      this.db.invalidateCleanup();
+      return {
+        mode: 'backup' as const,
+        importedJobs: jobs.length,
+        importedHeartbeats: heartbeats.length,
+        importedNotifications: notifications.length,
+        importedStatusPages: statusPages.length,
+        importedStatusIncidents: statusIncidents.length,
+        importedMaintenance: maintenance.length,
+        settingsRestored: settings !== undefined,
+        notificationDefaultsRestored: notificationDefaults !== undefined,
+        // A restore is all-or-nothing; these keep the existing import summary shape readable.
+        skippedJobs: 0,
+        skippedHeartbeats: 0,
+        errors: [] as string[],
+      };
+    });
+    // The workspace changed wholesale: drop every derived cache only after the commit succeeds.
+    this.statusPages.invalidateHistory();
+    this.analyticsCache.clear();
+    this.historyRefreshAt = 0;
+    return { result, slugs: statusPages.map(page => page.slug) };
   }
   async fetch(req: Request): Promise<Response> {
     try { return await this.route(req); }
@@ -563,69 +941,21 @@ export class Scheduler extends DurableObject<Env> {
     }
     if (resource === 'export' && !id) {
       if (method !== 'GET') methodNotAllowed('GET');
-      const settings = this.db.settings();
-      const jobs = this.db.rows<JobRow>('SELECT * FROM jobs WHERE deleted = 0 ORDER BY name').map(row => {
-        const config = this.db.config(row);
-        return { ...config, method: row.method, url: row.origin };
-      });
-      const heartbeats = this.monitoring.heartbeats().map(item => ({
-        name: item.name, interval: item.interval, grace: item.grace,
-        notificationMode: item.notificationMode ?? 'default',
-        notificationIds: item.notificationIds ?? [],
-        notificationEvents: item.notificationEvents ?? ['failure', 'recovery'],
-      }));
-      return json({
-        version: 1,
-        exportedAt: now,
-        settings: {
-          timezone: settings.timezone, allowlist: settings.allowlist, retention: settings.retention,
-          minInterval: settings.minInterval, saveWriteMode: settings.saveWriteMode,
-        },
-        notificationDefaults: this.db.notificationDefaults(),
-        jobs,
-        heartbeats,
-      });
+      // The default stays the backward-compatible template; backup is the explicit opt-in.
+      const mode = url.searchParams.get('mode') ?? 'template';
+      if (mode !== 'template' && mode !== 'backup') invalid('Choose template or backup export mode');
+      return json(mode === 'backup' ? this.backupExport(now) : this.templateExport(now));
     }
     if (resource === 'import' && !id) {
       if (method !== 'POST') methodNotAllowed('POST');
-      const input = await body(req, 512 * 1024);
-      const rawJobs = Array.isArray(input.jobs) ? input.jobs : [];
-      const rawHeartbeats = Array.isArray(input.heartbeats) ? input.heartbeats : [];
-      if (rawJobs.length > 100 || rawHeartbeats.length > 20) invalid('Import exceeds workspace limits');
-      let importedJobs = 0;
-      let skippedJobs = 0;
-      let importedHeartbeats = 0;
-      let skippedHeartbeats = 0;
-      const errors: string[] = [];
-      for (const item of rawJobs) {
-        try {
-          const entry = object(item);
-          // A template without a request object cannot be restored faithfully: refuse it
-          // instead of pointing the job at the origin root with default request settings.
-          if (!entry.request || typeof entry.request !== 'object' || Array.isArray(entry.request)) {
-            const name = typeof entry.name === 'string' && entry.name ? entry.name.slice(0, 100) : 'unnamed';
-            skippedJobs++;
-            errors.push(`Skipped job "${name}": request configuration is required; reconfigure the endpoint after import`);
-            continue;
-          }
-          await this.save({ ...entry, enabled: false }, url.hostname, now);
-          importedJobs++;
-        } catch (err) {
-          skippedJobs++;
-          errors.push(err instanceof Error ? err.message : 'Skipped invalid job');
-        }
+      // A full encrypted backup (jobs, heartbeats, pages, incidents) can exceed the template size.
+      const input = await body(req, 8 * 1024 * 1024);
+      if (input.format === 'croncoil-backup') {
+        const { result, slugs } = await this.backupImport(input, now);
+        // Edge caches are purged by the entrypoint from this header when a page was restored.
+        return json(result, 200, slugs.length > 0 && slugs.length <= 2 ? { 'x-croncoil-purge-status': slugs.join(',') } : undefined);
       }
-      for (const item of rawHeartbeats) {
-        try {
-          const entry = object(item);
-          await this.queue.change(() => this.monitoring.createHeartbeat(entry, null, Date.now(), url.hostname));
-          importedHeartbeats++;
-        } catch (err) {
-          skippedHeartbeats++;
-          errors.push(err instanceof Error ? err.message : 'Skipped invalid heartbeat');
-        }
-      }
-      return json({ importedJobs, skippedJobs, importedHeartbeats, skippedHeartbeats, errors: errors.slice(0, 20) });
+      return json(await this.templateImport(input, url.hostname, now));
     }
     if (resource === 'monitoring' && !id && !action) {
       if (method !== 'GET') methodNotAllowed('GET');
@@ -779,7 +1109,9 @@ export class Scheduler extends DurableObject<Env> {
       const settings = this.db.storage.transactionSync(() => {
         const current = this.db.settings();
         if (current.allowlist.includes(host)) return current;
-        if (current.allowlist.length >= 100) invalid('Remove an approved host in Settings before adding another');
+        if (current.allowlist.length >= MAX_ALLOWLIST_HOSTS) {
+          invalid('Remove an approved host in Settings before adding another');
+        }
         const updated = { ...current, allowlist: [...current.allowlist, host], revision: (current.revision ?? 0) + 1 };
         this.db.set('preferences', updated);
         return updated;

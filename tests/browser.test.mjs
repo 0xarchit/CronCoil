@@ -347,7 +347,7 @@ test('production dashboard schedules an India-time job that executes with the br
       assert.equal(await page.getByLabel('Minimum delay (minutes)').inputValue(), '7');
       assert.equal(await page.getByLabel('Maximum delay (minutes)').inputValue(), '10');
       await page.getByLabel('Schedule type').selectOption('once');
-      const at = Date.now() + 8500;
+      const at = Date.now() + 12_000;
       const kolkata = new Date(at + (5 * 60 + 30) * 60000).toISOString().slice(0, 19);
       await page.getByLabel('Run at (Asia/Kolkata)').fill(kolkata);
       await page.getByRole('button', { name: 'Save job' }).click();

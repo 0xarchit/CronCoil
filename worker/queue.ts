@@ -160,31 +160,40 @@ export class Queue {
     if (available <= 0) return;
     const due = this.db.rows<JobRow>(`SELECT j.* FROM jobs j WHERE ${eligibleJobs} AND j.next <= ? ORDER BY j.next LIMIT 25`, now);
     for (const job of due) {
-      const { schedule, missed } = this.db.config(job);
-      const permitted = meetsMinimumInterval(schedule, settings.minInterval, now);
-      const random = schedule.kind.type === 'random';
-      const scheduled = job.next!;
-      const withinBounds = schedule.end == null || schedule.end > now;
-      // Eligibility is decided against the newest occurrence at or after the stored slot.
-      let occurrence: number | null = null;
-      if (permitted && withinBounds) {
-        const latest = random ? scheduled : scheduleInfo(schedule, scheduled - 1, 0, now).latest;
-        if (latest !== null && (now - latest < GRACE_MS || missed === 'latest')) occurrence = latest;
+      let once = false;
+      try {
+        const { schedule, missed } = this.db.config(job);
+        once = schedule.kind.type === 'once';
+        const permitted = meetsMinimumInterval(schedule, settings.minInterval, now);
+        const random = schedule.kind.type === 'random';
+        const scheduled = job.next!;
+        const withinBounds = schedule.end == null || schedule.end > now;
+        // Eligibility is decided against the newest occurrence at or after the stored slot.
+        let occurrence: number | null = null;
+        if (permitted && withinBounds) {
+          const latest = random ? scheduled : scheduleInfo(schedule, scheduled - 1, 0, now).latest;
+          if (latest !== null && (now - latest < GRACE_MS || missed === 'latest')) occurrence = latest;
+        }
+        if (occurrence != null) {
+          this.enqueue(job, 'scheduled', occurrence, now);
+          available--;
+        } else if (once) {
+          // An undispatched one-time occurrence is recorded as missed rather than silently completed.
+          this.db.write(`INSERT INTO runs (id, job_id, job_name, revision, source, scheduled, state, finished, reason)
+            VALUES (?, ?, ?, ?, 'scheduled', ?, 'cancelled', ?, 'Missed while the scheduler was inactive')
+            ON CONFLICT(job_id, revision, source, scheduled) DO NOTHING`,
+            crypto.randomUUID(), job.id, job.name, job.execution_revision, scheduled, now);
+        }
+        // Random jobs draw their following slot only after this scheduled run settles.
+        const next = permitted && (!random || occurrence === null) ? nextSchedule(schedule, now) : null;
+        this.db.write('UPDATE jobs SET next = ?, completed = MAX(completed, ?) WHERE id = ?', next,
+          once && occurrence == null ? 1 : 0, job.id);
+      } catch {
+        // A persisted schedule the engine cannot evaluate (for example a one-time slot at or after
+        // its end) must not roll back the whole alarm transaction forever and starve every other
+        // job. Quarantine only this row: stop scheduling it and retire a one-time job.
+        this.db.write('UPDATE jobs SET next = NULL, completed = MAX(completed, ?) WHERE id = ?', once ? 1 : 0, job.id);
       }
-      if (occurrence != null) {
-        this.enqueue(job, 'scheduled', occurrence, now);
-        available--;
-      } else if (schedule.kind.type === 'once') {
-        // An undispatched one-time occurrence is recorded as missed rather than silently completed.
-        this.db.write(`INSERT INTO runs (id, job_id, job_name, revision, source, scheduled, state, finished, reason)
-          VALUES (?, ?, ?, ?, 'scheduled', ?, 'cancelled', ?, 'Missed while the scheduler was inactive')
-          ON CONFLICT(job_id, revision, source, scheduled) DO NOTHING`,
-          crypto.randomUUID(), job.id, job.name, job.execution_revision, scheduled, now);
-      }
-      // Random jobs draw their following slot only after this scheduled run settles.
-      const next = permitted && (!random || occurrence === null) ? nextSchedule(schedule, now) : null;
-      this.db.write('UPDATE jobs SET next = ?, completed = MAX(completed, ?) WHERE id = ?', next,
-        schedule.kind.type === 'once' && occurrence == null ? 1 : 0, job.id);
       if (available <= 0) break;
     }
   }
@@ -385,7 +394,12 @@ export class Queue {
     const events: ('failure' | 'repeated' | 'recovery')[] = [];
     if (!notifyOff) {
       if (failures) events.push('failure');
-      if (failures && failures >= policy.threshold) events.push('repeated');
+      // Exactly at the threshold: one `repeated` per failure episode. `failures` resets on a
+      // confirmed success, so `===` cannot fire again for later failures in the same episode.
+      // Maintenance reevaluation deliberately keeps `>=` (repeatedFailure) because it only runs
+      // at window end and dedupes per transition event id, so a row that missed the exact
+      // threshold while suppressed still gets its one `repeated`.
+      if (failures && failures === policy.threshold) events.push('repeated');
       if (recovering) events.push('recovery');
     }
     const transitionEvent = failures ? 'failure' : recovering ? 'recovery' : null;

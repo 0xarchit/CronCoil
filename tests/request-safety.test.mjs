@@ -225,7 +225,10 @@ test('H03 retries separate permanent rejections, assertion failures, transport e
     return states[0] === 'failure' && states[1] === 'failure' && states[2] === 'success' &&
       states[3] === 'failure' && states[4] === 'success';
   }, 8000);
-  await new Promise(done => setTimeout(done, 1500));
+  // A pending retry would surface as retry_wait in the persisted queue state; no fixed sleep is needed.
+  for (const job of [permanent, assertion, transientJob, noConsent, consent]) {
+    assert.notEqual((await api('jobs/' + job.id)).result.queue.state, 'retry_wait');
+  }
   const count = path => calls.filter(item => item === path).length;
   assert.equal(count('/permanent'), 1, 'Permanent remote rejections are not retried');
   assert.equal(count('/assertion'), 1, 'Deterministic assertion failures are not retried');

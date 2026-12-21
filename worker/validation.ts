@@ -1,5 +1,6 @@
 import { acceptsBody, defaultRequest, defaultSettings, effectiveRetryWrites, methods, requestBodyLimit, wakeDefaults, type Assertion, type JobInput, type JobMonitorSettings, type NotificationPolicy, type RequestConfig, type Schedule, type Settings } from '../src/model';
 import { meetsMinimumInterval } from './cadence';
+import { MAX_ALLOWLIST_HOSTS } from './limits';
 import { scheduleInfo } from './engine';
 import { headerPolicyError, MAX_CONFIG_HEADERS } from './headers';
 import { destination, hostname } from './outbound';
@@ -221,7 +222,7 @@ export function readSettings(input: unknown, saveWriteMode = defaultSettings.sav
     if (typeof v.saveWriteMode !== 'boolean') invalid('Select a valid Save Write Mode setting');
     saveWriteMode = v.saveWriteMode;
   }
-  return { timezone, allowlist: [...new Set(list(v.allowlist, 100).map(readHostname))], retention: integer(v.retention, 'Retention days', 1, 30),
+  return { timezone, allowlist: [...new Set(list(v.allowlist, MAX_ALLOWLIST_HOSTS).map(readHostname))], retention: integer(v.retention, 'Retention days', 1, 30),
     maxJobs: integer(v.maxJobs, 'Maximum jobs', 1, 100), concurrency: integer(v.concurrency, 'Concurrency', 1, 5),
     dailyAttempts: integer(v.dailyAttempts, 'Daily attempt cap', 1, 5000),
     minInterval: integer(v.minInterval, 'Minimum interval', 1, 1440), saveWriteMode };

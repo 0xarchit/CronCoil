@@ -2,6 +2,7 @@ import ipaddr from 'ipaddr.js';
 import type { Delivery, DeliverySummary, HeartbeatAlertEvent, HeartbeatEvent, HeartbeatMonitor, Incident, JobMonitor, JobMonitorSettings,
   MaintenanceWindow, MonitorTransition, MonitoringIncidentPage, MonitoringState, MonitoringSummary, NotificationPolicy } from '../src/model';
 import { hash, validToken } from './crypto';
+import { MAX_HEARTBEATS, MAX_MAINTENANCE_WINDOWS } from './limits';
 import { DAY, Store, type JobRow } from './storage';
 import { ApiError, integer, invalid, string } from './validation';
 
@@ -19,7 +20,11 @@ type StoredHeartbeatEvent = HeartbeatEvent & { revision?: number };
 type MaintenanceWindowNow = { subjects: string[]; ends: number };
 
 export function monitorTags(tags: string[]) { return tags.some(tag => tag.toLowerCase() === 'monitor'); }
-/** One repeated-alert predicate shared by the queue and maintenance reevaluation (R10). */
+/**
+ * The maintenance reevaluation's repeated predicate (R10). It keeps `>=` because it runs once at
+ * window end and dedupes deliveries per transition event id; the live queue path uses `===` so a
+ * failure episode emits `repeated` exactly once.
+ */
 export function repeatedFailure(failures: number, threshold: number) { return failures >= threshold; }
 
 export class Monitoring {
@@ -162,6 +167,16 @@ export class Monitoring {
     this.db.write('UPDATE incidents SET resolved = ? WHERE subject = ? AND resolved IS NULL', now, subject);
     this.db.invalidateCleanup(now);
   }
+  /**
+   * Resolve an open incident because the monitoring generation that opened it no longer applies.
+   * This is administrative, not observed recovery: no recovery transition or notification is sent,
+   * and the reason records why the episode ended.
+   */
+  supersedeIncident(subject: string, now: number, reason: string) {
+    this.db.write('UPDATE incidents SET resolved = ?, reason = ? WHERE subject = ? AND resolved IS NULL',
+      now, reason, subject);
+    this.db.invalidateCleanup(now);
+  }
   acknowledge(id: string, now: number): Incident {
     this.db.write('UPDATE incidents SET acknowledged = ? WHERE id = ? AND acknowledged IS NULL', now, id);
     const incident = this.db.one<Incident>('SELECT * FROM incidents WHERE id = ?', id);
@@ -189,7 +204,9 @@ export class Monitoring {
     if (!Array.isArray(input.subjects) || !input.subjects.length || input.subjects.length > 20) invalid('Choose 1–20 monitors');
     const subjects = [...new Set(input.subjects.map(id => string(id, 'Monitor', 36, 36)))];
     if (!subjects.every(id => this.isMonitor(id))) invalid('Choose existing monitors');
-    if (this.db.value('SELECT COUNT(*) AS value FROM maintenance WHERE ends > ?', now) >= 20) invalid('Remove a maintenance window first');
+    if (this.db.value('SELECT COUNT(*) AS value FROM maintenance WHERE ends > ?', now) >= MAX_MAINTENANCE_WINDOWS) {
+      invalid('Remove a maintenance window first');
+    }
     const id = crypto.randomUUID();
     this.db.write('INSERT INTO maintenance VALUES (?, ?, ?, ?, ?)', id, name, JSON.stringify(subjects), starts, ends);
     this.db.invalidateCleanup(ends);
@@ -366,7 +383,7 @@ export class Monitoring {
       pendingRecovery: pendingFailureId ? true : undefined };
   }
   createHeartbeat(input: Record<string, unknown>, digest: string | null, now: number, own: string) {
-    if (this.db.value('SELECT COUNT(*) AS value FROM heartbeats') >= 20) invalid('Remove a heartbeat monitor first');
+    if (this.db.value('SELECT COUNT(*) AS value FROM heartbeats') >= MAX_HEARTBEATS) invalid('Remove a heartbeat monitor first');
     const id = crypto.randomUUID();
     const name = string(input.name, 'Name', 100, 1).trim() || invalid('Enter a monitor name');
     const interval = integer(input.interval, 'Interval minutes', 5, 1440);

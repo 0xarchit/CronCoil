@@ -153,6 +153,12 @@ const migrations: Migration[] = [
     ensure('jobs', 'trigger_digest', 'TEXT');
     ensure('heartbeats', 'last_start', 'INTEGER');
   },
+  // Why an incident was resolved without an observed recovery (for example a generation change).
+  // Nullable and additive so a previous Worker rolling back simply ignores it.
+  (db: Store) => {
+    if (db.rows<{ name: string }>('PRAGMA table_info(incidents)').some(item => item.name === 'reason')) return;
+    db.write('ALTER TABLE incidents ADD COLUMN reason TEXT');
+  },
 ];
 export type JobRow = {
   id: string; name: string; config: string; method: string; origin: string; has_auth: number;

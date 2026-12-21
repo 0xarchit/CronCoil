@@ -324,7 +324,8 @@ test('R18 · heartbeat alert runs survive a same-heartbeat same-millisecond key 
   mf = undefined;
   // Occupy the runs unique key for every millisecond the next alert could land on.
   const rangeStart = Date.now() + 500;
-  const rangeEnd = rangeStart + 20_000;
+  // Generous enough that a slow Miniflare restart plus login still lands inside the window.
+  const rangeEnd = rangeStart + 120_000;
   const db = await openDatabase(persist);
   try {
     db.prepare("UPDATE heartbeats SET state = 'healthy', last_ping = ?, deadline = ? WHERE id = ?")

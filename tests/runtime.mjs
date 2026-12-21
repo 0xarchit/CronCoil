@@ -101,19 +101,40 @@ export function sessionClient(mf) {
         ...(data !== undefined ? { 'content-type': 'application/json' } : {}), ...headers },
       body: data === undefined ? undefined : JSON.stringify(data),
     });
-    const result = await response.json();
+    // Empty and 204 responses are valid API results; only parse a body when one exists.
+    const text = await response.text();
+    let result = null;
+    if (text) {
+      try { result = JSON.parse(text); } catch { result = text; }
+    }
     const setCookie = response.headers.get('set-cookie');
     if (setCookie) cookie = setCookie.split(';')[0];
-    if (result?.csrf) csrf = result.csrf;
+    if (result && typeof result === 'object' && result.csrf) csrf = result.csrf;
     return { status: response.status, result, cookie, setCookie };
   };
 }
+function describe(value) {
+  if (value instanceof Error) return value.stack ?? value.message;
+  if (typeof value === 'undefined') return 'undefined';
+  try {
+    const text = JSON.stringify(value);
+    return text === undefined ? String(value) : text.length > 800 ? text.slice(0, 800) + '…' : text;
+  } catch { return String(value); }
+}
 export async function eventually(fn, timeout = 10000) {
   const end = Date.now() + timeout;
-  do {
-    const result = await fn();
-    if (result) return result;
+  let last;
+  let lastError;
+  for (;;) {
+    try {
+      last = await fn();
+      if (last) return last;
+    } catch (error) {
+      lastError = error;
+    }
+    if (Date.now() >= end) break;
     await new Promise(done => setTimeout(done, 75));
-  } while (Date.now() < end);
-  throw new Error('Timed out waiting for the scheduler');
+  }
+  throw new Error('Timed out waiting for the scheduler after ' + timeout + 'ms; last value: ' + describe(last) +
+    (lastError === undefined ? '' : '; last error: ' + describe(lastError)));
 }

@@ -439,21 +439,43 @@ test('lowering the minimum restores an enabled interval schedule', async t => {
 });
 
 test('a retry that expires while waiting still finalizes its failed run', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'retry-expiry-'));
   let requests = 0;
   let alerts = 0;
-  const { api, settings } = await setup(t, { onFetch: req => {
+  const onFetch = req => {
     if (new URL(req.url).pathname === '/notify') { alerts++; return new Response(null, { status: 204 }); }
     requests++;
     return new Response(null, { status: 503 });
-  } }, { dailyAttempts: 1 });
+  };
+  let mf = await runtime({ persist, onFetch });
+  t.after(() => mf?.dispose());
+  let api = sessionClient(mf);
+  assert.equal((await api('login', 'POST', { token: owner })).status, 200);
+  const settings = { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver] };
+  assert.equal((await putSettings(api, settings)).status, 200);
   const { result: target } = await api('notifications', 'POST', { type: 'webhook', name: 'Failures', url: 'https://' + receiver + '/notify' });
   const at = Date.now() + 800;
-  const input = configuration('Retry cutoff', at, { retries: 1, delay: 1000 });
-  input.schedule.end = at + 2600;
+  const input = configuration('Retry cutoff', at, { retries: 1, delay: 30_000 });
+  input.schedule.end = at + 120_000;
   const { result: job } = await api('jobs', 'POST', { ...input, notificationIds: [target.id], events: ['failure'] });
   await eventually(async () => (await api('logs')).result.rows.some(row => row.outcome === 'failure'));
-  await new Promise(resolve => setTimeout(resolve, Math.max(0, input.schedule.end + 50 - Date.now())));
-  await putSettings(api, { ...settings, dailyAttempts: 2 });
+  await mf.dispose();
+  mf = undefined;
+  // Present the waiting retry as already past its schedule end instead of sleeping until a short window closes.
+  const db = await openDatabase(persist);
+  try {
+    const now = Date.now();
+    const stored = JSON.parse(db.prepare('SELECT config FROM jobs WHERE id = ?').get(job.id).config);
+    stored.schedule.end = now - 1;
+    db.prepare('UPDATE jobs SET config = ? WHERE id = ?').run(JSON.stringify(stored), job.id);
+    db.prepare(`UPDATE pending SET due = ? WHERE run_id IN (SELECT id FROM runs WHERE job_id = ? AND finished IS NULL)`)
+      .run(now - 1, job.id);
+  } finally { db.close(); }
+  mf = await runtime({ persist, onFetch });
+  api = sessionClient(mf);
+  assert.equal((await api('login', 'POST', { token: owner })).status, 200);
+  // Re-arm the persisted alarm from the rewritten due time.
+  assert.equal((await putSettings(api, (await api('settings')).result)).status, 200);
   const final = await eventually(async () => {
     const { result } = await api('jobs/' + job.id);
     return result.state !== 'active' && result;
@@ -530,10 +552,11 @@ test('login rate-limit state affects only the client it belongs to', async t => 
   const db = await openDatabase(persist);
   const address = '192.0.2.1';
   const client = createHash('sha256').update('croncoil-login:' + owner + ':' + address).digest('base64');
-  const minute = Math.floor(Date.now() / 60_000);
+  // Use the next minute so a restart cannot cross a minute boundary and expire the fixture.
+  const minute = Math.floor(Date.now() / 60_000) + 1;
   try {
     db.prepare('INSERT INTO login_failures VALUES (?, ?, 12)').run(client, minute);
-    db.prepare('INSERT INTO login_failures VALUES (?, ?, 12)').run('old-fixture', minute - 1);
+    db.prepare('INSERT INTO login_failures VALUES (?, ?, 12)').run('old-fixture', minute - 2);
   } finally { db.close(); }
   mf = await runtime({ persist });
   const attempt = address => sessionClient(mf)('login', 'POST', { token: owner }, { 'cf-connecting-ip': address });

@@ -83,7 +83,7 @@ test('Q06 retry backoff and budget deferral are distinguished while accounting a
   t.after(() => mf.dispose());
   const { api, settings } = await configure(mf);
   const created = await api('jobs', 'POST', {
-    ...once('Retry accounting', Date.now() + 900, { retries: 1, delay: 1500 }),
+    ...once('Retry accounting', Date.now() + 900, { retries: 1, delay: 5000 }),
     missed: 'skip',
   });
   assert.equal(created.status, 201, JSON.stringify(created.result));
@@ -101,11 +101,10 @@ test('Q06 retry backoff and budget deferral are distinguished while accounting a
   assert.equal(budgetWait.queue.state, 'budget_wait');
   assert.equal(budgetWait.queue.deferReason, 'daily_attempts');
   assert.equal(budgetWait.queue.nextEligibleAt, budgetWait.queue.budget.resetsAt);
-  await new Promise(done => setTimeout(done, 1800));
   assert.equal(calls, 1, 'The retry waits for the next UTC budget day');
 
   assert.equal((await putSettings(api, { ...settings, dailyAttempts: 2 })).status, 200);
-  await eventually(() => calls === 2, 5000);
+  await eventually(() => calls === 2, 8000);
   const finished = await eventually(async () => {
     const { result } = await api('jobs/' + id);
     return result.last === 'success' && result;

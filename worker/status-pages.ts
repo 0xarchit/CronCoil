@@ -2,6 +2,7 @@ import { incidentSeverities, incidentStates, type ManagedStatusPage, type Public
   type StatusIncident, type StatusPage, type StatusPageSettings, type StatusPageSummary } from '../src/model';
 import { randomToken } from './crypto';
 import { Monitoring, objectId } from './monitoring';
+import { MAX_STATUS_PAGES } from './limits';
 import { DAY, Store } from './storage';
 import { ApiError, integer, invalid, object, string } from './validation';
 
@@ -330,7 +331,7 @@ export class StatusPages {
   save(input: Record<string, unknown>, now: number, id?: string) {
     const before = id ? this.row(id) : undefined;
     if (before && input.revision !== before.revision) throw new ApiError(409, 'conflict', 'This page changed. Reload it before saving.');
-    if (!before && this.db.value('SELECT COUNT(*) AS value FROM status_pages') >= 20) invalid('Remove a status page first');
+    if (!before && this.db.value('SELECT COUNT(*) AS value FROM status_pages') >= MAX_STATUS_PAGES) invalid('Remove a status page first');
     // An empty slug keeps the current public URL on update; only creation generates one.
     const requestedSlug = string(input.slug ?? '', 'Public URL slug', 64).trim();
     const slug = requestedSlug || (before ? before.slug : randomToken().slice(0, 22));

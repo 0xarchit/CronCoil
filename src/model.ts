@@ -262,6 +262,8 @@ export interface Incident {
   opened: number;
   acknowledged: number | null;
   resolved: number | null;
+  /** Why a non-recovery resolution happened (for example a monitoring generation change). */
+  reason?: string | null;
 }
 export interface MaintenanceWindow { id: string; name: string; subjects: string[]; starts: number; ends: number }
 export interface HeartbeatMonitor {

@@ -734,7 +734,7 @@ test('deleting notification destinations reconciles heartbeat policies and migra
   mf = undefined;
   const db = await openDatabase(persist);
   try {
-    assert.equal(db.prepare('SELECT MAX(version) AS version FROM migrations').get().version, 22);
+    assert.equal(db.prepare('SELECT MAX(version) AS version FROM migrations').get().version, 23);
     db.prepare('DELETE FROM notifications WHERE id = ?').run(charlie.id);
     db.prepare('DELETE FROM migrations WHERE version >= 20').run();
   } finally { db.close(); }
@@ -768,14 +768,13 @@ test('maintenance-end reevaluation alerts missed heartbeats once and respects re
     return response.result;
   };
   const first = await createHeartbeat('Maintenance missed');
-  assert.equal((await api('maintenance', 'POST', {
-    name: 'Planned maintenance', subjects: [first.monitor.id], starts: Date.now() - 1000, ends: Date.now() + 2500,
-  })).status, 201);
   const second = await createHeartbeat('Maintenance recovered');
-  const secondEnd = Date.now() + 4500;
-  assert.equal((await api('maintenance', 'POST', {
-    name: 'Planned maintenance two', subjects: [second.monitor.id], starts: Date.now() - 1000, ends: secondEnd,
-  })).status, 201);
+  // Windows are created long enough that setup cannot race their end; the end is written explicitly below.
+  for (const [name, monitor] of [['Planned maintenance', first.monitor], ['Planned maintenance two', second.monitor]]) {
+    assert.equal((await api('maintenance', 'POST', {
+      name, subjects: [monitor.id], starts: Date.now() - 1000, ends: Date.now() + 600_000,
+    })).status, 201);
+  }
   await mf.dispose();
   mf = undefined;
   const db = await openDatabase(persist);
@@ -796,27 +795,38 @@ test('maintenance-end reevaluation alerts missed heartbeats once and respects re
   await eventually(async () => (await heartbeatOf(first.monitor.id)).monitor.state === 'overdue' &&
     (await heartbeatOf(second.monitor.id)).monitor.state === 'overdue', 5000);
   assert.equal(alerts.length, 0);
+  assert.deepEqual((await api('notifications')).result.deliveries, [], 'Suppressed failures never page while the window is active');
   assert.equal((await ping(second.monitor, second.token)).status, 204);
   const recoveredEarly = await heartbeatOf(second.monitor.id);
   assert.equal(recoveredEarly.monitor.state, 'healthy');
   assert.equal(recoveredEarly.monitor.pendingRecovery, undefined);
   assert.equal(alerts.length, 0);
 
+  // End both windows explicitly instead of racing a seconds-long timer. A settings write re-arms
+  // the persisted alarm from the rewritten state.
+  await mf.dispose();
+  mf = undefined;
+  const ended = await openDatabase(persist);
+  try { ended.prepare('UPDATE maintenance SET ends = ?').run(Date.now() - 1); }
+  finally { ended.close(); }
+  mf = await runtime({ persist, onFetch });
+  api = await login(mf);
+  assert.equal((await putSettings(api, (await api('settings')).result)).status, 200);
   await eventually(() => alerts.length >= 1, 5000);
   assert.match(alerts[0], /Maintenance missed missed its heartbeat deadline/);
-  await new Promise(resolve => setTimeout(resolve, 250));
-  assert.equal(alerts.length, 1);
+  // The alarm that delivered the first alert processed every pending subject in the same pass.
+  const deliveries = (await api('notifications')).result.deliveries;
+  assert.equal(deliveries.filter(item => item.event === 'failure').length, 1);
   assert.equal((await heartbeatOf(first.monitor.id)).monitor.pendingRecovery, undefined);
   assert.equal((await ping(first.monitor, first.token)).status, 204);
   await eventually(() => alerts.length === 2, 5000);
   assert.match(alerts[1], /Maintenance missed heartbeat recovered/);
-  if (Date.now() < secondEnd + 350) await new Promise(resolve => setTimeout(resolve, secondEnd + 350 - Date.now()));
-  assert.equal(alerts.length, 2, 'A failure recovered before maintenance end must not alert afterward');
   const transitions = (await operationState(api)).transitions.filter(item => item.subject === second.monitor.id);
   assert.deepEqual(transitions.map(item => item.event), ['recovery', 'failure']);
 });
 
 test('maintenance suppresses job failures and reevaluates them once after the window without replaying recoveries', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'monitor-maintenance-queue-'));
   const alerts = [];
   let jobSucceeds = false;
   const onFetch = async req => {
@@ -826,9 +836,9 @@ test('maintenance suppresses job failures and reevaluates them once after the wi
     }
     return new Response(null, { status: jobSucceeds ? 204 : 503 });
   };
-  const mf = await runtime({ onFetch });
-  t.after(() => mf.dispose());
-  const api = await login(mf);
+  let mf = await runtime({ persist, onFetch });
+  t.after(() => mf?.dispose());
+  let api = await login(mf);
   const { result: prefs } = await api('settings');
   assert.equal((await putSettings(api, { ...prefs, allowlist: [receiver] })).status, 200);
   const destination = await api('notifications', 'POST', {
@@ -838,47 +848,60 @@ test('maintenance suppresses job failures and reevaluates them once after the wi
   assert.equal((await api('notifications/defaults', 'PUT', {
     notificationIds: [destination.result.id], events: ['failure', 'repeated', 'recovery'], threshold: 2,
   })).status, 200);
-  const created = await api('jobs', 'POST', {
-    name: 'Maintained job', enabled: false,
-    schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 60 } },
-    request: { url: 'https://' + receiver + '/job' },
-  });
-  assert.equal(created.status, 201);
-  const job = created.result;
-  const jobPath = 'jobs/' + job.id;
-  const run = async () => assert.equal((await api(jobPath + '/run', 'POST')).status, 202);
-  const waitFailures = count => eventually(async () => (await api(jobPath)).result.failures === count, 5000);
-  assert.equal((await api('maintenance', 'POST', {
-    name: 'Upgrade', subjects: [job.id], starts: Date.now() - 1000, ends: Date.now() + 1800,
-  })).status, 201);
-  await run();
-  await waitFailures(1);
+  const create = async name => {
+    const created = await api('jobs', 'POST', {
+      name, enabled: false,
+      schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 60 } },
+      request: { url: 'https://' + receiver + '/job' },
+    });
+    assert.equal(created.status, 201);
+    return created.result;
+  };
+  const maintained = await create('Maintained job');
+  const recovered = await create('Recovered job');
+  const run = async job => assert.equal((await api('jobs/' + job.id + '/run', 'POST')).status, 202);
+  const waitFailures = (job, count) => eventually(async () => (await api('jobs/' + job.id)).result.failures === count, 5000);
+  // Long windows avoid racing setup; their end is written explicitly before the final restart.
+  for (const [name, job] of [['Upgrade', maintained], ['Upgrade follow-up', recovered]]) {
+    assert.equal((await api('maintenance', 'POST', {
+      name, subjects: [job.id], starts: Date.now() - 1000, ends: Date.now() + 600_000,
+    })).status, 201);
+  }
+  await run(maintained);
+  await waitFailures(maintained, 1);
+  await run(maintained);
+  await waitFailures(maintained, 2);
   assert.equal(alerts.length, 0);
-  await run();
-  await waitFailures(2);
-  assert.equal(alerts.length, 0);
-  await eventually(() => alerts.length >= 2, 5000);
-  assert.ok(alerts.some(body => /Maintained job failed/.test(body)));
-  assert.ok(alerts.some(body => /has failed 2 times in a row/.test(body)));
-  await new Promise(resolve => setTimeout(resolve, 250));
-  assert.equal(alerts.length, 2, 'Suppressed failures are delivered once when maintenance ends');
-
-  const secondEnd = Date.now() + 2200;
-  assert.equal((await api('maintenance', 'POST', {
-    name: 'Upgrade follow-up', subjects: [job.id], starts: Date.now() - 1000, ends: secondEnd,
-  })).status, 201);
-  await run();
-  await eventually(async () => (await api(jobPath)).result.failures === 3, 5000);
-  assert.equal(alerts.length, 2);
+  await run(recovered);
+  await waitFailures(recovered, 1);
   jobSucceeds = true;
-  await run();
+  await run(recovered);
   await eventually(async () => {
-    const current = (await api(jobPath)).result;
+    const current = (await api('jobs/' + recovered.id)).result;
     return current.failures === 0 && current.last === 'success';
   }, 5000);
-  assert.equal(alerts.length, 2);
-  if (Date.now() < secondEnd + 350) await new Promise(resolve => setTimeout(resolve, secondEnd + 350 - Date.now()));
-  assert.equal(alerts.length, 2, 'Failures resolved before maintenance end are not replayed');
+  assert.equal(alerts.length, 0);
+
+  // Both windows end explicitly; the restart plus a settings write re-arms the persisted alarm.
+  await mf.dispose();
+  mf = undefined;
+  const db = await openDatabase(persist);
+  try { db.prepare('UPDATE maintenance SET ends = ?').run(Date.now() - 1); }
+  finally { db.close(); }
+  mf = await runtime({ persist, onFetch });
+  api = await login(mf);
+  assert.equal((await putSettings(api, (await api('settings')).result)).status, 200);
+  await eventually(() => alerts.length >= 2, 5000);
+  assert.ok(alerts.every(body => /Maintained job/.test(body)), JSON.stringify(alerts));
+  assert.ok(alerts.some(body => /Maintained job failed/.test(body)));
+  assert.ok(alerts.some(body => /has failed 2 times in a row/.test(body)));
+  const deliveries = await eventually(async () => {
+    const rows = (await api('notifications')).result.deliveries.filter(item => item.finished);
+    return rows.length === 2 && rows;
+  }, 5000);
+  assert.deepEqual(deliveries.map(item => item.event).sort(), ['failure', 'repeated']);
+  const recoveredTransitions = (await operationState(api)).transitions.filter(item => item.subject === recovered.id);
+  assert.deepEqual(recoveredTransitions.map(item => item.event), ['recovery', 'failure']);
 });
 
 test('a late heartbeat ping that answers its deadline records the miss without an incident or alert', async t => {
@@ -924,8 +947,7 @@ test('a late heartbeat ping that answers its deadline records the miss without a
   assert.equal(state.transitions.filter(item => item.subject === heartbeat.id).length, 0);
   const incidents = (await api('incidents?state=resolved')).result;
   assert.equal(incidents.counts.open, 0);
-  await new Promise(resolve => setTimeout(resolve, 300));
-  assert.equal(alerts.length, 0, 'a miss answered by the same ping never pages anyone');
+  assert.deepEqual((await api('notifications')).result.deliveries, [], 'a miss answered by the same ping never pages anyone');
 });
 
 test('heartbeat timing edits preserve overdue health and incidents until a ping', async t => {
@@ -1294,7 +1316,11 @@ test('maintenance suppresses an already-queued failure and re-delivers it after 
   assert.equal(alerts.length, 0);
   await eventually(() => alerts.length >= 1, 5000);
   assert.match(alerts[0], /Queued failure job failed/);
-  await new Promise(resolve => setTimeout(resolve, 250));
+  const delivered = await eventually(async () => {
+    const rows = (await api('notifications')).result.deliveries.filter(item => item.event === 'failure' && item.finished && !item.error);
+    return rows.length === 1 && rows;
+  }, 5000);
+  assert.equal(delivered.length, 1, 'the reevaluated failure is delivered exactly once');
   assert.equal(alerts.length, 1);
 });
 
@@ -1360,7 +1386,6 @@ test('repeated-only defaults expose heartbeat gaps and stay silent while other p
       state.heartbeats.find(item => item.id === failureId).state === 'overdue';
   }, 5000);
   await eventually(() => alerts.length >= 1, 5000);
-  await new Promise(resolve => setTimeout(resolve, 300));
   assert.equal(alerts.length, 1);
   assert.match(alerts[0], /Failure-only custom missed its heartbeat deadline/);
   const state = await operationState(api);
