@@ -9,7 +9,8 @@ const MONTHS = /^(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)$/;
 const WEEKDAYS = /^(?:SUN|MON|TUE|WED|THU|FRI|SAT)$/;
 const MAX_STEPS = [60, 24, 31, 12, 7];
 
-function cronPattern(expression: string) {
+/** Normalizes and validates a five-field expression. Also shared with the cadence check. */
+export function cronPattern(expression: string) {
   const fields = expression.trim().toUpperCase().split(/\s+/);
   if (expression.length > 120 || fields.length !== 5 || !fields.every((field, i) =>
     /^[0-9*,/-]+$/.test(field.replace(/[A-Z]+/g, name =>

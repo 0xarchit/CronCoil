@@ -1,4 +1,6 @@
-import { Cron } from 'croner';
+import { Cron, CronPattern } from 'croner';
+// @ts-ignore Node requires the explicit .ts extension when this module runs directly.
+import { cronPattern } from './engine.ts';
 import type { Schedule } from '../src/model';
 
 const MINUTE_MS = 60_000;
@@ -12,37 +14,12 @@ const DAY_MS = 86_400_000;
 // February combination appears, including DOM/DOW OR pairs at month, year and leap boundaries.
 const SCAN_START = Date.UTC(2000, 0, 1);
 const SCAN_END = Date.UTC(2028, 0, 1);
-const MONTH_NAMES: Record<string, number> = {
-  JAN: 1, FEB: 2, MAR: 3, APR: 4, MAY: 5, JUN: 6, JUL: 7, AUG: 8, SEP: 9, OCT: 10, NOV: 11, DEC: 12,
-};
-const DAY_NAMES: Record<string, number> = { SUN: 0, MON: 1, TUE: 2, WED: 3, THU: 4, FRI: 5, SAT: 6 };
-const MONTHS = /^(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)$/;
-const WEEKDAYS = /^(?:SUN|MON|TUE|WED|THU|FRI|SAT)$/;
-const MAX_STEPS = [60, 24, 31, 12, 7];
 const CRON_OPTIONS = { mode: '5-part', timezone: 'UTC', domAndDow: false, fixedTimeRule: 'single-value' } as const;
 
 /** Bounded, expression-keyed and intentionally never persisted: it only saves recomputation per isolate. */
 const cadenceCache = new Map<string, number>();
 
 export const CADENCE_CACHE_LIMIT = CACHE_LIMIT;
-
-/**
- * Normalizes a five-field expression exactly like `cronPattern` in worker/engine.ts.
- * It is duplicated here so this module imports croner only and stays directly importable from Node tests.
- */
-function cronPattern(expression: string): string {
-  const fields = expression.trim().toUpperCase().split(/\s+/);
-  if (expression.length > 120 || fields.length !== 5 || !fields.every((field, i) =>
-    /^[0-9*,/-]+$/.test(field.replace(/[A-Z]+/g, name =>
-      (i === 3 && MONTHS.test(name)) || (i === 4 && WEEKDAYS.test(name)) ? '1' : name)))) {
-    throw new Error('Enter a standard five-field cron expression');
-  }
-  return fields.map((field, i) => field.replace(/\/(\d+)(?=,|$)/g, (_, digits: string) => {
-    const step = Number(digits);
-    if (step === 0 || step > 65535) throw new Error('Invalid cron expression');
-    return '/' + Math.min(step, MAX_STEPS[i]);
-  })).join(' ');
-}
 
 /** True when the expression is a runnable five-field cron. Keeps stored schedules from reaching croner later. */
 export function validCronExpression(expression: string): boolean {
@@ -54,40 +31,6 @@ export function validCronExpression(expression: string): boolean {
   } catch {
     return false;
   }
-}
-
-/** Expands one numeric cron field. Names are only supplied for month and day-of-week. */
-function fieldValues(field: string, min: number, max: number, names?: Record<string, number>): Set<number> {
-  const values = new Set<number>();
-  const resolve = (token: string) => {
-    const named = names?.[token.toUpperCase()];
-    if (named !== undefined) return named;
-    const numeric = Number(token);
-    if (!Number.isSafeInteger(numeric)) throw new Error('Invalid cron field');
-    return numeric;
-  };
-  for (const part of field.split(',')) {
-    const pieces = part.split('/');
-    if (pieces.length > 2) throw new Error('Invalid cron step');
-    const [range, stepText] = pieces;
-    const step = stepText === undefined ? 1 : Number(stepText);
-    if (!Number.isSafeInteger(step) || step < 1) throw new Error('Invalid cron step');
-    let start: number;
-    let end: number;
-    if (range === '*') { start = min; end = max; }
-    else if (range.includes('-')) {
-      const [from, to] = range.split('-');
-      if (to === undefined) throw new Error('Invalid cron range');
-      start = resolve(from);
-      end = resolve(to);
-    } else {
-      start = resolve(range);
-      // Croner rejects a numeric prefix with a step, so a step only follows '*' or a range.
-      end = stepText === undefined ? start : max;
-    }
-    for (let value = start; value <= end; value += step) if (value >= min && value <= max) values.add(value);
-  }
-  return values;
 }
 
 function prefixCadence(cron: Cron): number {
@@ -108,13 +51,21 @@ function probeCadence(pattern: string): number {
   // One Cron instance per validation, used to validate the expression (and as a fallback).
   const cron = new Cron(pattern, CRON_OPTIONS);
   try {
-    const fields = pattern.split(' ');
-    const minutes = fieldValues(fields[0], 0, 59);
-    const hours = fieldValues(fields[1], 0, 23);
-    const dom = fieldValues(fields[2], 1, 31);
-    const months = fieldValues(fields[3], 1, 12, MONTH_NAMES);
-    const dow = new Set([...fieldValues(fields[4], 0, 7, DAY_NAMES)].map(day => day === 7 ? 0 : day));
-    const times = [...hours].flatMap(hour => [...minutes].map(minute => hour * 60 + minute)).sort((a, b) => a - b);
+    // Croner's own pattern parser is what the scheduler runs, so names (JAN-DEC, SUN-SAT),
+    // wrap-around ranges (FRI-SUN is 5-7, then 7 aliases 0), comma lists, steps and DOW
+    // 7 -> 0 are expanded identically instead of being re-implemented here.
+    const fields = new CronPattern(pattern, 'UTC', { mode: '5-part', fixedTimeRule: 'single-value' });
+    if (fields.useAndLogic || fields.lastDayOfMonth || fields.lastWeekday || fields.nearestWeekdays.some(day => day)) {
+      throw new Error('Unsupported day modifier');
+    }
+    const times: number[] = [];
+    for (let hour = 0; hour < fields.hour.length; hour++) {
+      if (!fields.hour[hour]) continue;
+      for (let minute = 0; minute < fields.minute.length; minute++) {
+        if (fields.minute[minute]) times.push(hour * 60 + minute);
+      }
+    }
+    times.sort((a, b) => a - b);
     if (!times.length) return Infinity;
     const firstTime = times[0];
     const lastTime = times[times.length - 1];
@@ -122,16 +73,13 @@ function probeCadence(pattern: string): number {
     for (let index = 1; index < times.length; index++) shortest = Math.min(shortest, times[index] - times[index - 1]);
     // Five-part cron has minute resolution, so 1 is the smallest possible gap.
     if (shortest === 1) return 1;
-    // Croner treats a field as unrestricted only when its first list item is literally '*'.
-    const starDOM = fields[2].split(',')[0] === '*';
-    const starDOW = fields[4].split(',')[0] === '*';
     const matches = (date: Date) => {
-      if (!months.has(date.getUTCMonth() + 1)) return false;
-      const domMatch = dom.has(date.getUTCDate());
-      const dowMatch = dow.has(date.getUTCDay());
-      if (starDOM && starDOW) return true;
-      if (starDOM) return dowMatch;
-      if (starDOW) return domMatch;
+      if (!fields.month[date.getUTCMonth()]) return false;
+      const domMatch = !!fields.day[date.getUTCDate() - 1];
+      const dowMatch = !!fields.dayOfWeek[date.getUTCDay()];
+      if (fields.starDOM && fields.starDOW) return true;
+      if (fields.starDOM) return dowMatch;
+      if (fields.starDOW) return domMatch;
       return domMatch || dowMatch; // domAndDow: false
     };
     // Walk one full solar cycle instead of a fixed occurrence prefix, so a rare
@@ -151,7 +99,7 @@ function probeCadence(pattern: string): number {
     }
     return shortest;
   } catch {
-    // Defensive: an engine-valid pattern our field reader cannot model keeps the old bounded scan.
+    // Defensive: a pattern with unsupported day modifiers keeps the old bounded scan.
     return prefixCadence(cron);
   }
 }

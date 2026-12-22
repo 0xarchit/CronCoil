@@ -352,8 +352,8 @@ export async function verifyPending({ api, account, io, journal, worker, baselin
     throw new Error('Pending update could not be confirmed because the active deployment changed. Inspect Cloudflare Deployments.');
   }
   if (live === 'failed' || live === 'incompatible') {
-    if (ownsRecordedDeployment && saved.promotionUnconfirmed === true) {
-      throw new DeploymentConflictError('Candidate ' + candidate + ' is active but its promotion was never ' +
+    if (ownsRecordedDeployment && saved.promotionConfirmed !== true) {
+      throw new DeploymentConflictError('Candidate ' + candidate + ' is active but its promotion was not positively ' +
         'confirmed, so automatic rollback was refused. Inspect Cloudflare Deployments and roll back manually if needed. ' +
         'Previous version: ' + (saved.previous ?? 'unknown') + '.',
         { requested: candidate, expected: saved.promoted ?? null, active: active.deploymentId });
@@ -533,8 +533,9 @@ async function update(options, ctx) {
       }
       throw error;
     }
-    await journal.saveRecord({ ...pendingRecord, promoted,
-      ...(promotionConfirmed ? {} : { promotionUnconfirmed: true }) });
+    // Only a reply plus a matching post-promotion read proves ownership. Older
+    // journals have no field at all and must be treated as unconfirmed.
+    await journal.saveRecord({ ...pendingRecord, promoted, promotionConfirmed });
     const live = await io.stage(release.schedulerHealth ? 'Checking the live dashboard and scheduler.' : 'Checking the live dashboard.',
       () => probe(io, url, release.version, { headers, checkScheduler: release.schedulerHealth }), result => result === 'ready');
     const active = await current(api, account.id, worker.id, worker.tag);

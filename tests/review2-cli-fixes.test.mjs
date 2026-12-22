@@ -156,9 +156,55 @@ test('L20: a promotion reconciled from a lost reply is never auto-rolled-back', 
     api, account: { id: account }, io, journal, worker, baseline: { release: '0.3.0' },
     saved: { uuid, tag: 'tag-a', url: 'https://croncoil.example.workers.dev', candidate: 'candidate',
       candidateRelease: '0.3.0', previous: 'baseline', previousRelease: '0.2.0', promoted: 'reconciled-deployment',
-      promotionUnconfirmed: true, rollbackCompatible: true, pendingVerification: true },
-  }), error => error.code === 'concurrent_deployment' && /never confirmed/.test(error.message));
+      promotionConfirmed: false, rollbackCompatible: true, pendingVerification: true },
+  }), error => error.code === 'concurrent_deployment' && /not positively confirmed/.test(error.message));
   assert.deepEqual(promotions, []);
+});
+
+test('L20: an old-format journal without promotion confirmation never auto-rolls-back', async () => {
+  const promotions = [];
+  const active = { deploymentId: 'legacy-deployment', versionId: 'candidate', uuid };
+  const api = {
+    workers: async () => [worker],
+    active: async () => active,
+    dashboard: async () => 'https://croncoil.example.workers.dev',
+    promote: async (id, name, versionId) => { promotions.push(versionId); return { id: 'rollback' }; },
+  };
+  const journal = { saveRecord: async () => {} };
+  const io = { print: () => {}, stage: async (label, operation) => operation(), probe: async () => 'failed', wait: async () => {} };
+  await assert.rejects(verifyPending({
+    api, account: { id: account }, io, journal, worker, baseline: { release: '0.3.0' },
+    saved: { uuid, tag: 'tag-a', url: 'https://croncoil.example.workers.dev', candidate: 'candidate',
+      candidateRelease: '0.3.0', previous: 'baseline', previousRelease: '0.2.0', promoted: 'legacy-deployment',
+      rollbackCompatible: true, pendingVerification: true },
+  }), error => error.code === 'concurrent_deployment' && /not positively confirmed/.test(error.message));
+  assert.deepEqual(promotions, []);
+});
+
+test('L20: a positively confirmed promotion still rolls back on a failed probe', async () => {
+  const records = [];
+  const promotions = [];
+  let active = { deploymentId: 'candidate-deployment', versionId: 'candidate', uuid };
+  const api = {
+    workers: async () => [worker],
+    active: async () => active,
+    dashboard: async () => 'https://croncoil.example.workers.dev',
+    promote: async (id, name, versionId) => {
+      promotions.push(versionId);
+      active = { deploymentId: 'baseline-deployment', versionId, uuid };
+      return { id: 'baseline-deployment' };
+    },
+  };
+  const journal = { saveRecord: async record => records.push(record) };
+  const io = { print: () => {}, stage: async (label, operation) => operation(), probe: async () => 'failed', wait: async () => {} };
+  await assert.rejects(verifyPending({
+    api, account: { id: account }, io, journal, worker, baseline: { release: '0.3.0' },
+    saved: { uuid, tag: 'tag-a', url: 'https://croncoil.example.workers.dev', candidate: 'candidate',
+      candidateRelease: '0.3.0', previous: 'baseline', previousRelease: '0.2.0', promoted: 'candidate-deployment',
+      promotionConfirmed: true, rollbackCompatible: true, pendingVerification: true },
+  }), /Restored 0\.2\.0/);
+  assert.deepEqual(promotions, ['baseline']);
+  assert.ok(records.at(-1).rolledBackAt);
 });
 
 // L21: non-finite or non-positive wait settings must fail before polling.

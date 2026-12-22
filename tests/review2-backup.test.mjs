@@ -6,6 +6,7 @@ import { mkdtemp } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { before, test } from 'node:test';
 import { bundleWorker, eventually, openDatabase, owner, putSettings, receiver, runtime, sessionClient } from './runtime.mjs';
+import { MAX_ENCRYPTED_FIELD } from '../worker/limits.ts';
 
 before(bundleWorker);
 const origin = 'https://croncoil.example.com';
@@ -328,6 +329,60 @@ test('a near-capacity backup exports and restores through one shared bound', asy
   assert.equal(imported.status, 200, JSON.stringify(imported.result));
   assert.equal(imported.result.importedJobs, 100);
   assert.equal((await restore('jobs')).result.length, 100, 'every near-capacity job is restored');
+});
+
+test('a job with near-maximum request fields restores beyond the legacy encrypted-field cap', async t => {
+  let source = await runtime();
+  t.after(async () => { await source?.dispose(); });
+  const api = await login(source);
+  await preferences(api, { allowlist: [receiver] });
+  const headers = Array.from({ length: 24 }, (_, index) => ['x-max-' + index, 'h'.repeat(1700)]);
+  const query = Array.from({ length: 24 }, (_, index) => ['q' + index, 'q'.repeat(1700)]);
+  const assertions = Array.from({ length: 12 }, () => ({ type: 'contains', text: 'a'.repeat(500) }));
+  const created = await api('jobs', 'POST', {
+    name: 'Large request', enabled: false, schedule,
+    request: {
+      method: 'POST', url: 'https://' + receiver + '/' + 'u'.repeat(1500),
+      headers, query, body: { type: 'text', value: 'b'.repeat(24_000) }, assertions,
+      auth: { type: 'basic', username: 'user', password: 'p'.repeat(2000) },
+    },
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.result));
+  const backup = (await api('export?mode=backup')).result;
+  const field = backup.jobs[0].encryptedRequest;
+  assert.ok(field.length > 131072, 'the encrypted request exceeds the legacy per-field cap (' + field.length + ')');
+  assert.ok(field.length < MAX_ENCRYPTED_FIELD, 'the encrypted request stays inside the derived bound');
+  await source.dispose();
+  source = undefined;
+
+  const target = await runtime();
+  t.after(() => target.dispose());
+  const restore = await login(target);
+  const imported = await restore('import', 'POST', backup);
+  assert.equal(imported.status, 200, JSON.stringify(imported.result));
+  const restored = (await restore('jobs/' + created.result.id)).result;
+  assert.equal(restored.request.method, 'POST');
+  assert.equal(restored.request.hasAuth, true);
+});
+
+test('a backup encrypted field beyond the derived bound is still rejected', async t => {
+  const source = await runtime();
+  t.after(() => source.dispose());
+  const api = await login(source);
+  await preferences(api, { allowlist: [receiver] });
+  assert.equal((await api('jobs', 'POST', {
+    name: 'Bounded', enabled: false, schedule, request: { url: 'https://' + receiver + '/' },
+  })).status, 201);
+  const backup = (await api('export?mode=backup')).result;
+  backup.jobs[0].encryptedRequest = 'x'.repeat(MAX_ENCRYPTED_FIELD + 1);
+
+  const target = await runtime();
+  t.after(() => target.dispose());
+  const restore = await login(target);
+  const imported = await restore('import', 'POST', backup);
+  assert.equal(imported.status, 400);
+  assert.match(imported.result.message, /Encrypted request/i);
+  assert.deepEqual((await restore('jobs')).result, [], 'nothing is written');
 });
 
 test('archived status incidents are part of the backup and survive a restore', async t => {

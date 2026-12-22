@@ -5,7 +5,7 @@ import { decrypt, encrypt, hash, randomToken, validToken, verifyEncryptionKey } 
 import { nextSchedule, scheduleInfo } from './engine';
 import type { Env } from './env';
 import { executeHttp, notify } from './http';
-import { BACKUP_LIMIT, MAX_ALLOWLIST_HOSTS, MAX_HEARTBEATS, MAX_NOTIFICATIONS, MAX_STATUS_PAGES } from './limits';
+import { BACKUP_LIMIT, MAX_ALLOWLIST_HOSTS, MAX_ENCRYPTED_FIELD, MAX_HEARTBEATS, MAX_NOTIFICATIONS, MAX_STATUS_PAGES } from './limits';
 import { Monitoring, objectId } from './monitoring';
 import { publicSlug, StatusPages } from './status-pages';
 import { boundedBody, destination } from './outbound';
@@ -701,7 +701,7 @@ export class Scheduler extends DurableObject<Env> {
       type: string(entry.type, 'Notification type', 20, 1),
       topic_id: backupOptional(entry.topic_id),
       revision: backupInteger(entry.revision, 1),
-      encrypted: string(entry.encrypted, 'Encrypted notification', 16384, 1),
+      encrypted: string(entry.encrypted, 'Encrypted notification', MAX_ENCRYPTED_FIELD, 1),
     }));
     const jobs = this.backupRows(input.jobs, 'jobs', 100, entry => ({
       id: string(entry.id, 'Job ID', 64, 1),
@@ -719,7 +719,7 @@ export class Scheduler extends DurableObject<Env> {
       completed: backupInteger(entry.completed),
       execution_revision: backupInteger(entry.execution_revision, 1),
       trigger_digest: backupText(entry.trigger_digest, 256),
-      encryptedRequest: entry.encryptedRequest == null ? null : string(entry.encryptedRequest, 'Encrypted request', 131072, 1),
+      encryptedRequest: entry.encryptedRequest == null ? null : string(entry.encryptedRequest, 'Encrypted request', MAX_ENCRYPTED_FIELD, 1),
     }));
     const heartbeats = this.backupRows(input.heartbeats, 'heartbeats', MAX_HEARTBEATS, entry => {
       const state = entry.state;

@@ -66,6 +66,22 @@ test('M2 · boundary pairs are found beyond a fixed occurrence prefix', () => {
   assert.equal(cronCadence('0 0 * * 1'), 7 * 1440);
 });
 
+test('P2 · named weekday and month ranges expand exactly like the scheduler', () => {
+  const named = '0,59 0,23 * * FRI-SUN';
+  assert.equal(cronCadence(named), 1);
+  assert.equal(meetsMinimumInterval(cron(named), 5), false, 'FRI-SUN wraps 5..0');
+  const numeric = '0,59 0,23 * * 5-7';
+  assert.equal(cronCadence(numeric), 1);
+  assert.equal(meetsMinimumInterval(cron(numeric), 5), false, '5-7 is the same wrapped set');
+  // A single time per day keeps the real 24-hour spacing.
+  assert.equal(cronCadence('0 9 * * FRI-SUN'), 1440);
+  assert.equal(meetsMinimumInterval(cron('0 9 * * FRI-SUN'), 1440), true);
+  assert.equal(meetsMinimumInterval(cron('0 9 * * FRI-SUN'), 1441), false);
+  // DOW 7 aliases Sunday, and named month ranges expand like numeric ones.
+  assert.equal(cronCadence('0 9 * * 7'), cronCadence('0 9 * * SUN'));
+  assert.equal(cronCadence('0 0 1 JAN-MAR *'), cronCadence('0 0 1 1-3 *'));
+});
+
 test('M3 · the expression cadence cache stays bounded and still returns correct values', () => {
   for (let index = 0; index <= CADENCE_CACHE_LIMIT; index++) cronCadence(`${index % 24} ${Math.floor(index / 24)} * * *`);
   assert.ok(cadenceCacheSize() <= CADENCE_CACHE_LIMIT, `cache size ${cadenceCacheSize()}`);
