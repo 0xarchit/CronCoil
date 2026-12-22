@@ -238,21 +238,22 @@ export async function startCoil(canvas, host) {
 
 /**
  * A short-lived three.js vignette for the loading screen.
- * Returns a stop() function; fails silently when WebGL is unavailable.
+ * Returns a stop() function when the artwork starts, or null when WebGL is unavailable
+ * so the caller can open the site without waiting.
  */
 export async function startLoaderArt(canvas) {
-  if (!canvas || reduced.matches) return () => {};
+  if (!canvas || reduced.matches) return null;
   let THREE;
   try {
     THREE = await import(THREE_URL);
   } catch {
-    return () => {};
+    return null;
   }
   let renderer;
   try {
     renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, powerPreference: 'low-power' });
   } catch {
-    return () => {};
+    return null;
   }
   renderer.setClearAlpha(0);
 
@@ -268,7 +269,7 @@ export async function startLoaderArt(canvas) {
   scene.add(key, rim);
 
   const group = new THREE.Group();
-  const knotGeometry = new THREE.TorusKnotGeometry(1.7, 0.44, 180, 24, 2, 3);
+  const knotGeometry = new THREE.TorusKnotGeometry(1.7, 0.44, 128, 16, 2, 3);
   const knot = new THREE.Mesh(knotGeometry, new THREE.MeshStandardMaterial({
     color: '#266b5d', roughness: 0.3, metalness: 0.55, transparent: true, opacity: 0.95,
   }));
@@ -279,7 +280,7 @@ export async function startLoaderArt(canvas) {
   wire.scale.setScalar(1.012);
   group.add(wire);
 
-  const ringCount = 110;
+  const ringCount = 72;
   const ringPositions = new Float32Array(ringCount * 3);
   for (let i = 0; i < ringCount; i++) {
     const angle = (i / ringCount) * Math.PI * 2;
@@ -307,7 +308,8 @@ export async function startLoaderArt(canvas) {
   function resize() {
     const rect = canvas.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+    // The loading vignette is transient; a lower pixel ratio keeps it cheap.
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.25));
     renderer.setSize(rect.width, rect.height, false);
     const aspect = rect.width / rect.height;
     camera.aspect = aspect;
