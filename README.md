@@ -137,5 +137,5 @@ CronCoil is licensed under the GNU Affero General Public License v3.0. [AGPL-3.0
 
 <p align="center">
   <img src="brand/croncoil-logo.svg" alt="CronCoil" width="330"><br>
-  <a href="https://github.com/0xarchit/CronCoil">Give CronCoil a star to support the project.</a>
+  <a href="https://github.com/0xarchit/CronCoil#top">Give CronCoil a star to support the project.</a>
 </p>
