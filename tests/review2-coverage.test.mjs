@@ -70,7 +70,7 @@ test('SSRF checks block metadata, private, reserved, IPv6, and mixed DNS answers
 
   const publicId = await create(publicHost);
   await eventually(async () => (await api('jobs/' + publicId)).result.last === 'success');
-  assert.ok(fetched.includes(publicHost), 'A public DNS answer proceeds to the request');
+  assert.ok(fetched.some(host => host === publicHost), 'A public DNS answer proceeds to the request');
 });
 
 test('session lifecycle enforces expiry, the 20-session cap, and logout cookie clearing', async t => {
