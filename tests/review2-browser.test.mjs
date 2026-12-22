@@ -14,6 +14,7 @@ async function open(browser, origin, viewport = { width: 1440, height: 900 }) {
   await page.goto(origin);
   await page.getByLabel('Owner token', { exact: true }).fill(owner);
   await page.getByRole('button', { name: 'Sign in' }).click();
+  await page.getByRole('heading', { name: 'Overview', exact: true }).waitFor();
   return page;
 }
 
