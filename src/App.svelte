@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
-  import { ArrowRight, ArrowUpRight, CalendarClock, ChevronLeft, ChevronRight, CircleHelp, Copy, Eye, EyeOff, LoaderCircle, PanelLeftClose, PanelLeftOpen, Pause, Pencil, Play, Plus, RefreshCw, Search, Shield, Trash2, Zap } from '@lucide/svelte';
+  import { ArrowRight, CalendarClock, ChevronLeft, ChevronRight, CircleHelp, Copy, Eye, EyeOff, LoaderCircle, PanelLeftClose, PanelLeftOpen, Pause, Pencil, Play, Plus, RefreshCw, Search, Shield, Trash2, Zap } from '@lucide/svelte';
   import { api, ApiFailure, message, onSessionExpired, setCsrf, when } from './client';
   import { completedWithFailedRun, defaultSettings, emptyNotificationDefaults, type Analytics, type Delivery, type DeliveryPage, type Job, type Notification, type NotificationPolicy, type QueueStatus, type Settings } from './model';
   import HeartbeatMonitors from './HeartbeatMonitors.svelte';
@@ -43,6 +43,10 @@
       const value = localStorage.getItem('croncoil-theme');
       return value === 'dark' || value === 'light' ? value : 'system';
     } catch { return 'system'; }
+  }
+  function savedDensity(): 'comfortable' | 'compact' {
+    try { return localStorage.getItem('croncoil-density') === 'compact' ? 'compact' : 'comfortable'; }
+    catch { return 'comfortable'; }
   }
   const routes = /^\/jobs\/([^/]+)(\/edit|\/history)?\/?$/;
   let route = $state(path());
@@ -87,7 +91,7 @@
   let mobileOpen = $state(false);
   let sidebarCollapsed = $state(savedSidebar());
   let theme = $state(savedTheme());
-  let density = $state<'comfortable' | 'compact'>('comfortable');
+  let density = $state<'comfortable' | 'compact'>(savedDensity());
   let systemDark = $state(systemTheme.matches);
   let dark = $derived(theme === 'dark' || (theme === 'system' && systemDark));
   let main = $state<HTMLElement>();
@@ -127,6 +131,10 @@
       if (value === 'system') localStorage.removeItem('croncoil-theme');
       else localStorage.setItem('croncoil-theme', value);
     } catch { /* Storage can be unavailable. */ }
+  }
+  function setDensity(value: 'comfortable' | 'compact') {
+    density = value;
+    try { localStorage.setItem('croncoil-density', value); } catch { /* Storage can be unavailable. */ }
   }
   function toggleSidebar() {
     sidebarCollapsed = !sidebarCollapsed;
@@ -784,21 +792,8 @@
         {#if '/settings' in loadedAt}
           <SettingsPanel {settings} {targets} defaults={notificationDefaults} {deliveries} {deliveryNext} {deliveryIssue} {deliveryLoading}
             {refreshDeliveries} {loadMoreDeliveries}
-            {savePreferences} {saveDefaults} {saveTarget} {removeTarget} revoke={() => sessionAction(true)}/>
-          <section class="panel section">
-            <h2>Appearance</h2>
-            <label class="theme-setting">Table density<select value={density} onchange={event => {
-              density = event.currentTarget.value === 'compact' ? 'compact' : 'comfortable';
-              try { localStorage.setItem('croncoil-density', density); } catch { /* Browser storage is optional. */ }
-            }}><option value="comfortable">Comfortable</option><option value="compact">Compact</option></select></label>
-            <label class="theme-setting">Color theme<select value={theme} onchange={(event) => setTheme(event.currentTarget.value as Theme)}>
-              <option value="system">Match this device</option><option value="light">Light</option><option value="dark">Dark</option>
-            </select><small>Applies to this browser.</small></label>
-          </section>
-          <section class="panel section installation-info">
-            <div class="section-heading"><h2>Installation</h2>{#if release}<a class="subtle-link" href={'https://github.com/0xarchit/CronCoil/releases/tag/v' + release}>Release notes <ArrowUpRight size={14}/></a>{/if}</div>
-            <dl class="details"><div><dt>Installed Worker version</dt><dd class="mono">{release ? 'v' + release : 'Unavailable'}</dd></div></dl>
-          </section>
+            {savePreferences} {saveDefaults} {saveTarget} {removeTarget} revoke={() => sessionAction(true)}
+            {density} {theme} {setTheme} {setDensity} {release}/>
         {/if}
       {:else if !issue}
         <div class="panel empty"><CircleHelp size={24}/><h1>Page unavailable</h1><a href="/">Return to overview</a></div>

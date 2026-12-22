@@ -380,12 +380,19 @@ pre { white-space: pre-wrap; padding: .8rem; max-height: 16rem; overflow: auto; 
 .fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .9rem; }
 .fields .wide { grid-column: 1 / -1; }
 .check { display: flex; align-items: center; gap: .52rem; }
-.settings-layout { display: grid; gap: 1.15rem; grid-template-columns: minmax(0, 1.65fr) minmax(16rem, 1fr); align-items: start; }
-.settings-resources, .settings-defaults, .settings-destinations { grid-column: 1; }
-.settings-access { grid-column: 2; grid-row: 1; }
-.settings-access button { justify-self: start; }
+.settings-layout { display: grid; gap: 1.15rem; grid-template-columns: minmax(0, 1.55fr) minmax(18rem, 1fr); align-items: start; }
+.settings-preferences { grid-column: 1; grid-row: 1; }
+.settings-side { grid-column: 2; grid-row: 1; display: grid; gap: 1.15rem; align-content: start; }
+.settings-destinations { grid-column: 1 / -1; }
+.settings-lower { grid-column: 1 / -1; display: grid; gap: 1.15rem; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+.settings-head { display: grid; gap: .28rem; }
+.settings-side .panel > button { justify-self: start; }
+.settings-save { justify-content: flex-start; }
 .settings-group { display: grid; gap: .55rem; }
 .settings-group + .settings-group { border-top: 1px solid var(--border); padding-top: .85rem; }
+.destination-grid { display: grid; gap: 1.15rem; grid-template-columns: minmax(0, 1.05fr) minmax(18rem, .95fr); align-items: start; }
+.destination-list { display: grid; gap: .55rem; align-content: start; }
+.destination-editor { display: grid; gap: 1rem; padding: .9rem; border: 1px solid var(--border); border-radius: var(--control-radius); background: var(--canvas); }
 .theme-setting select { justify-self: start; min-width: 10rem; }
 .editor, .editor-nav { max-width: 57rem; }
 .editor { padding-bottom: .35rem; }
@@ -514,7 +521,8 @@ summary { cursor: pointer; font-weight: 650; }
 @media (max-width: 1100px) {
   .overview-grid { grid-template-columns: minmax(0, 1fr); }
   .settings-layout { grid-template-columns: minmax(0, 1fr); }
-  .settings-layout > * { grid-column: auto; grid-row: auto; }
+  .settings-layout > *, .settings-lower > *, .destination-grid > * { grid-column: auto; grid-row: auto; }
+  .settings-lower, .destination-grid { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 980px) {
   .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }

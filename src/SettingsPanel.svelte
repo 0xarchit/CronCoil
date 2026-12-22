@@ -1,17 +1,22 @@
 <script lang="ts">
   import { untrack } from 'svelte';
-  import { Bell, BellRing, Globe2, LoaderCircle, Pencil, Save, Shield, Trash2 } from '@lucide/svelte';
+  import { Bell, BellRing, Globe2, LoaderCircle, Package, Palette, Pencil, Save, Shield, Trash2 } from '@lucide/svelte';
   import { api, message, when } from './client';
   import { clearDraft, mergeTyped, readDraft, saveDraft } from './drafts';
   import NotificationFields from './NotificationFields.svelte';
   import type { Delivery, Notification, NotificationPolicy, ReadinessReport, Settings } from './model';
-  let { settings, targets, defaults, deliveries, deliveryNext, deliveryIssue, deliveryLoading, refreshDeliveries, loadMoreDeliveries, savePreferences, saveDefaults, saveTarget, removeTarget, revoke }: {
+  type Theme = 'system' | 'light' | 'dark';
+  let { settings, targets, defaults, deliveries, deliveryNext, deliveryIssue, deliveryLoading, refreshDeliveries, loadMoreDeliveries, savePreferences, saveDefaults, saveTarget, removeTarget, revoke,
+    density, theme, setTheme, setDensity, release }: {
     settings: Settings; targets: Notification[]; deliveries: Delivery[];
     deliveryNext: string | null; deliveryIssue: string; deliveryLoading: boolean;
     refreshDeliveries: () => void; loadMoreDeliveries: () => void;
     defaults: NotificationPolicy;
     savePreferences: (settings: Settings) => void; saveDefaults: (policy: NotificationPolicy) => void;
     saveTarget: (target: Notification) => void; removeTarget: (id: string) => void; revoke: () => Promise<void>;
+    density: 'comfortable' | 'compact'; theme: Theme;
+    setTheme: (theme: Theme) => void; setDensity: (density: 'comfortable' | 'compact') => void;
+    release?: string;
   } = $props();
   // Workspace preferences are non-secret, so an unfinished edit survives a session change (Muse M9).
   const draftKey = 'settings-panel';
@@ -187,115 +192,173 @@
 {#if issue}<p class="error" role="alert">{issue}</p>{/if}
 {#if info}<p class="notice" role="status">{info}</p>{/if}
 <div class="settings-layout">
-<form class="panel section settings-resources" onsubmit={save}>
-  <h2 class="icon-heading"><Globe2 size={18}/> Workspace settings</h2>
-  {#if draftRestored}<p class="notice" role="status">Restored unsaved changes from this tab. <button type="button" onclick={discardDraft}>Discard draft</button></p>{/if}
-  <section class="settings-group">
-    <h3>Scheduling and limits</h3>
-    <div class="fields">
-      <label>Default timezone<input bind:value={draft.timezone} required/></label>
-      <label>Minimum interval (minutes)<input type="number" min="1" max="1440" bind:value={draft.minInterval} required/>
-        <small>Applies to fixed and random intervals and to the spacing between cron occurrences.</small></label>
-      <label>Maximum jobs<input type="number" min="1" max="100" bind:value={draft.maxJobs} required/></label>
-      <label>Concurrent requests<input type="number" min="1" max="5" bind:value={draft.concurrency} required/></label>
-      <label>Daily attempt limit<input type="number" min="1" max="5000" bind:value={draft.dailyAttempts} required/></label>
+  <form class="panel section settings-preferences" aria-labelledby="settings-workspace" onsubmit={save}>
+    <div class="settings-head">
+      <h2 class="icon-heading" id="settings-workspace"><Globe2 size={18}/> Workspace preferences</h2>
+      <p class="help">Scheduling limits, retained history and destination security for this installation.</p>
     </div>
-  </section>
-  <section class="settings-group">
-    <h3>Storage and history</h3>
-    <div class="fields">
-      <label>Log retention (days)<input type="number" min="1" max="30" bind:value={draft.retention} required/></label>
-      <label class="wide"><span><input type="checkbox" bind:checked={draft.saveWriteMode}/> Save Write Mode</span>
-        <small>Recommended on Workers Free. Keep detailed logs for failed attempts and run counts for all outcomes. Turn this off to keep successful attempts and their timings too.</small></label>
+    {#if draftRestored}<p class="notice" role="status">Restored unsaved changes from this tab. <button type="button" onclick={discardDraft}>Discard draft</button></p>{/if}
+    <section class="settings-group" aria-labelledby="settings-scheduling">
+      <h3 id="settings-scheduling">Scheduling and limits</h3>
+      <div class="fields">
+        <label>Default timezone<input bind:value={draft.timezone} required/></label>
+        <label>Minimum interval (minutes)<input type="number" min="1" max="1440" bind:value={draft.minInterval} required/>
+          <small>Applies to fixed and random intervals and to the spacing between cron occurrences.</small></label>
+        <label>Maximum jobs<input type="number" min="1" max="100" bind:value={draft.maxJobs} required/></label>
+        <label>Concurrent requests<input type="number" min="1" max="5" bind:value={draft.concurrency} required/></label>
+        <label>Daily attempt limit<input type="number" min="1" max="5000" bind:value={draft.dailyAttempts} required/></label>
+      </div>
+    </section>
+    <section class="settings-group" aria-labelledby="settings-storage">
+      <h3 id="settings-storage">Storage and history</h3>
+      <div class="fields">
+        <label>Log retention (days)<input type="number" min="1" max="30" bind:value={draft.retention} required/></label>
+        <label class="wide check"><input type="checkbox" bind:checked={draft.saveWriteMode}/> <span>Save Write Mode</span></label>
+        <p class="wide help">Recommended on Workers Free. Keeps detailed logs for failed attempts and run counts for every outcome. Turn it off to also keep successful attempts and their timings.</p>
+      </div>
+    </section>
+    <section class="settings-group" aria-labelledby="settings-security">
+      <h3 id="settings-security">Destination security</h3>
+      <label>Approved destination hosts<textarea bind:value={hosts} rows="4" placeholder="api.example.com"></textarea>
+        <small>One hostname per line. Approve only hosts and DNS operators you trust.</small></label>
+    </section>
+    <div class="actions settings-save">
+      <button class="primary" disabled={!!busy}>{#if busy === 'settings'}<LoaderCircle class="spin" size={16}/>{:else}<Save size={16}/>{/if} {busy === 'settings' ? 'Saving…' : 'Save settings'}</button>
+      <button type="button" disabled={!!busy} onclick={discardDraft}>Reset changes</button>
     </div>
-  </section>
-  <section class="settings-group">
-    <h3>Destination security</h3>
-    <label>Approved destination hosts<textarea bind:value={hosts} rows="4" placeholder="api.example.com"></textarea>
-      <small>One hostname per line. Approve only hosts and DNS operators you trust.</small></label>
-  </section>
-  <button class="primary" disabled={!!busy}>{#if busy === 'settings'}<LoaderCircle class="spin" size={16}/>{:else}<Save size={16}/>{/if} {busy === 'settings' ? 'Saving…' : 'Save settings'}</button>
-</form>
-<form class="panel section settings-defaults" aria-label="Default notifications" onsubmit={submitDefaults}>
-  <h2 class="icon-heading"><Bell size={18}/> Default notifications</h2>
-  <p class="help">Applies to jobs using the default policy. Clear all destinations to disable default delivery.</p>
-  <NotificationFields bind:policy {targets} heartbeatHint/>
-  <button class="primary" disabled={!!busy}>{#if busy === 'defaults'}<LoaderCircle class="spin" size={16}/>{:else}<Save size={16}/>{/if} {busy === 'defaults' ? 'Saving…' : 'Save notification defaults'}</button>
-</form>
-<section class="panel section settings-destinations">
-  <h2 class="icon-heading"><BellRing size={18}/> Notification destinations</h2>
-  <ul class="plain-list">
-    {#each targets as item (item.id)}
-      <li><span><strong>{item.name}</strong><small>{item.type}{item.topicId != null ? ' · Topic ' + item.topicId : ''}</small>
-          {#if deliveryTest?.id === item.id}<small class:field-error={deliveryTest.failed} role="status">{deliveryTest.text}</small>{/if}</span>
-        <div class="actions">
-          <button type="button" disabled={!!busy} aria-label={'Send test to ' + item.name} onclick={() => testDestination(item)}>Send test</button>
-          <button class="icon" type="button" disabled={!!busy} aria-label={'Edit ' + item.name} title="Edit" onclick={() => editDestination(item)}><Pencil size={16}/></button>
-          <button class="icon" type="button" disabled={!!busy} aria-label={'Remove ' + item.name} title="Remove" onclick={() => removeDestination(item)}><Trash2 size={16}/></button>
+  </form>
+
+  <div class="settings-side">
+    <form class="panel section" aria-labelledby="settings-defaults" onsubmit={submitDefaults}>
+      <div class="settings-head">
+        <h2 class="icon-heading" id="settings-defaults"><Bell size={18}/> Default notifications</h2>
+        <p class="help">Applies to jobs using the default policy. Clear all destinations to disable default delivery.</p>
+      </div>
+      <NotificationFields bind:policy {targets} heartbeatHint/>
+      <button class="primary" disabled={!!busy}>{#if busy === 'defaults'}<LoaderCircle class="spin" size={16}/>{:else}<Save size={16}/>{/if} {busy === 'defaults' ? 'Saving…' : 'Save notification defaults'}</button>
+    </form>
+
+    <section class="panel section" aria-labelledby="settings-access">
+      <div class="settings-head">
+        <h2 class="icon-heading" id="settings-access"><Shield size={18}/> Owner access</h2>
+        <p class="help">To rotate your owner token, replace the CRONCOIL_OWNER_TOKEN Worker secret.</p>
+      </div>
+      <button class="danger" disabled={!!busy} onclick={() => { if (confirm('Sign out of CronCoil on all devices?')) void act('revoke', revoke); }}>{#if busy === 'revoke'}<LoaderCircle class="spin" size={16}/> Revoking…{:else}Revoke all sessions{/if}</button>
+    </section>
+
+    <section class="panel section" aria-labelledby="settings-appearance">
+      <div class="settings-head">
+        <h2 class="icon-heading" id="settings-appearance"><Palette size={18}/> Appearance</h2>
+        <p class="help">Applies to this browser only.</p>
+      </div>
+      <div class="fields">
+        <label>Color theme<select value={theme} onchange={event => setTheme(event.currentTarget.value as Theme)}>
+          <option value="system">Match this device</option><option value="light">Light</option><option value="dark">Dark</option>
+        </select></label>
+        <label>Table density<select value={density} onchange={event => setDensity(event.currentTarget.value === 'compact' ? 'compact' : 'comfortable')}>
+          <option value="comfortable">Comfortable</option><option value="compact">Compact</option>
+        </select></label>
+      </div>
+    </section>
+
+    <section class="panel section" aria-labelledby="settings-installation">
+      <div class="section-heading">
+        <h2 class="icon-heading" id="settings-installation"><Package size={18}/> Installation</h2>
+        {#if release}<a class="subtle-link" href={'https://github.com/0xarchit/CronCoil/releases/tag/v' + release}>Release notes</a>{/if}
+      </div>
+      <dl class="details"><div><dt>Installed Worker version</dt><dd class="mono">{release ? 'v' + release : 'Unavailable'}</dd></div></dl>
+    </section>
+  </div>
+
+  <section class="panel section settings-destinations" aria-labelledby="settings-destinations">
+    <div class="settings-head">
+      <h2 class="icon-heading" id="settings-destinations"><BellRing size={18}/> Notification destinations</h2>
+      <p class="help">Webhook, Discord and Telegram targets used by jobs and heartbeat monitors.</p>
+    </div>
+    <div class="destination-grid">
+      <div class="destination-list">
+        <h3>Saved destinations</h3>
+        <ul class="plain-list">
+          {#each targets as item (item.id)}
+            <li><span><strong>{item.name}</strong><small>{item.type}{item.topicId != null ? ' · Topic ' + item.topicId : ''}</small>
+                {#if deliveryTest?.id === item.id}<small class:field-error={deliveryTest.failed} role="status">{deliveryTest.text}</small>{/if}</span>
+              <div class="actions">
+                <button type="button" disabled={!!busy} aria-label={'Send test to ' + item.name} onclick={() => testDestination(item)}>Send test</button>
+                <button class="icon" type="button" disabled={!!busy} aria-label={'Edit ' + item.name} title="Edit" onclick={() => editDestination(item)}><Pencil size={16}/></button>
+                <button class="icon" type="button" disabled={!!busy} aria-label={'Remove ' + item.name} title="Remove" onclick={() => removeDestination(item)}><Trash2 size={16}/></button>
+              </div>
+            </li>
+          {:else}<li class="help">No notification destinations configured.</li>{/each}
+        </ul>
+      </div>
+      <form class="destination-editor" onsubmit={saveDestination} aria-label={target.id ? 'Edit notification destination' : 'New notification destination'}>
+        <h3>{target.id ? 'Edit destination' : 'New destination'}</h3>
+        <div class="fields">
+          <label>Name<input bind:value={target.name} maxlength="100" required/></label>
+          <label>Provider<select bind:value={target.type} disabled={!!target.id}><option value="webhook">Generic webhook</option><option value="discord">Discord</option><option value="telegram">Telegram</option></select></label>
+          {#if target.type === 'telegram'}
+            <label>Bot token<input type="password" bind:value={target.token} autocomplete="off" required={!target.id}
+              placeholder={target.id ? 'Keep saved bot token' : ''}/></label>
+            <label>Chat ID<input bind:value={target.chat} required={!target.id} placeholder={target.id ? 'Keep saved chat ID' : ''}/></label>
+            <label>Topic ID (optional)<input type="number" min="1" step="1" bind:value={target.topicId}/>
+              <small>Leave blank to send to the chat normally.</small></label>
+          {:else}<label class="wide">Webhook URL<input type="url" bind:value={target.url} required={!target.id}
+            placeholder={target.id ? 'Keep saved webhook URL' : ''}/></label>{/if}
         </div>
-      </li>
-    {:else}<li class="help">No notification destinations configured.</li>{/each}
-  </ul>
-  <form onsubmit={saveDestination} aria-label={target.id ? 'Edit notification destination' : 'New notification destination'}>
-    <h3>{target.id ? 'Edit destination' : 'New destination'}</h3>
-    <div class="fields">
-      <label>Name<input bind:value={target.name} maxlength="100" required/></label>
-      <label>Provider<select bind:value={target.type} disabled={!!target.id}><option value="webhook">Generic webhook</option><option value="discord">Discord</option><option value="telegram">Telegram</option></select></label>
-      {#if target.type === 'telegram'}
-        <label>Bot token<input type="password" bind:value={target.token} autocomplete="off" required={!target.id}
-          placeholder={target.id ? 'Keep saved bot token' : ''}/></label>
-        <label>Chat ID<input bind:value={target.chat} required={!target.id} placeholder={target.id ? 'Keep saved chat ID' : ''}/></label>
-        <label>Topic ID (optional)<input type="number" min="1" step="1" bind:value={target.topicId}/>
-          <small>Leave blank to send to the chat normally.</small></label>
-      {:else}<label class="wide">Webhook URL<input type="url" bind:value={target.url} required={!target.id}
-        placeholder={target.id ? 'Keep saved webhook URL' : ''}/></label>{/if}
+        <div class="actions">
+          <button class="primary" disabled={!!busy}>{#if busy === 'target'}<LoaderCircle class="spin" size={16}/>{:else}<Save size={16}/>{/if} {busy === 'target' ? 'Saving…' : 'Save destination'}</button>
+          {#if target.id}<button type="button" disabled={!!busy} onclick={() => target = newTarget()}>Cancel</button>{/if}
+        </div>
+      </form>
     </div>
-    <div class="actions">
-      <button class="primary" disabled={!!busy}>{#if busy === 'target'}<LoaderCircle class="spin" size={16}/>{:else}<Save size={16}/>{/if} {busy === 'target' ? 'Saving…' : 'Save destination'}</button>
-      {#if target.id}<button type="button" disabled={!!busy} onclick={() => target = newTarget()}>Cancel</button>{/if}
+    <div class="section-heading">
+      <h3>Recent deliveries</h3>
+      <button type="button" disabled={deliveryLoading || !!busy} onclick={refreshDeliveries}>{deliveryLoading ? 'Refreshing…' : 'Refresh deliveries'}</button>
     </div>
-  </form>
-  <div class="section-heading"><h3>Recent deliveries</h3>
-    <button type="button" disabled={deliveryLoading || !!busy} onclick={refreshDeliveries}>{deliveryLoading ? 'Refreshing…' : 'Refresh deliveries'}</button></div>
-  {#if deliveryIssue}<p class="error" role="alert">{deliveryIssue}<button type="button" disabled={deliveryLoading} onclick={refreshDeliveries}>Retry</button></p>{/if}
-  {#if deliveries.length}
-    <ul class="plain-list" class:stale={!!deliveryIssue}>{#each deliveries as delivery (delivery.id)}
-      <li><span>{delivery.name ?? 'Removed destination'} · {delivery.event}<small>{delivery.finished == null ? 'Pending' : delivery.error ?? 'Delivered'}</small></span><small>{when(delivery.finished, settings.timezone)}</small></li>
-    {/each}</ul>
-    {#if deliveryNext}<div class="actions"><button type="button" disabled={deliveryLoading} onclick={loadMoreDeliveries}>{deliveryLoading ? 'Loading…' : 'Load older deliveries'}</button></div>{/if}
-  {:else if !deliveryIssue && !deliveryLoading}<p class="help">No retained deliveries.</p>{/if}
-</section>
-<section class="panel section settings-access">
-  <h2 class="icon-heading"><Shield size={18}/> Owner access</h2>
-  <p class="help">To rotate your owner token, replace the CRONCOIL_OWNER_TOKEN Worker secret.</p>
-  <button class="danger" disabled={!!busy} onclick={() => { if (confirm('Sign out of CronCoil on all devices?')) void act('revoke', revoke); }}>{#if busy === 'revoke'}<LoaderCircle class="spin" size={16}/> Revoking…{:else}Revoke all sessions{/if}</button>
-</section>
-<section class="panel section">
-  <h2>System readiness</h2>
-  <p class="help">Verify SQLite storage, schema version, and encrypted credentials without exposing secrets.</p>
-  <button type="button" disabled={!!busy} onclick={checkReadiness}>{busy === 'readiness' ? 'Checking…' : 'Run readiness check'}</button>
-  {#if readiness}
-    <dl class="details">
-      <div><dt>Status</dt><dd>{readiness.ready ? 'Ready' : 'Degraded'}</dd></div>
-      <div><dt>Schema version</dt><dd>{readiness.schemaVersion}</dd></div>
-      <div><dt>Encryption key</dt><dd>{readiness.encryptionKeyValid ? 'Valid' : 'Invalid'}</dd></div>
-      <div><dt>Checked secrets</dt><dd>{readiness.encryptedRequestsChecked} requests · {readiness.encryptedNotificationsChecked} notifications</dd></div>
-      <div><dt>Active workload</dt><dd>{readiness.jobsCount} jobs · {readiness.heartbeatsCount} heartbeats ({readiness.overdueHeartbeats} overdue)</dd></div>
-      <div><dt>Pending queue</dt><dd>{readiness.pendingRuns} runs · {readiness.pendingDeliveries} deliveries</dd></div>
-    </dl>
-  {/if}
-</section>
-<section class="panel section">
-  <h2>Import and export</h2>
-  <p class="help">Export jobs, heartbeat monitors, and non-secret workspace settings as JSON. Secrets and tokens are omitted.</p>
-  <div class="actions"><button type="button" disabled={!!busy} onclick={exportWorkspace}>{busy === 'export' ? 'Exporting…' : 'Export workspace JSON'}</button></div>
-  <form onsubmit={importWorkspace} class="stack">
-    <label>Import JSON<textarea bind:value={importText} rows="4" placeholder={'{"jobs":[],"heartbeats":[]}'}></textarea></label>
-    <button type="submit" disabled={!!busy || !importText.trim()}>{busy === 'import' ? 'Importing…' : 'Import JSON'}</button>
-  </form>
-  {#if importResult}
-    <p class="help" role="status">Imported {importResult.importedJobs} jobs ({importResult.skippedJobs} skipped) and {importResult.importedHeartbeats} heartbeats ({importResult.skippedHeartbeats} skipped).</p>
-    {#if importResult.errors.length}<ul class="plain-list">{#each importResult.errors as msg}<li class="field-error">{msg}</li>{/each}</ul>{/if}
-  {/if}
-</section>
+    {#if deliveryIssue}<p class="error" role="alert">{deliveryIssue}<button type="button" disabled={deliveryLoading} onclick={refreshDeliveries}>Retry</button></p>{/if}
+    {#if deliveries.length}
+      <ul class="plain-list" class:stale={!!deliveryIssue}>{#each deliveries as delivery (delivery.id)}
+        <li><span>{delivery.name ?? 'Removed destination'} · {delivery.event}<small>{delivery.finished == null ? 'Pending' : delivery.error ?? 'Delivered'}</small></span><small>{when(delivery.finished, settings.timezone)}</small></li>
+      {/each}</ul>
+      {#if deliveryNext}<div class="actions"><button type="button" disabled={deliveryLoading} onclick={loadMoreDeliveries}>{deliveryLoading ? 'Loading…' : 'Load older deliveries'}</button></div>{/if}
+    {:else if !deliveryIssue && !deliveryLoading}<p class="help">No retained deliveries.</p>{/if}
+  </section>
+
+  <div class="settings-lower">
+    <section class="panel section" aria-labelledby="settings-readiness">
+      <div class="settings-head">
+        <h2 class="icon-heading" id="settings-readiness"><Shield size={18}/> System readiness</h2>
+        <p class="help">Verify SQLite storage, schema version and encrypted credentials without exposing secrets.</p>
+      </div>
+      <div class="actions">
+        <button type="button" disabled={!!busy} onclick={checkReadiness}>{busy === 'readiness' ? 'Checking…' : 'Run readiness check'}</button>
+      </div>
+      {#if readiness}
+        <dl class="details">
+          <div><dt>Status</dt><dd><span class="badge" class:active={readiness.ready} class:failure={!readiness.ready}>{readiness.ready ? 'Ready' : 'Degraded'}</span></dd></div>
+          <div><dt>Schema version</dt><dd>{readiness.schemaVersion}</dd></div>
+          <div><dt>Encryption key</dt><dd>{readiness.encryptionKeyValid ? 'Valid' : 'Invalid'}</dd></div>
+          <div><dt>Checked secrets</dt><dd>{readiness.encryptedRequestsChecked} requests · {readiness.encryptedNotificationsChecked} notifications</dd></div>
+          <div><dt>Active workload</dt><dd>{readiness.jobsCount} jobs · {readiness.heartbeatsCount} heartbeats ({readiness.overdueHeartbeats} overdue)</dd></div>
+          <div><dt>Pending queue</dt><dd>{readiness.pendingRuns} runs · {readiness.pendingDeliveries} deliveries</dd></div>
+        </dl>
+      {/if}
+    </section>
+
+    <section class="panel section" aria-labelledby="settings-transfer">
+      <div class="settings-head">
+        <h2 class="icon-heading" id="settings-transfer"><Package size={18}/> Import and export</h2>
+        <p class="help">Export jobs, heartbeat monitors and non-secret workspace settings as JSON. Secrets and tokens are omitted.</p>
+      </div>
+      <div class="actions"><button type="button" disabled={!!busy} onclick={exportWorkspace}>{busy === 'export' ? 'Exporting…' : 'Export workspace JSON'}</button></div>
+      <form onsubmit={importWorkspace} class="stack">
+        <label>Import JSON<textarea bind:value={importText} rows="4" placeholder={'{"jobs":[],"heartbeats":[]}'}></textarea></label>
+        <button type="submit" disabled={!!busy || !importText.trim()}>{busy === 'import' ? 'Importing…' : 'Import JSON'}</button>
+      </form>
+      {#if importResult}
+        <p class="help" role="status">Imported {importResult.importedJobs} jobs ({importResult.skippedJobs} skipped) and {importResult.importedHeartbeats} heartbeats ({importResult.skippedHeartbeats} skipped).</p>
+        {#if importResult.errors.length}<ul class="plain-list">{#each importResult.errors as msg}<li class="field-error">{msg}</li>{/each}</ul>{/if}
+      {/if}
+    </section>
+  </div>
 </div>
