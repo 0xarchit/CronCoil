@@ -30,6 +30,86 @@ test('Pages source link accepts only GitHub repository roots', () => {
   ]) assert.equal(normalizeRepository(invalid), null);
 });
 
+test('landing loader morphs its first-paint spiral into the progress fill after a WebGL frame',
+  { skip: !process.env.CRONCOIL_CHROME && 'Set CRONCOIL_CHROME to run the loader browser test', timeout: 20000 }, async t => {
+    const staging = join(await mkdtemp(join(tmpdir(), 'croncoil-loader-test-')), 'site');
+    await buildSite(staging, source);
+    const server = createSiteServer(staging);
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => server.close());
+    const url = 'http://127.0.0.1:' + server.address().port;
+    const browser = await chromium.launch({
+      executablePath: process.env.CRONCOIL_CHROME,
+      args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'],
+    });
+    t.after(() => browser.close());
+
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    await page.addInitScript(() => {
+      const times = window.loaderTestTimes = {};
+      new MutationObserver(() => {
+        const now = performance.now();
+        if (document.querySelector('#loader.art-ready')) times.art ??= now;
+        if (document.documentElement?.classList.contains('is-ready')) times.ready ??= now;
+      }).observe(document, { subtree: true, attributes: true, attributeFilter: ['class'] });
+    });
+    const controller = Promise.withResolvers();
+    const three = Promise.withResolvers();
+    const heroImage = Promise.withResolvers();
+    for (const [pattern, gate] of [
+      ['**/loader.mjs', controller],
+      ['**/three.module.min.js', three],
+      ['**/overview-demo.webp', heroImage],
+    ]) {
+      await page.route(pattern, async route => {
+        await gate.promise;
+        await route.continue();
+      });
+    }
+    await page.goto(url, { waitUntil: 'commit' });
+    await page.locator('.loader-intro').waitFor();
+    assert.equal(await page.locator('html.is-loading').count(), 0);
+    await page.locator('.loader-stroke path').evaluate(path => { path.dataset.original = 'true'; });
+    assert.equal(await page.locator('.loader-stroke').evaluate(svg => getComputedStyle(svg).animationName), 'loader-spin');
+    controller.resolve();
+    await page.locator('html.is-loading').waitFor();
+    assert.equal(await page.locator('#loader.art-ready').count(), 0);
+    three.resolve();
+    await page.locator('#loader.art-ready').waitFor();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForFunction(() => document.querySelector('.loader-stroke path').getAttribute('d').includes(' h'));
+    assert.equal(await page.locator('.loader-stroke path[data-original]').count(), 1);
+    assert.equal(await page.locator('.loader-copy').evaluate(copy => getComputedStyle(copy).opacity), '1');
+    const alignment = await page.evaluate(() => {
+      const path = document.querySelector('.loader-stroke path');
+      const track = document.querySelector('.loader-bar').getBoundingClientRect();
+      const start = path.getPointAtLength(0);
+      const end = path.getPointAtLength(path.getTotalLength());
+      return [Math.abs(start.x - track.left), Math.abs(end.y - track.top - track.height / 2), end.x, track.right];
+    });
+    assert.ok(alignment[0] < 1 && alignment[1] < 1 && alignment[2] <= alignment[3]);
+    assert.equal(await page.locator('html.is-ready').count(), 0);
+    heroImage.resolve();
+    await page.locator('html.is-ready').waitFor();
+    const { art, ready } = await page.evaluate(() => window.loaderTestTimes);
+    assert.ok(ready - art >= 1950, 'landing reveal waits for the post-render hold');
+    await page.waitForFunction(() => document.querySelector('.loader-percent').textContent === '100%');
+    await page.locator('#loader').waitFor({ state: 'hidden' });
+
+    const fallback = await browser.newPage();
+    await fallback.addInitScript(() => {
+      const getContext = HTMLCanvasElement.prototype.getContext;
+      HTMLCanvasElement.prototype.getContext = function (type, ...args) {
+        return type.startsWith('webgl') ? null : getContext.call(this, type, ...args);
+      };
+    });
+    await fallback.goto(url);
+    await fallback.locator('html.is-ready').waitFor({ timeout: 4000 });
+    await fallback.locator('#loader').waitFor({ state: 'hidden' });
+    assert.equal(await fallback.locator('#loader.art-ready').count(), 0);
+  });
+
 test('staged Pages landing shows the product, copies commands, and retains the run animation',
   { skip: !process.env.CRONCOIL_CHROME && 'Set CRONCOIL_CHROME to run the landing browser test', timeout: 20000 }, async t => {
     const staging = join(await mkdtemp(join(tmpdir(), 'croncoil-pages-test-')), 'site');

@@ -70,22 +70,37 @@ input, textarea, [contenteditable] {
 .scroll-progress span { display: block; height: 100%; background: linear-gradient(90deg, var(--mint), var(--amber)); transform: scaleX(0); transform-origin: left }
 
 /* ── Loader ────────────────────────────────────────── */
-html.is-loading { overflow: hidden }
+html.is-loading:not(.is-ready) { overflow: hidden }
 .loader { position: fixed; inset: 0; z-index: 90; display: none; overflow: hidden; background: radial-gradient(ellipse at 50% 38%, #112a2c, #070f11 72%) }
-html.is-loading .loader { display: block }
-.loader-canvas { position: absolute; inset: 0; width: 100%; height: 100%; transition: transform 1.2s var(--ease), opacity 1s }
-.loader-copy { position: absolute; left: 50%; bottom: clamp(2rem, 8vh, 4.5rem); translate: -50% 0; width: min(88vw, 420px); text-align: center; transition: opacity .5s, transform .8s var(--ease) }
+@media (scripting: enabled) and (prefers-reduced-motion: no-preference) {
+  html:not(.is-ready) .loader { display: block }
+  html:not(.is-ready, .is-loading) .loader { animation: loader-fail-open 6s step-end forwards }
+}
+html.is-loading .loader:not([hidden]) { display: block }
+.loader-art { position: absolute; inset: 0 0 max(18%, 5.5rem); opacity: 0; transform: scale(.84); clip-path: circle(0 at 50% 46%) }
+.loader.art-ready .loader-art { opacity: 1; transform: scale(1); clip-path: circle(72% at 50% 46%); transition: opacity .62s var(--ease), transform .85s var(--ease), clip-path .85s var(--ease) }
+.loader-canvas { display: block; width: 100%; height: 100% }
+.loader-intro { position: absolute; left: 0; right: 0; top: calc(50% + 32px); text-align: center; color: var(--soft); font-size: .75rem }
+.loader-intro .loader-brand { margin: 0 0 .25rem; color: var(--ink) }
+.loader-stroke { position: absolute; top: 50%; left: 50%; width: 64px; height: 64px; translate: -50% -50%; animation: loader-spin 2.7s linear infinite; pointer-events: none }
+.loader-stroke path { fill: none; stroke: var(--mint); stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round }
+.loader-copy { position: absolute; left: 50%; bottom: clamp(2rem, 8vh, 4.5rem); translate: -50% 0; width: min(88vw, 420px); text-align: center; opacity: 0 }
+.loader.art-ready .loader-stroke { inset: 0; width: 100%; height: 100%; translate: none; animation: none }
+.loader.art-ready .loader-stroke path { stroke: url(#loader-gradient) }
+.loader-mint { stop-color: var(--mint) }
+.loader-amber { stop-color: var(--mint); transition: stop-color .85s }
+.loader.art-ready .loader-amber { stop-color: var(--amber) }
 .loader-brand { display: flex; align-items: center; justify-content: center; gap: .5rem; margin-bottom: 1.3rem; font-size: 1.15rem; font-weight: 750; letter-spacing: -.05em }
 .loader-line { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; color: var(--soft); font: .68rem/1.4 var(--mono); text-transform: uppercase; letter-spacing: .1em }
 .loader-word { color: var(--mint); text-align: left }
 .loader-word.swap { animation: word-in .5s var(--ease) }
 .loader-percent { flex: none; color: #7f9691; font-variant-numeric: tabular-nums }
-.loader-bar { height: 1px; margin-top: .7rem; background: rgb(165 234 210 / 14%); overflow: hidden }
-.loader-bar span { display: block; height: 100%; background: linear-gradient(90deg, var(--mint), var(--amber)); transform: scaleX(0); transform-origin: left; transition-property: transform; transition-timing-function: cubic-bezier(.1,.7,.2,1) }
+.loader-bar { height: 1px; margin-top: .7rem; background: rgb(165 234 210 / 14%) }
 .loader-sub { margin-top: .8rem; color: #6f8781; font: .56rem/1.5 var(--mono); text-transform: uppercase; letter-spacing: .12em }
-.loader.is-done { opacity: 0; transition: opacity .9s .15s }
-.loader.is-done .loader-canvas { transform: scale(1.35); opacity: 0 }
-.loader.is-done .loader-copy { opacity: 0; transform: translateY(.8rem) }
+.loader.is-done { opacity: 0; pointer-events: none; transition: opacity .9s .15s }
+.loader.is-done:not(.art-ready) { transition: opacity .26s }
+@keyframes loader-spin { to { transform: rotate(1turn) } }
+@keyframes loader-fail-open { to { visibility: hidden } }
 @keyframes word-in { from { opacity: 0; transform: translateY(.35em) } to { opacity: 1; transform: none } }
 
 /* ── Hero ───────────────────────────────────────────── */

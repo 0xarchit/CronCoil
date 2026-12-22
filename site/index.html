@@ -26,13 +26,25 @@
     <a class="skip" href="#main">Skip to content</a>
 
     <div class="loader" id="loader" role="status" aria-label="Loading CronCoil">
-      <canvas class="loader-canvas" id="loader-canvas" aria-hidden="true"></canvas>
+      <div class="loader-art" aria-hidden="true"><canvas class="loader-canvas" id="loader-canvas"></canvas></div>
+      <div class="loader-intro" aria-hidden="true">
+        <p class="loader-brand">CronCoil</p>
+        <p>Loading…</p>
+      </div>
       <div class="loader-copy" aria-hidden="true">
         <p class="loader-brand"><img src="./assets/croncoil-mark.svg" width="26" height="26" alt=""> CronCoil</p>
         <p class="loader-line"><span class="loader-word">Winding the scheduler</span><span class="loader-percent">000%</span></p>
-        <div class="loader-bar"><span></span></div>
+        <div class="loader-bar"></div>
         <p class="loader-sub">Durable Objects · SQLite · Cloudflare Workers</p>
       </div>
+      <svg class="loader-stroke" viewBox="0 0 64 64" aria-hidden="true">
+        <defs>
+          <linearGradient id="loader-gradient" gradientUnits="userSpaceOnUse">
+            <stop class="loader-mint"/><stop class="loader-amber" offset="1"/>
+          </linearGradient>
+        </defs>
+        <path d="M32 8C34.98 9.69 46.48 13.27 49.9 18.17C53.33 23.06 54.25 32.01 52.56 37.37C50.88 42.72 44.72 48.49 39.79 50.29C34.85 52.08 27.08 50.77 22.96 48.14C18.84 45.51 15.45 39.02 15.06 34.51C14.67 30 17.57 23.88 20.65 21.08C23.73 18.28 29.81 17.02 33.55 17.71C37.29 18.4 41.53 22.14 43.08 25.21C44.64 28.28 44.22 33.36 42.87 36.13C41.51 38.9 37.64 41.29 34.98 41.81C32.31 42.33 28.6 40.82 26.85 39.23C25.11 37.65 24.3 34.28 24.51 32.29C24.71 30.31 26.65 28.13 28.07 27.3C29.49 26.48 31.85 26.82 33.02 27.36C34.18 27.9 34.92 29.63 35.05 30.56C35.18 31.48 33.99 32.52 33.78 32.91"/>
+      </svg>
     </div>
 
     <header class="masthead">

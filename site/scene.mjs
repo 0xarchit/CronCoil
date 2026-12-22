@@ -238,22 +238,22 @@ export async function startCoil(canvas, host) {
 
 /**
  * A short-lived three.js vignette for the loading screen.
- * Returns a stop() function when the artwork starts, or null when WebGL is unavailable
- * so the caller can open the site without waiting.
+ * Signals readiness after the first render and releases resources when aborted.
  */
-export async function startLoaderArt(canvas) {
-  if (!canvas || reduced.matches) return null;
+export async function startLoaderArt(canvas, signal, onFirstFrame, onFailure) {
+  if (!canvas || reduced.matches || signal.aborted) return false;
   let THREE;
   try {
     THREE = await import(THREE_URL);
   } catch {
-    return null;
+    return false;
   }
+  if (reduced.matches || signal.aborted) return false;
   let renderer;
   try {
     renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, powerPreference: 'low-power' });
   } catch {
-    return null;
+    return false;
   }
   renderer.setClearAlpha(0);
 
@@ -261,26 +261,21 @@ export async function startLoaderArt(canvas) {
   const camera = new THREE.PerspectiveCamera(38, 1, 0.1, 60);
   camera.position.z = 12.5;
 
-  scene.add(new THREE.AmbientLight('#2c4a44', 1.2));
-  const key = new THREE.DirectionalLight('#a5ead2', 3);
+  scene.add(new THREE.AmbientLight('#a5ead2', 0.75));
+  const key = new THREE.DirectionalLight('#dcfff3', 2.8);
   key.position.set(4, 5, 7);
-  const rim = new THREE.DirectionalLight('#ffc17c', 2);
-  rim.position.set(-5, -2, 4);
+  const rim = new THREE.DirectionalLight('#ffc17c', 1.35);
+  rim.position.set(-5, -2, -4);
   scene.add(key, rim);
 
   const group = new THREE.Group();
-  const knotGeometry = new THREE.TorusKnotGeometry(1.7, 0.44, 128, 16, 2, 3);
+  const knotGeometry = new THREE.TorusKnotGeometry(1.7, 0.35, 192, 24, 2, 3);
   const knot = new THREE.Mesh(knotGeometry, new THREE.MeshStandardMaterial({
-    color: '#266b5d', roughness: 0.3, metalness: 0.55, transparent: true, opacity: 0.95,
+    color: '#358f76', roughness: 0.38, metalness: 0.18,
   }));
   group.add(knot);
-  const wire = new THREE.Mesh(knotGeometry, new THREE.MeshBasicMaterial({
-    color: '#8fe3c7', wireframe: true, transparent: true, opacity: 0.06,
-  }));
-  wire.scale.setScalar(1.012);
-  group.add(wire);
 
-  const ringCount = 72;
+  const ringCount = 96;
   const ringPositions = new Float32Array(ringCount * 3);
   for (let i = 0; i < ringCount; i++) {
     const angle = (i / ringCount) * Math.PI * 2;
@@ -291,59 +286,86 @@ export async function startLoaderArt(canvas) {
   const ringGeometry = new THREE.BufferGeometry();
   ringGeometry.setAttribute('position', new THREE.BufferAttribute(ringPositions, 3));
   const ring = new THREE.Points(ringGeometry, new THREE.PointsMaterial({
-    color: '#7fb9a7', size: 0.035, transparent: true, opacity: 0.5, depthWrite: false,
+    color: '#e2fff5', size: 0.045, transparent: true, opacity: 0.7, depthWrite: false,
     blending: THREE.AdditiveBlending, sizeAttenuation: true,
   }));
-  group.add(ring);
+  const dustCount = 144;
+  const dustPositions = new Float32Array(dustCount * 3);
+  for (let i = 0; i < dustCount; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const radius = 2.6 + Math.random() * 1.35;
+    dustPositions[i * 3] = Math.cos(angle) * radius;
+    dustPositions[i * 3 + 1] = Math.sin(angle) * radius;
+    dustPositions[i * 3 + 2] = (Math.random() - 0.5) * 2.2;
+  }
+  const dustGeometry = new THREE.BufferGeometry();
+  dustGeometry.setAttribute('position', new THREE.BufferAttribute(dustPositions, 3));
+  const dust = new THREE.Points(dustGeometry, new THREE.PointsMaterial({
+    color: '#edfff9', size: 0.034, transparent: true, opacity: 0.52, depthWrite: false,
+    blending: THREE.AdditiveBlending, sizeAttenuation: true,
+  }));
+  group.add(ring, dust);
 
   const orbiter = new THREE.Mesh(
     new THREE.SphereGeometry(0.06, 12, 12),
     new THREE.MeshBasicMaterial({ color: '#ffc17c', transparent: true, opacity: 0.9 }),
   );
   group.add(orbiter);
-  group.position.y = 0.6;
+  group.position.y = 0.25;
   scene.add(group);
 
-  let orbitScale = 1;
   function resize() {
-    const rect = canvas.getBoundingClientRect();
-    if (!rect.width || !rect.height) return;
+    const width = canvas.clientWidth;
+    const height = canvas.clientHeight;
+    if (!width || !height) return;
     // The loading vignette is transient; a lower pixel ratio keeps it cheap.
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.25));
-    renderer.setSize(rect.width, rect.height, false);
-    const aspect = rect.width / rect.height;
+    renderer.setSize(width, height, false);
+    const aspect = width / height;
     camera.aspect = aspect;
     camera.updateProjectionMatrix();
     // Fit the whole vignette inside the frame by both width and height.
     const visibleHeight = 2 * Math.tan((camera.fov * Math.PI) / 360) * camera.position.z;
     const visibleWidth = visibleHeight * aspect;
-    const artSize = 4.3;
-    group.scale.setScalar(Math.min(1, (visibleWidth * 0.6) / artSize, (visibleHeight * 0.55) / artSize));
-    orbitScale = Math.min(1, (visibleWidth * 0.9) / 7);
-    ring.scale.setScalar(orbitScale);
+    const artSize = 5.8;
+    group.scale.setScalar(Math.min(1, (visibleWidth * 0.72) / artSize, (visibleHeight * 0.68) / artSize));
   }
   const resizer = new ResizeObserver(resize);
   resizer.observe(canvas);
   resize();
 
   let raf = 0;
-  let running = true;
+  let running = !document.hidden;
+  let rendered = false;
   let elapsed = 0;
   const clock = new THREE.Clock();
+  const context = renderer.getContext();
 
   function paint() {
     if (!running) return;
     elapsed += Math.min(0.05, clock.getDelta());
-    group.rotation.y = elapsed * 0.3;
-    group.rotation.x = 0.45 + Math.sin(elapsed * 0.5) * 0.15;
+    group.rotation.y = -0.32 + elapsed * 0.3;
+    group.rotation.x = 0.62 + Math.sin(elapsed * 0.5) * 0.15;
     knot.rotation.z = elapsed * 0.12;
     ring.rotation.z = elapsed * 0.18;
-    orbiter.position.set(Math.cos(elapsed * 0.8) * 3.5 * orbitScale, Math.sin(elapsed * 0.8) * 3.5 * orbitScale, 0.5);
-    renderer.render(scene, camera);
+    dust.rotation.z = -elapsed * 0.08;
+    orbiter.position.set(Math.cos(elapsed * 0.8) * 3.5, Math.sin(elapsed * 0.8) * 3.5, 0.5);
+    try {
+      renderer.render(scene, camera);
+      if (context.isContextLost()) {
+        fail();
+        return;
+      }
+    } catch {
+      fail();
+      return;
+    }
+    if (!rendered && canvas.clientWidth && canvas.clientHeight) {
+      rendered = true;
+      onFirstFrame();
+    }
     raf = requestAnimationFrame(paint);
   }
-  clock.start();
-  raf = requestAnimationFrame(paint);
 
   const onVisibility = () => {
     if (document.hidden) {
@@ -355,15 +377,33 @@ export async function startLoaderArt(canvas) {
       raf = requestAnimationFrame(paint);
     }
   };
-  document.addEventListener('visibilitychange', onVisibility);
-
-  return () => {
+  function stop() {
     running = false;
     cancelAnimationFrame(raf);
     resizer.disconnect();
     document.removeEventListener('visibilitychange', onVisibility);
+    canvas.removeEventListener('webglcontextlost', fail);
+    signal.removeEventListener('abort', stop);
+    for (const object of [knot, ring, dust, orbiter]) {
+      object.geometry.dispose();
+      object.material.dispose();
+    }
     renderer.dispose();
-  };
+  }
+
+  function fail() {
+    stop();
+    onFailure();
+  }
+
+  document.addEventListener('visibilitychange', onVisibility);
+  canvas.addEventListener('webglcontextlost', fail);
+  signal.addEventListener('abort', stop, { once: true });
+  if (running) {
+    clock.start();
+    raf = requestAnimationFrame(paint);
+  }
+  return true;
 }
 
 /**
