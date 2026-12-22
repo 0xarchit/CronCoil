@@ -350,3 +350,42 @@ test('R18 · heartbeat alert runs survive a same-heartbeat same-millisecond key 
     assert.ok(run.scheduled >= rangeStart && run.scheduled <= rangeEnd + 5, 'the alert landed inside the seeded collision window');
   } finally { check.close(); }
 });
+
+test('P2 · pausing during maintenance keeps the suppressed failure until resume and window end', async t => {
+  const alerts = [];
+  const onFetch = async req => {
+    if (new URL(req.url).pathname === '/notify') { alerts.push(await req.json()); return new Response(null, { status: 204 }); }
+    return new Response(null, { status: 204 });
+  };
+  const mf = await runtime({ onFetch });
+  t.after(() => mf.dispose());
+  const api = await login(mf);
+  await configureAlerts(api);
+  const created = await api('heartbeats', 'POST', { name: 'Paused window', interval: 10, grace: 0 });
+  assert.equal(created.status, 201);
+  const id = created.result.monitor.id;
+  const monitor = async () => (await api('heartbeats/' + id)).result.monitor;
+  assert.equal((await api('maintenance', 'POST', {
+    name: 'Window', subjects: [id], starts: Date.now() - 1000, ends: Date.now() + 4000,
+  })).status, 201);
+  assert.equal((await ping(mf, created.result, '/fail')).status, 204);
+  assert.equal((await monitor()).pendingRecovery, true, 'the failure is suppressed by maintenance');
+  assert.equal((await api('heartbeats/' + id + '/pause', 'POST')).result.pendingRecovery, true);
+  // An unrelated alarm runs reevaluateMaintenance while the heartbeat is paused.
+  const other = (await api('jobs', 'POST', {
+    name: 'Unrelated', enabled: false,
+    schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 60 } },
+    request: { url: 'https://' + receiver + '/other' },
+  })).result;
+  assert.equal((await api('jobs/' + other.id + '/run', 'POST')).status, 202);
+  await eventually(async () => (await api('jobs/' + other.id)).result.last === 'success');
+  assert.equal((await monitor()).pendingRecovery, true, 'an unrelated alarm does not clear a paused monitor');
+  assert.equal((await api('monitoring')).result.openCount, 1, 'pause keeps the incident open');
+  // Resume never claims recovery; the window end delivers the suppressed failure exactly once.
+  assert.equal((await api('heartbeats/' + id + '/resume', 'POST')).result.state, 'waiting');
+  await eventually(() => alerts.length >= 1, 10000);
+  await new Promise(done => setTimeout(done, 300));
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0].message, /Paused window/);
+  assert.equal((await monitor()).pendingRecovery, undefined);
+});

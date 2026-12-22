@@ -507,7 +507,9 @@ export class Monitoring {
   /** When a failure alert is waiting for its maintenance window to end, wake at the earliest end. */
   maintenanceDue(now: number) {
     const pending = new Set<string>([
-      ...this.db.rows<{ id: string }>('SELECT id FROM heartbeats WHERE pending_failure_id IS NOT NULL'),
+      // A paused monitor keeps its pending failure but cannot act on it, so it must not keep
+      // re-arming the alarm (M8); resuming re-arms the reevaluation.
+      ...this.db.rows<{ id: string }>("SELECT id FROM heartbeats WHERE pending_failure_id IS NOT NULL AND state <> 'paused'"),
       ...this.db.rows<{ id: string }>('SELECT id FROM jobs WHERE pending_failure_id IS NOT NULL AND deleted = 0'),
     ].map(row => row.id));
     if (!pending.size) return Infinity;
@@ -536,13 +538,18 @@ export class Monitoring {
       .sort((a, b) => Number(a.ends !== null) - Number(b.ends !== null));
     let coveredHeartbeats = 0;
     for (const { row, ends } of heartbeatPlan) {
+      // Pause suspends monitoring without fabricating recovery: keep the suppressed failure and
+      // the open incident, and never let it consume the bounded batch.
+      if (row.state === 'paused') continue;
       if (ends !== null && coveredHeartbeats++ >= 20) continue;
       const pending = row.pending_failure_id;
       if (!pending) {
         clearHeartbeat(row.id);
         continue;
       }
-      if (row.state !== 'overdue') {
+      // Disabled and genuinely recovered monitors settle the pending alert. A resumed monitor is
+      // 'waiting' but its incident is still open, so it is not a recovery.
+      if (row.state === 'disabled' || row.state === 'healthy' || row.state === 'waiting' && !this.hasOpenIncident(row.id)) {
         clearHeartbeat(row.id);
         continue;
       }

@@ -159,6 +159,8 @@ const migrations: Migration[] = [
     if (db.rows<{ name: string }>('PRAGMA table_info(incidents)').some(item => item.name === 'reason')) return;
     db.write('ALTER TABLE incidents ADD COLUMN reason TEXT');
   },
+  // Partial index so the orphan-attempt check only touches unfinished rows (P1).
+  'CREATE INDEX IF NOT EXISTS attempts_unfinished ON attempts(run_id) WHERE finished IS NULL',
 ];
 export type JobRow = {
   id: string; name: string; config: string; method: string; origin: string; has_auth: number;
@@ -427,22 +429,24 @@ export class Store {
   cleanupDue(retention: number, scope: 'all' | 'logs' = 'all') {
     const cached = this.cleanupDeadlines.get(scope);
     if (cached?.retention === retention) return cached.deadline;
+    // Completed attempts: one indexed lookup on attempts_finished instead of aggregating every row.
+    const attempt = this.one<{ finished: number }>(`SELECT a.finished FROM attempts a
+      WHERE a.finished IS NOT NULL
+        AND EXISTS (SELECT 1 FROM runs r WHERE r.id = a.run_id AND r.finished IS NOT NULL)
+      ORDER BY a.finished LIMIT 1`)?.finished;
     // Orphan attempts (unfinished under a finished run) count at their earliest evidence timestamp so
-    // they cannot pin the deadline at Infinity before cleanup gets a chance to finalize them.
-    const attempt = this.one<{ finished: number }>(`SELECT MIN(at) AS finished FROM (
-      SELECT a.finished AS at FROM attempts a
-        WHERE a.finished IS NOT NULL AND EXISTS (SELECT 1 FROM runs r WHERE r.id = a.run_id AND r.finished IS NOT NULL)
-      UNION ALL
-      SELECT MIN(CASE WHEN r.finished < a.started THEN r.finished ELSE a.started END) AS at
-        FROM attempts a JOIN runs r ON r.id = a.run_id
-        WHERE a.finished IS NULL AND r.finished IS NOT NULL
-    )`)?.finished;
+    // they cannot pin the deadline at Infinity. The partial index touches only unfinished rows and
+    // the run is joined by primary key.
+    const unfinished = this.one<{ at: number | null }>(`SELECT MIN(CASE WHEN r.finished < a.started
+        THEN r.finished ELSE a.started END) AS at
+      FROM attempts a INDEXED BY attempts_unfinished JOIN runs r ON r.id = a.run_id
+      WHERE a.finished IS NULL AND r.finished IS NOT NULL`)?.at;
     const delivery = this.one<{ at: number | null }>('SELECT MIN(finished) AS at FROM deliveries')?.at;
     const monitorHistory = scope === 'all' ? this.one<{ at: number | null }>(`SELECT MIN(at) AS at FROM (
       SELECT MIN(resolved) AS at FROM incidents UNION ALL SELECT MIN(ends) FROM maintenance
       UNION ALL SELECT MIN(at) FROM monitor_transitions
     )`)?.at : null;
-    const child = Math.min(attempt ?? Infinity, delivery ?? Infinity);
+    const child = Math.min(attempt ?? Infinity, unfinished ?? Infinity, delivery ?? Infinity);
     // A childless run can only move the deadline earlier than the first expiring attempt or delivery.
     const childless = this.one<{ finished: number }>(`SELECT r.finished FROM runs r
       WHERE r.finished IS NOT NULL AND r.finished < ?

@@ -5,7 +5,7 @@ import { decrypt, encrypt, hash, randomToken, validToken, verifyEncryptionKey } 
 import { nextSchedule, scheduleInfo } from './engine';
 import type { Env } from './env';
 import { executeHttp, notify } from './http';
-import { MAX_ALLOWLIST_HOSTS, MAX_HEARTBEATS, MAX_NOTIFICATIONS, MAX_STATUS_PAGES } from './limits';
+import { BACKUP_LIMIT, MAX_ALLOWLIST_HOSTS, MAX_HEARTBEATS, MAX_NOTIFICATIONS, MAX_STATUS_PAGES } from './limits';
 import { Monitoring, objectId } from './monitoring';
 import { publicSlug, StatusPages } from './status-pages';
 import { boundedBody, destination } from './outbound';
@@ -27,6 +27,7 @@ type BackupHeartbeat = { id: string; name: string; interval: number; grace: numb
   pending_failure_id: string | null; last_start: number | null };
 type BackupPage = { id: string; slug: string; revision: number; updated: number; config: string };
 type BackupIncident = { id: string; page_id: string; started: number; resolved: number | null; config: string };
+type BackupArchive = BackupIncident & { archived_at: number };
 type BackupMaintenance = { id: string; name: string; subjects: string; starts: number; ends: number };
 
 function backupInteger(value: unknown, fallback = 0): number {
@@ -52,6 +53,19 @@ function methodNotAllowed(allow: string): never { throw new MethodError(allow); 
 function empty(status = 200, headers?: Record<string, string>) {
   const type = Response.json(null).headers.get('content-type') ?? 'application/json';
   return new Response(null, { status, headers: { 'content-type': type, 'cache-control': 'no-store', ...headers } });
+}
+/** UTF-8 byte length without allocating a second copy of a large serialized backup. */
+function utf8Size(text: string) {
+  let size = 0;
+  for (let index = 0; index < text.length; index++) {
+    const code = text.charCodeAt(index);
+    if (code < 0x80) size += 1;
+    else if (code < 0x800) size += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && index + 1 < text.length &&
+      text.charCodeAt(index + 1) >= 0xdc00 && text.charCodeAt(index + 1) <= 0xdfff) { size += 4; index++; }
+    else size += 3;
+  }
+  return size;
 }
 async function body(req: Request, limit = 128 * 1024) {
   if (req.headers.get('content-type')?.split(';', 1)[0] !== 'application/json') invalid('Send an application/json request');
@@ -646,6 +660,8 @@ export class Scheduler extends DurableObject<Env> {
       statusPages: this.db.rows<BackupPage>('SELECT id, slug, revision, updated, config FROM status_pages ORDER BY slug'),
       statusIncidents: this.db.rows<BackupIncident>(
         'SELECT id, page_id, started, resolved, config FROM status_incidents ORDER BY started, id'),
+      statusArchivedIncidents: this.db.rows<BackupArchive>(
+        'SELECT id, page_id, started, resolved, archived_at, config FROM status_incident_archive ORDER BY started, id'),
       maintenance: this.db.rows<BackupMaintenance>('SELECT id, name, subjects, starts, ends FROM maintenance ORDER BY starts, id'),
     };
   }
@@ -745,8 +761,16 @@ export class Scheduler extends DurableObject<Env> {
       resolved: backupOptional(entry.resolved),
       config: string(entry.config, 'Status incident configuration', 65536, 1),
     }));
+    const statusArchivedIncidents = this.backupRows(input.statusArchivedIncidents, 'archived status incidents', 10000, entry => ({
+      id: string(entry.id, 'Archived status incident ID', 64, 1),
+      page_id: string(entry.page_id, 'Archived status incident page', 64, 1),
+      started: backupInteger(entry.started, now),
+      resolved: backupOptional(entry.resolved),
+      archived_at: backupInteger(entry.archived_at, now),
+      config: string(entry.config, 'Archived status incident configuration', 65536, 1),
+    }));
     const pageIds = new Set(statusPages.map(page => page.id));
-    for (const incident of statusIncidents) {
+    for (const incident of [...statusIncidents, ...statusArchivedIncidents]) {
       if (!pageIds.has(incident.page_id)) invalid('Backup incident references a missing status page');
     }
     const maintenance = this.backupRows(input.maintenance, 'maintenance windows', 5000, entry => ({
@@ -829,6 +853,10 @@ export class Scheduler extends DurableObject<Env> {
         this.db.write('INSERT INTO status_incidents (id, page_id, started, resolved, config) VALUES (?, ?, ?, ?, ?)',
           item.id, item.page_id, item.started, item.resolved, item.config);
       }
+      for (const item of statusArchivedIncidents) {
+        this.db.write('INSERT INTO status_incident_archive (id, page_id, started, resolved, archived_at, config) VALUES (?, ?, ?, ?, ?, ?)',
+          item.id, item.page_id, item.started, item.resolved, item.archived_at, item.config);
+      }
       for (const item of maintenance) {
         this.db.write('INSERT INTO maintenance (id, name, subjects, starts, ends) VALUES (?, ?, ?, ?, ?)',
           item.id, item.name, item.subjects, item.starts, item.ends);
@@ -844,6 +872,7 @@ export class Scheduler extends DurableObject<Env> {
         importedNotifications: notifications.length,
         importedStatusPages: statusPages.length,
         importedStatusIncidents: statusIncidents.length,
+        importedStatusArchivedIncidents: statusArchivedIncidents.length,
         importedMaintenance: maintenance.length,
         settingsRestored: settings !== undefined,
         notificationDefaultsRestored: notificationDefaults !== undefined,
@@ -972,12 +1001,18 @@ export class Scheduler extends DurableObject<Env> {
       // The default stays the backward-compatible template; backup is the explicit opt-in.
       const mode = url.searchParams.get('mode') ?? 'template';
       if (mode !== 'template' && mode !== 'backup') invalid('Choose template or backup export mode');
-      return json(mode === 'backup' ? this.backupExport(now) : this.templateExport(now));
+      if (mode === 'template') return json(this.templateExport(now));
+      // Refuse at export time what import would reject, so a produced backup is always restorable.
+      const text = JSON.stringify(this.backupExport(now));
+      if (utf8Size(text) > BACKUP_LIMIT) {
+        throw new ApiError(413, 'size_limit', `Backup exceeds the ${BACKUP_LIMIT / (1024 * 1024)} MiB restore limit`);
+      }
+      return new Response(text, { headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } });
     }
     if (resource === 'import' && !id) {
       if (method !== 'POST') methodNotAllowed('POST');
-      // A full encrypted backup (jobs, heartbeats, pages, incidents) can exceed the template size.
-      const input = await body(req, 8 * 1024 * 1024);
+      // One shared bound with export: a full encrypted backup is much larger than a template.
+      const input = await body(req, BACKUP_LIMIT);
       if (input.format === 'croncoil-backup') {
         const { result, slugs } = await this.backupImport(input, now);
         // Edge caches are purged by the entrypoint from this header when a page was restored.

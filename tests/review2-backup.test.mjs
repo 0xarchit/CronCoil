@@ -2,8 +2,10 @@
 // the default template stays backward compatible and sanitized, and the encrypted backup is a
 // full-fidelity disaster-recovery restore that refuses merges and wrong keys.
 import assert from 'node:assert/strict';
+import { mkdtemp } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { before, test } from 'node:test';
-import { bundleWorker, eventually, owner, putSettings, receiver, runtime, sessionClient } from './runtime.mjs';
+import { bundleWorker, eventually, openDatabase, owner, putSettings, receiver, runtime, sessionClient } from './runtime.mjs';
 
 before(bundleWorker);
 const origin = 'https://croncoil.example.com';
@@ -298,4 +300,79 @@ test('restoring into a non-empty workspace is refused with counts and changes no
   const jobs = (await restore('jobs')).result;
   assert.equal(jobs.length, 1, 'the existing workspace is untouched');
   assert.equal(jobs[0].id, existing.id);
+});
+
+test('a near-capacity backup exports and restores through one shared bound', async t => {
+  let source = await runtime();
+  t.after(async () => { await source?.dispose(); });
+  const api = await login(source);
+  await preferences(api, { allowlist: [receiver] });
+  const headers = Array.from({ length: 24 }, (_, index) => ['x-fixture-' + index, 'h'.repeat(1200)]);
+  const query = Array.from({ length: 24 }, (_, index) => ['q' + index, 'q'.repeat(1200)]);
+  const request = { url: 'https://' + receiver + '/capacity', method: 'POST', headers,
+    query, body: { type: 'text', value: 'b'.repeat(24_000) } };
+  for (let index = 0; index < 100; index++) {
+    const created = await api('jobs', 'POST', { name: 'Capacity ' + index, enabled: false, schedule, request });
+    assert.equal(created.status, 201, JSON.stringify(created.result));
+  }
+  const exported = await api('export?mode=backup');
+  assert.equal(exported.status, 200);
+  assert.ok(JSON.stringify(exported.result).length > 8 * 1024 * 1024, 'the backup exceeds the old 8 MiB import bound');
+  await source.dispose();
+  source = undefined;
+
+  const target = await runtime();
+  t.after(() => target.dispose());
+  const restore = await login(target);
+  const imported = await restore('import', 'POST', exported.result);
+  assert.equal(imported.status, 200, JSON.stringify(imported.result));
+  assert.equal(imported.result.importedJobs, 100);
+  assert.equal((await restore('jobs')).result.length, 100, 'every near-capacity job is restored');
+});
+
+test('archived status incidents are part of the backup and survive a restore', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'review2-archive-backup-'));
+  let source = await runtime({ persist });
+  t.after(async () => { await source?.dispose(); });
+  const api = await login(source);
+  const page = (await api('status-pages', 'POST', { title: 'Archive page', slug: 'archive-page', published: true })).result;
+  const created = await api('status-pages/' + page.id + '/incidents', 'POST', {
+    title: 'Archived outage', description: 'Long resolved', severity: 'major',
+    startedAt: Date.now() - 10_000, message: 'Investigating',
+  });
+  assert.equal(created.status, 201);
+  const incident = created.result.incidents.find(item => item.title === 'Archived outage');
+  assert.ok(incident);
+  const resolved = await api('status-pages/' + page.id + '/incidents', 'PUT', { ...incident, state: 'resolved', message: 'Recovered' });
+  assert.equal(resolved.status, 200);
+  await source.dispose();
+  source = undefined;
+
+  const db = await openDatabase(persist);
+  try {
+    db.prepare(`INSERT INTO status_incident_archive (id, page_id, started, resolved, archived_at, config)
+      SELECT id, page_id, started, resolved, ?, config FROM status_incidents WHERE id = ?`).run(Date.now(), incident.id);
+    db.prepare('DELETE FROM status_incidents WHERE id = ?').run(incident.id);
+  } finally { db.close(); }
+
+  source = await runtime({ persist });
+  const sourceApi = await login(source);
+  const before = await sourceApi('status-pages/' + page.id + '/incidents?archived=1');
+  assert.equal(before.status, 200);
+  assert.equal(before.result.rows.length, 1, 'the archived incident is visible before the backup');
+  const backup = (await sourceApi('export?mode=backup')).result;
+  assert.equal(backup.statusArchivedIncidents.length, 1);
+  await source.dispose();
+  source = undefined;
+
+  const target = await runtime();
+  t.after(() => target.dispose());
+  const restore = await login(target);
+  const imported = await restore('import', 'POST', backup);
+  assert.equal(imported.status, 200, JSON.stringify(imported.result));
+  assert.equal(imported.result.importedStatusArchivedIncidents, 1);
+  const after = await restore('status-pages/' + page.id + '/incidents?archived=1');
+  assert.equal(after.status, 200);
+  assert.equal(after.result.rows.length, 1, 'the archived incident survives the restore');
+  assert.equal(after.result.rows[0].id, incident.id);
 });

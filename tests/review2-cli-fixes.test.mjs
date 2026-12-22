@@ -76,10 +76,10 @@ test('L19: deploy recovery never claims the selected release is verified when an
   assert.match(mismatch.join('\n'), /update.*0\.3\.0|0\.3\.0.*update/i);
 });
 
-// L20: re-promotion changes only the deployment id; ownership is reconciled from uuid + version.
-test('L20: pending verification reconciles a re-promoted deployment instead of requiring the old id', async () => {
+// L20/P1: a newer deployment of the same version is reported, never adopted.
+test('L20: a re-promoted deployment is reported instead of adopted into the journal', async () => {
   const records = [];
-  let active = { deploymentId: 'new-deployment', versionId: 'candidate', uuid };
+  const active = { deploymentId: 'new-deployment', versionId: 'candidate', uuid };
   const api = {
     workers: async () => [worker],
     active: async () => active,
@@ -92,10 +92,15 @@ test('L20: pending verification reconciles a re-promoted deployment instead of r
     candidateRelease: '0.3.0', previous: 'baseline', promoted: 'old-deployment',
     rollbackCompatible: true, pendingVerification: true,
   };
-  await verifyPending({ api, account: { id: account }, io, journal, worker, baseline: { release: '0.3.0' }, saved });
-  assert.equal(records[0].promoted, 'new-deployment');
-  assert.ok(records[0].reconciledAt);
-  assert.ok(records.at(-1).verifiedAt);
+  await assert.rejects(
+    verifyPending({ api, account: { id: account }, io, journal, worker, baseline: { release: '0.3.0' }, saved }),
+    error => error.code === 'concurrent_deployment' && /did not adopt/.test(error.message),
+  );
+  assert.equal(records.length, 1);
+  assert.equal(records[0].promoted, 'old-deployment');
+  assert.equal(records[0].pendingVerification, undefined);
+  assert.equal(records[0].superseded, 'new-deployment');
+  assert.equal(records[0].verifiedAt, undefined);
 });
 
 test('L20: a version match with a foreign install id is never treated as ownership', async () => {
@@ -113,30 +118,47 @@ test('L20: a version match with a foreign install id is never treated as ownersh
   }), /Active deployment changed/);
 });
 
-test('L20: rollback after a re-promotion targets the reconciled active deployment', async () => {
-  const records = [];
+test('L20: a failed live probe never rolls back a re-promoted deployment it did not create', async () => {
   const promotions = [];
-  let active = { deploymentId: 'new-deployment', versionId: 'candidate', uuid };
+  const active = { deploymentId: 'new-deployment', versionId: 'candidate', uuid };
   const api = {
     workers: async () => [worker],
     active: async () => active,
     dashboard: async () => 'https://croncoil.example.workers.dev',
     promote: async (id, name, versionId) => {
       promotions.push(versionId);
-      active = { deploymentId: 'rollback-deployment', versionId, uuid };
       return { id: 'rollback-deployment' };
     },
   };
-  const journal = { saveRecord: async record => records.push(record) };
+  const journal = { saveRecord: async () => {} };
   const io = { print: () => {}, stage: async (label, operation) => operation(), probe: async () => 'failed', wait: async () => {} };
   await assert.rejects(verifyPending({
     api, account: { id: account }, io, journal, worker, baseline: { release: '0.3.0' },
     saved: { uuid, tag: 'tag-a', url: 'https://croncoil.example.workers.dev', candidate: 'candidate',
       candidateRelease: '0.3.0', previous: 'baseline', previousRelease: '0.2.0',
       promoted: 'old-deployment', rollbackCompatible: true, pendingVerification: true },
-  }), /Restored 0\.2\.0/);
-  assert.deepEqual(promotions, ['baseline']);
-  assert.ok(records.at(-1).rolledBackAt);
+  }), error => error.code === 'concurrent_deployment');
+  assert.deepEqual(promotions, []);
+});
+
+test('L20: a promotion reconciled from a lost reply is never auto-rolled-back', async () => {
+  const promotions = [];
+  const active = { deploymentId: 'reconciled-deployment', versionId: 'candidate', uuid };
+  const api = {
+    workers: async () => [worker],
+    active: async () => active,
+    dashboard: async () => 'https://croncoil.example.workers.dev',
+    promote: async (id, name, versionId) => { promotions.push(versionId); return { id: 'rollback' }; },
+  };
+  const journal = { saveRecord: async () => {} };
+  const io = { print: () => {}, stage: async (label, operation) => operation(), probe: async () => 'failed', wait: async () => {} };
+  await assert.rejects(verifyPending({
+    api, account: { id: account }, io, journal, worker, baseline: { release: '0.3.0' },
+    saved: { uuid, tag: 'tag-a', url: 'https://croncoil.example.workers.dev', candidate: 'candidate',
+      candidateRelease: '0.3.0', previous: 'baseline', previousRelease: '0.2.0', promoted: 'reconciled-deployment',
+      promotionUnconfirmed: true, rollbackCompatible: true, pendingVerification: true },
+  }), error => error.code === 'concurrent_deployment' && /never confirmed/.test(error.message));
+  assert.deepEqual(promotions, []);
 });
 
 // L21: non-finite or non-positive wait settings must fail before polling.
@@ -241,7 +263,8 @@ test('N5: switchVersion succeeds and still reconciles a lost promotion reply', a
       return { id: 'promoted-deployment' };
     },
   };
-  assert.equal(await switchVersion(api, account, worker, 'candidate', 'baseline-deployment'), 'promoted-deployment');
+  assert.deepEqual(await switchVersion(api, account, worker, 'candidate', 'baseline-deployment'),
+    { deploymentId: 'promoted-deployment', confirmed: true });
 
   active = { deploymentId: 'baseline-deployment', versionId: 'baseline', uuid };
   const lost = {
@@ -252,5 +275,7 @@ test('N5: switchVersion succeeds and still reconciles a lost promotion reply', a
       throw new Error('response lost');
     },
   };
-  assert.equal(await switchVersion(lost, account, worker, 'candidate', 'baseline-deployment'), 'promoted-deployment');
+  // The lost reply is reconciled for progress but is explicitly unconfirmed.
+  assert.deepEqual(await switchVersion(lost, account, worker, 'candidate', 'baseline-deployment'),
+    { deploymentId: 'promoted-deployment', confirmed: false });
 });

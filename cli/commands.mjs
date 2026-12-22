@@ -182,7 +182,9 @@ export async function switchVersion(api, account, worker, versionId, expectedDep
       ' is active now. Another deployment may have superseded this switch; inspect Cloudflare Deployments.',
       { requested: versionId, promoted: promotedId, active: state.deploymentId });
   }
-  return state.deploymentId;
+  // A lost reply can only be reconciled from state; that does not prove the active
+  // deployment is the one this process created, so callers must not auto-rollback it.
+  return { deploymentId: state.deploymentId, confirmed: Boolean(promotedId) };
 }
 
 function requireKnownIdentity(record, worker, active) {
@@ -328,13 +330,19 @@ export async function verifyPending({ api, account, io, journal, worker, baselin
     () => probe(io, url, expectedRelease, { headers, checkScheduler }), result => result === 'ready');
   const active = await current(api, account.id, worker.id, worker.tag);
   const ownsActive = active?.versionId === candidate && active.uuid === saved.uuid;
-  if (ownsActive && active.deploymentId !== saved.promoted) {
-    // Re-promoting the same candidate only changes the deployment id. Reconcile
-    // the journal from the owned active deployment instead of requiring the old id.
-    saved = { ...saved, promoted: active.deploymentId, reconciledAt: Date.now() };
-    await journal.saveRecord(saved);
+  // The recorded deployment id is the only proof that this process created the
+  // active deployment. A newer deployment of the same version is never adopted.
+  const ownsRecordedDeployment = ownsActive && !!saved.promoted && active.deploymentId === saved.promoted;
+  if (ownsActive && !ownsRecordedDeployment) {
+    await journal.saveRecord({ ...saved, pendingVerification: undefined,
+      superseded: active.deploymentId, supersededAt: Date.now(),
+      conflict: { expected: saved.promoted ?? null, active: active.deploymentId, at: Date.now() } });
+    throw new DeploymentConflictError('Another deployment (' + active.deploymentId + ') of ' + candidate +
+      ' is active, not the recorded ' + (saved.promoted ?? 'unknown') + '. The CLI did not adopt it and will not roll it back. ' +
+      'Inspect Cloudflare Deployments; if the newer deployment is intended, run update again.',
+      { requested: candidate, expected: saved.promoted ?? null, active: active.deploymentId });
   }
-  if (live === 'ready' && ownsActive) {
+  if (live === 'ready' && ownsRecordedDeployment) {
     await journal.saveRecord({ uuid: saved.uuid, tag: saved.tag, url, previous: saved.previous,
       candidate, promoted: saved.promoted, verifiedAt: Date.now() });
     io.print('Verified ' + expectedRelease + ': ' + url);
@@ -344,10 +352,16 @@ export async function verifyPending({ api, account, io, journal, worker, baselin
     throw new Error('Pending update could not be confirmed because the active deployment changed. Inspect Cloudflare Deployments.');
   }
   if (live === 'failed' || live === 'incompatible') {
-    if (ownsActive && saved.rollbackCompatible && saved.previous) {
-      const rollback = await switchVersion(api, account.id, worker, saved.previous, active.deploymentId);
+    if (ownsRecordedDeployment && saved.promotionUnconfirmed === true) {
+      throw new DeploymentConflictError('Candidate ' + candidate + ' is active but its promotion was never ' +
+        'confirmed, so automatic rollback was refused. Inspect Cloudflare Deployments and roll back manually if needed. ' +
+        'Previous version: ' + (saved.previous ?? 'unknown') + '.',
+        { requested: candidate, expected: saved.promoted ?? null, active: active.deploymentId });
+    }
+    if (ownsRecordedDeployment && saved.rollbackCompatible && saved.previous) {
+      const rollback = await switchVersion(api, account.id, worker, saved.previous, saved.promoted);
       const restored = await current(api, account.id, worker.id, worker.tag);
-      if (restored?.versionId === saved.previous && restored.deploymentId === rollback) {
+      if (rollback.confirmed && restored?.versionId === saved.previous && restored.deploymentId === rollback.deploymentId) {
         await journal.saveRecord({ uuid: saved.uuid, tag: saved.tag, url, previous: saved.previous, candidate, rolledBackAt: Date.now() });
         throw new Error('Live update could not be verified: ' +
           (live === 'incompatible' ? 'the candidate is incompatible' : 'candidate health check failed') +
@@ -356,7 +370,7 @@ export async function verifyPending({ api, account, io, journal, worker, baselin
       throw new Error('Rollback could not be verified. Inspect Cloudflare Deployments. Previous version: ' + saved.previous);
     }
     throw new Error('Pending live update could not be rolled back safely (' +
-      (ownsActive ? 'rollback compatibility is not confirmed' : 'candidate deployment ownership is not confirmed') +
+      (ownsRecordedDeployment ? 'rollback compatibility is not confirmed' : 'candidate deployment ownership is not confirmed') +
       '). Inspect Cloudflare Deployments. Previous version: ' + (saved.previous ?? 'unknown'));
   }
   if (live === 'unavailable') {
@@ -505,9 +519,12 @@ async function update(options, ctx) {
     };
     await journal.saveRecord(pendingRecord);
     let promoted;
+    let promotionConfirmed = false;
     try {
-      promoted = await io.stage('Candidate checks passed. Switching production traffic.',
+      const promotion = await io.stage('Candidate checks passed. Switching production traffic.',
         () => switchVersion(api, account.id, worker, candidate, baseline.deploymentId));
+      promoted = promotion.deploymentId;
+      promotionConfirmed = promotion.confirmed;
     } catch (error) {
       if (error?.code === 'concurrent_deployment') {
         await journal.saveRecord({ ...pendingRecord, conflict: {
@@ -516,7 +533,8 @@ async function update(options, ctx) {
       }
       throw error;
     }
-    await journal.saveRecord({ ...pendingRecord, promoted });
+    await journal.saveRecord({ ...pendingRecord, promoted,
+      ...(promotionConfirmed ? {} : { promotionUnconfirmed: true }) });
     const live = await io.stage(release.schedulerHealth ? 'Checking the live dashboard and scheduler.' : 'Checking the live dashboard.',
       () => probe(io, url, release.version, { headers, checkScheduler: release.schedulerHealth }), result => result === 'ready');
     const active = await current(api, account.id, worker.id, worker.tag);
@@ -527,10 +545,17 @@ async function update(options, ctx) {
       return;
     }
     if ((live === 'failed' || live === 'incompatible') && active?.versionId === candidate &&
+        active.uuid === baseline.uuid && active.deploymentId === promoted && !promotionConfirmed) {
+      throw new DeploymentConflictError('Live update failed but the promotion reply was lost, so ownership of ' +
+        promoted + ' is unconfirmed and automatic rollback was refused. Inspect Cloudflare Deployments. ' +
+        'Previous version: ' + baseline.versionId + '.',
+        { requested: candidate, expected: promoted, active: active.deploymentId });
+    }
+    if ((live === 'failed' || live === 'incompatible') && active?.versionId === candidate &&
         active.uuid === baseline.uuid && active.deploymentId === promoted && release.rollbackCompatible) {
-      const rollback = await switchVersion(api, account.id, worker, baseline.versionId, active.deploymentId);
+      const rollback = await switchVersion(api, account.id, worker, baseline.versionId, promoted);
       const restored = await current(api, account.id, worker.id, worker.tag);
-      if (restored?.versionId === baseline.versionId && restored.deploymentId === rollback) {
+      if (rollback.confirmed && restored?.versionId === baseline.versionId && restored.deploymentId === rollback.deploymentId) {
         await journal.saveRecord({ uuid: baseline.uuid, tag: worker.tag, url, previous: baseline.versionId, candidate, rolledBackAt: Date.now() });
         throw new Error('Live update could not be verified: ' +
           (live === 'incompatible' ? 'the candidate is incompatible' : 'candidate health check failed') +

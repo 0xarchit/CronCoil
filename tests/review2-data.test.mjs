@@ -54,6 +54,18 @@ test('M2/M3 · cron cadence is nominal, timezone-independent and bounded', () =>
   assert.equal(meetsMinimumInterval(cron('not a cron'), 5), false);
 });
 
+test('M2 · boundary pairs are found beyond a fixed occurrence prefix', () => {
+  // Dense time lists plus DOM/DOW OR: the first 200 occurrences end before a 23:59 -> 00:00 pair.
+  const dense = '0,15,30,45,59 0,6,12,18,23 31 * 1';
+  assert.equal(cronCadence(dense), 1);
+  assert.equal(meetsMinimumInterval(cron(dense), 5), false, 'a one-minute calendar gap fails a five-minute minimum');
+  // Leap-day OR weekday branch at a February boundary.
+  const leap = '0,15,30,45,59 0,6,12,18,23 29 2 1';
+  assert.equal(cronCadence(leap), 1);
+  // Ordinary weekly spacing is unchanged.
+  assert.equal(cronCadence('0 0 * * 1'), 7 * 1440);
+});
+
 test('M3 · the expression cadence cache stays bounded and still returns correct values', () => {
   for (let index = 0; index <= CADENCE_CACHE_LIMIT; index++) cronCadence(`${index % 24} ${Math.floor(index / 24)} * * *`);
   assert.ok(cadenceCacheSize() <= CADENCE_CACHE_LIMIT, `cache size ${cadenceCacheSize()}`);
@@ -339,6 +351,20 @@ test('R14/L17 · cleanup removes dependent rows before runs and jobs', async t =
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM jobs WHERE id = 'job-deleted'").get().n, 0);
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM login_failures WHERE client = 'client'").get().n, 0,
       'old failed-login rows are pruned');
+
+    // Query-shape regression for cleanupDue (P1); exact row counts are environment-dependent.
+    const index = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'attempts_unfinished'").get();
+    assert.match(index.sql, /WHERE finished IS NULL/);
+    const plan = sql => db.prepare('EXPLAIN QUERY PLAN ' + sql).all().map(row => row.detail).join(' | ');
+    const completed = plan(`SELECT a.finished FROM attempts a WHERE a.finished IS NOT NULL
+      AND EXISTS (SELECT 1 FROM runs r WHERE r.id = a.run_id AND r.finished IS NOT NULL)
+      ORDER BY a.finished LIMIT 1`);
+    assert.match(completed, /attempts_finished/);
+    const unfinished = plan(`SELECT MIN(CASE WHEN r.finished < a.started THEN r.finished ELSE a.started END) AS at
+      FROM attempts a INDEXED BY attempts_unfinished JOIN runs r ON r.id = a.run_id
+      WHERE a.finished IS NULL AND r.finished IS NOT NULL`);
+    assert.match(unfinished, /attempts_unfinished/);
+    assert.match(unfinished, /SEARCH r/);
   });
 });
 

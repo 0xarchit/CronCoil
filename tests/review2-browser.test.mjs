@@ -41,13 +41,14 @@ test('the editor draft restores the interval unit instead of turning hours into 
     await page.getByRole('link', { name: 'New job', exact: true }).click();
     await page.getByLabel('Name', { exact: true }).fill('Draft interval');
     await page.getByLabel('Request URL').fill('https://' + receiver + '/draft');
-    await page.getByLabel('Interval').fill('2');
+    const interval = page.getByRole('spinbutton', { name: 'Interval', exact: true });
+    await interval.fill('2');
     await page.getByLabel('Unit').selectOption('60');
     await page.waitForFunction(() => Object.keys(sessionStorage).some(key => key.startsWith('croncoil-draft:job-editor:')));
 
     await page.reload();
     await page.getByText('Restored unsaved changes from this tab.').waitFor();
-    assert.equal(await page.getByLabel('Interval').inputValue(), '2');
+    assert.equal(await interval.inputValue(), '2');
     assert.equal(await page.getByLabel('Unit').inputValue(), '60');
   });
 
@@ -78,7 +79,7 @@ test('a test result clears on request edits and a collapsed required field is re
     await page.getByLabel('Authentication type').selectOption('bearer');
     await page.getByText('Authentication', { exact: true }).click();
     await page.getByRole('button', { name: 'Save job' }).click();
-    const token = page.getByLabel('Bearer token');
+    const token = page.getByRole('textbox', { name: 'Bearer token', exact: true });
     await eventually(() => token.evaluate(input => input === document.activeElement));
     assert.equal(await token.evaluate(input => input.closest('details')?.open), true);
   });
@@ -91,7 +92,8 @@ test('on mobile the clipped header select-all leaves the tab order and the toolb
     t.after(() => mf.dispose());
     const api = sessionClient(mf);
     await api('login', 'POST', { token: owner });
-    await fixture(api, 'Mobile selection');
+    await api('settings', 'PUT', { ...(await api('settings')).result, allowlist: [receiver] });
+    assert.equal((await fixture(api, 'Mobile selection')).status, 201);
     const browser = await chromium.launch({ executablePath, headless: true });
     t.after(() => browser.close());
     const origin = (await mf.ready).origin;
@@ -136,7 +138,8 @@ test('a log job name opens the retained history of a deleted job',
     t.after(() => mf.dispose());
     const api = sessionClient(mf);
     await api('login', 'POST', { token: owner });
-    await api('settings', 'PUT', { ...(await api('settings')).result, allowlist: [receiver] });
+    // Save Write Mode drops successful attempt rows, but the Logs page needs one for the deleted-job link.
+    await api('settings', 'PUT', { ...(await api('settings')).result, allowlist: [receiver], saveWriteMode: false });
     const created = await fixture(api, 'Deleted log source');
     const id = created.result.id;
     assert.equal((await api('jobs/' + id + '/run', 'POST')).status, 202);

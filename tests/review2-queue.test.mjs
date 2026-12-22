@@ -285,3 +285,59 @@ test('R11 · an interrupted run never counts as a success and preserves the prio
   await eventually(async () => (await open()) === 0, 5000);
   await eventually(() => recoveries() === 2, 5000);
 });
+
+test('P2 · a malformed job config cannot block an unrelated settings save or the alarm', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'review2-quarantine-'));
+  let mf = await runtime({ persist });
+  t.after(() => mf?.dispose());
+  let api = await login(mf);
+  await preferences(api, { allowlist: [receiver] });
+  const created = await api('jobs', 'POST', {
+    name: 'Quarantined', enabled: false,
+    schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 60 } },
+    request: { url: 'https://' + receiver + '/quarantined' },
+  });
+  assert.equal(created.status, 201);
+  await mf.dispose();
+  mf = undefined;
+
+  const runId = crypto.randomUUID();
+  const now = Date.now();
+  const db = await openDatabase(persist);
+  try {
+    const job = db.prepare('SELECT execution_revision FROM jobs WHERE id = ?').get(created.result.id);
+    db.prepare('UPDATE jobs SET config = ? WHERE id = ?').run('{"schedule":', created.result.id);
+    db.prepare(`INSERT INTO runs (id, job_id, job_name, revision, source, scheduled, state)
+      VALUES (?, ?, ?, ?, 'scheduled', ?, 'queued')`)
+      .run(runId, created.result.id, created.result.name, job.execution_revision, now - 5000);
+    // Not yet due: the save below still evaluates the schedule-end subquery while re-arming.
+    db.prepare('INSERT INTO pending (run_id, due, attempt) VALUES (?, ?, 1)').run(runId, now + 60_000);
+  } finally { db.close(); }
+
+  mf = await runtime({ persist });
+  api = await login(mf);
+  assert.equal((await putSettings(api, (await api('settings')).result)).status, 200,
+    'an unrelated settings save is not aborted by the malformed config');
+
+  await mf.dispose();
+  mf = undefined;
+  const retryDb = await openDatabase(persist);
+  try {
+    // Make the run claimable and cancellable (old revision) without dispatching it.
+    retryDb.prepare('UPDATE pending SET due = ? WHERE run_id = ?').run(now - 1000, runId);
+    retryDb.prepare('UPDATE runs SET revision = revision - 1 WHERE id = ?').run(runId);
+  } finally { retryDb.close(); }
+
+  mf = await runtime({ persist });
+  api = await login(mf);
+  await api('session');
+  const run = await eventually(async () => {
+    const rows = (await api('jobs/' + created.result.id + '/runs')).result.rows;
+    const found = rows.find(row => row.id === runId);
+    return found?.finished != null ? found : undefined;
+  }, 15000);
+  assert.equal(run.state, 'cancelled');
+  assert.equal(run.attempts, 0);
+  assert.equal((await putSettings(api, (await api('settings')).result)).status, 200,
+    'the alarm did not roll back and leave the scheduler wedged');
+});

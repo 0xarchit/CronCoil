@@ -61,7 +61,7 @@ test('usage views, readiness report, test requests, bulk controls, import/export
   assert.equal(readiness.result.ready, true);
   assert.equal(readiness.result.encryptionKeyValid, true);
   assert.equal(readiness.result.storageOk, true);
-  assert.equal(readiness.result.schemaVersion, 23);
+  assert.equal(readiness.result.schemaVersion, 24);
   const leanOverview = await api('analytics?dashboard=1&activity=1&usage=0');
   assert.equal(leanOverview.status, 200);
   assert.equal(leanOverview.result.usage, undefined);

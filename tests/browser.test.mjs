@@ -266,7 +266,7 @@ test('Jobs stays idle until manually refreshed and history loads on demand', { s
 });
 
 test('production dashboard schedules an India-time job that executes with the browser closed',
-  { skip: !executablePath && 'Set CRONCOIL_CHROME to run the Chromium smoke test', timeout: 60000 }, async t => {
+  { skip: !executablePath && 'Set CRONCOIL_CHROME to run the Chromium smoke test', timeout: 90_000 }, async t => {
     await access(executablePath);
     await bundleWorker();
     const calls = [];
@@ -359,7 +359,8 @@ test('production dashboard schedules an India-time job that executes with the br
       const editUrl = page.url() + '/edit';
       const storageState = await context.storageState();
       await browser.close();
-      await eventually(() => calls.length === 1);
+      // The one-time run is scheduled 12 s out, so the default 10 s deadline expires first.
+      await eventually(() => calls.length === 1, 25_000);
       assert.deepEqual(calls, ['https://' + receiver + '/india']);
       browser = await chromium.launch({ executablePath, headless: true });
       const mobile = await browser.newPage({ storageState, viewport: { width: 390, height: 844 }, colorScheme: 'light' });

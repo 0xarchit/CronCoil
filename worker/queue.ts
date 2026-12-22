@@ -19,7 +19,8 @@ const eligibleJobs = `j.enabled = 1 AND j.deleted = 0 AND j.next IS NOT NULL
 // Keep pending as the outer loop so SQLite never walks retained runs to find live work.
 const expiringRuns = `FROM pending p CROSS JOIN runs r ON r.id = p.run_id CROSS JOIN jobs j ON j.id = r.job_id
   WHERE p.lease IS NULL AND r.source = 'scheduled' AND j.deleted = 0 AND r.revision = j.execution_revision`;
-const scheduleEnd = "json_extract(j.config, '$.schedule.end')";
+// json_extract throws on malformed persisted JSON, which would abort an unrelated alarm or save.
+const scheduleEnd = "CASE WHEN json_valid(j.config) THEN json_extract(j.config, '$.schedule.end') END";
 
 type QueuedDelivery = DeliveryRow & { subject?: string | null; subject_name?: string | null; run_state?: string | null;
   run_revision?: number | null; event?: string };
