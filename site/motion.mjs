@@ -1,6 +1,7 @@
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 const masthead = document.querySelector('.masthead');
 const progressBar = document.querySelector('#scroll-progress-bar');
+const rail = document.querySelector('#scroll-rail');
 const diagrams = document.querySelectorAll('[data-loop]');
 const chapters = [...document.querySelectorAll('.chapters li')];
 const stations = [...document.querySelectorAll('.trace-station')];
@@ -111,11 +112,13 @@ function onScroll() {
     const max = document.documentElement.scrollHeight - window.innerHeight;
     const ratio = max > 0 ? Math.min(1, Math.max(0, window.scrollY / max)) : 0;
     if (progressBar) progressBar.style.transform = `scaleX(${ratio})`;
+    rail?.style.setProperty('--rail-position', `${3 + ratio * 94}%`);
     masthead?.classList.toggle('is-scrolled', window.scrollY > 8);
     updateSpy();
   });
 }
 window.addEventListener('scroll', onScroll, { passive: true });
+window.addEventListener('resize', onScroll);
 onScroll();
 
 /* ── Smooth anchor travel ──────────────────────────── */
@@ -186,16 +189,35 @@ if (clock) {
   setInterval(tick, 1000);
 }
 
-/* ── WebGL coil + scroll rail (three.js) ───────────── */
+/* ── Scroll rail and persistent WebGL background ──── */
+if (rail) {
+  const updateRail = () => {
+    document.documentElement.classList.toggle('has-rail', !reduced.matches);
+    onScroll();
+  };
+  document.addEventListener('croncoil:ready', () => {
+    updateRail();
+    reduced.addEventListener('change', updateRail);
+  }, { once: true });
+
+  const drag = event => {
+    const bounds = rail.getBoundingClientRect();
+    const ratio = Math.min(1, Math.max(0, ((event.clientY - bounds.top) / bounds.height - 0.03) / 0.94));
+    window.scrollTo({ top: ratio * (document.documentElement.scrollHeight - window.innerHeight), behavior: 'instant' });
+  };
+  rail.addEventListener('pointerdown', event => {
+    if (event.button !== 0) return;
+    rail.setPointerCapture(event.pointerId);
+    drag(event);
+  });
+  rail.addEventListener('pointermove', event => {
+    if (rail.hasPointerCapture(event.pointerId)) drag(event);
+  });
+}
+
 const canvas = document.querySelector('#coil-canvas');
 const hero = document.querySelector('.hero');
-const rail = document.querySelector('#scroll-rail');
 document.addEventListener('croncoil:ready', () => {
-  if (reduced.matches || !((canvas && hero) || rail)) return;
-  import('./scene.mjs')
-    .then(({ startCoil, startScrollRail }) => {
-      if (canvas && hero) startCoil(canvas, hero);
-      if (rail) startScrollRail(rail);
-    })
-    .catch(() => {});
+  if (reduced.matches || !canvas || !hero) return;
+  import('./scene.mjs').then(({ startCoil }) => startCoil(canvas, hero)).catch(() => {});
 }, { once: true });

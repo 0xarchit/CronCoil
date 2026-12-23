@@ -1,22 +1,22 @@
-const THREE_URL = './assets/vendor/three.module.min.js';
+import * as THREE from './assets/vendor/three.module.min.js';
+import { haloFragment } from './halo.mjs';
+
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 
 /**
- * Paints a slow, luminous double helix behind the hero.
+ * Paints the persistent halo, knot, and double helix behind the landing page.
  * Returns a stop() function; fails silently when WebGL is unavailable.
  */
-export async function startCoil(canvas, host) {
+export function startCoil(canvas, hero) {
   if (reduced.matches) return () => {};
-  let THREE;
-  try {
-    THREE = await import(THREE_URL);
-  } catch {
-    return () => {};
-  }
+
+  const backdrop = canvas.parentElement;
+  const compact = matchMedia('(max-width: 760px)').matches;
+  const lowPower = compact || navigator.hardwareConcurrency <= 4 || navigator.deviceMemory <= 4;
 
   let renderer;
   try {
-    renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, powerPreference: 'low-power' });
+    renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: !lowPower, powerPreference: 'low-power' });
   } catch {
     return () => {};
   }
@@ -25,6 +25,32 @@ export async function startCoil(canvas, host) {
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(42, 1, 0.1, 80);
   camera.position.set(0, 0, 15);
+
+  const haloBasis = new THREE.Object3D();
+  const haloUniforms = {
+    uTime: { value: 0 },
+    uGlow: { value: 0 },
+    uFrustum: { value: new THREE.Vector2() },
+    uHaloFromCamera: { value: new THREE.Matrix4() },
+  };
+  const halo = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({
+    defines: { HALO_STEPS: lowPower ? 4 : 7 },
+    uniforms: haloUniforms,
+    vertexShader: `
+      varying vec2 vScreen;
+      void main() {
+        vScreen = position.xy;
+        gl_Position = vec4(position.xy, 0.0, 1.0);
+      }
+    `,
+    fragmentShader: haloFragment,
+    transparent: true,
+    depthTest: false,
+    depthWrite: false,
+  }));
+  halo.frustumCulled = false;
+  halo.renderOrder = -1;
+  scene.add(halo);
 
   scene.add(new THREE.AmbientLight('#33544d', 1.2));
   const keyLight = new THREE.DirectionalLight('#a5ead2', 3.2);
@@ -41,7 +67,6 @@ export async function startCoil(canvas, host) {
   const teal = new THREE.Color('#3f8a75');
   const color = new THREE.Color();
 
-  const compact = matchMedia('(max-width: 760px)').matches;
   const coilCount = compact ? 640 : 1400;
   const turns = 3.6;
   const positions = new Float32Array(coilCount * 3);
@@ -76,13 +101,14 @@ export async function startCoil(canvas, host) {
   // A lit knot gives the hero a real shaded 3D anchor, with a whisper of wireframe on top.
   const knotGroup = new THREE.Group();
   const knotGeometry = new THREE.TorusKnotGeometry(2.0, 0.5, compact ? 120 : 200, compact ? 14 : 22, 2, 3);
-  knotGroup.add(new THREE.Mesh(knotGeometry, new THREE.MeshStandardMaterial({
+  const knotMaterial = new THREE.MeshStandardMaterial({
     color: '#266b5d',
     roughness: 0.34,
     metalness: 0.5,
     transparent: true,
     opacity: 0.92,
-  })));
+  });
+  knotGroup.add(new THREE.Mesh(knotGeometry, knotMaterial));
   const knotWire = new THREE.Mesh(knotGeometry, new THREE.MeshBasicMaterial({
     color: '#8fe3c7',
     wireframe: true,
@@ -151,59 +177,123 @@ export async function startCoil(canvas, host) {
 
   const pointer = { x: 0, y: 0, tx: 0, ty: 0 };
   const onPointer = event => {
+    if (event.pointerType === 'touch') return;
     pointer.tx = (event.clientX / window.innerWidth - 0.5) * 2;
     pointer.ty = (event.clientY / window.innerHeight - 0.5) * 2;
   };
-  window.addEventListener('pointermove', onPointer, { passive: true });
+  const resetPointer = () => { pointer.tx = pointer.ty = 0; };
 
-  let scrollShift = 0;
-  const onScroll = () => { scrollShift = Math.min(1, window.scrollY / Math.max(1, window.innerHeight)); };
-  window.addEventListener('scroll', onScroll, { passive: true });
+  let maxScroll = 1;
+  let heroHeight = 1;
+  let scrollTarget = 0;
+  let heroExitTarget = 0;
+  let scroll = 0;
+  let heroExit = 0;
+  const onScroll = () => {
+    const top = Math.max(0, window.scrollY);
+    scrollTarget = Math.min(1, top / maxScroll);
+    heroExitTarget = Math.min(1, top / heroHeight);
+  };
+  let scale = 1;
+  let narrow = compact;
+  let pixelBudget = lowPower ? 800000 : 2200000;
 
   function resize() {
-    const width = host.clientWidth;
-    const height = host.clientHeight;
+    const width = canvas.clientWidth;
+    const height = canvas.clientHeight;
     if (!width || !height) return;
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
-    renderer.setSize(width, height, false);
+    narrow = width <= 760;
+    const ratio = Math.min(window.devicePixelRatio || 1, lowPower ? 1 : 1.4, Math.sqrt(pixelBudget / (width * height)));
+    if (renderer.getPixelRatio() !== ratio) renderer.setPixelRatio(ratio);
+    if (canvas.width !== Math.floor(width * ratio) || canvas.height !== Math.floor(height * ratio)) {
+      renderer.setSize(width, height, false);
+    }
     camera.aspect = width / height;
     camera.updateProjectionMatrix();
-    // Narrow phone viewports see a tighter frustum: shrink the scene to fit.
-    group.scale.setScalar(Math.min(1, Math.max(0.55, (width / height) / 0.62)));
+    const slope = Math.tan(camera.fov * Math.PI / 360);
+    haloUniforms.uFrustum.value.set(slope * camera.aspect, slope);
+    scale = Math.min(1, Math.max(0.36, camera.aspect * 0.94));
+    maxScroll = Math.max(1, document.documentElement.scrollHeight - height);
+    heroHeight = Math.max(1, hero.offsetHeight);
+    onScroll();
   }
   const resizer = new ResizeObserver(resize);
-  resizer.observe(host);
+  resizer.observe(backdrop);
+  resizer.observe(document.body);
   resize();
+  scroll = scrollTarget;
+  heroExit = heroExitTarget;
 
   let raf = 0;
   let running = false;
+  let compiled = false;
   let elapsed = 0;
+  let slowFrames = 0;
   const clock = new THREE.Clock();
+  const context = renderer.getContext();
+  const smoothstep = (value, start, end) => THREE.MathUtils.smoothstep(value, start, end);
 
   function paint() {
     if (!running) return;
-    elapsed += Math.min(0.05, clock.getDelta());
-    pointer.x += (pointer.tx - pointer.x) * 0.045;
-    pointer.y += (pointer.ty - pointer.y) * 0.045;
-    group.rotation.y = elapsed * 0.14 + pointer.x * 0.42;
-    group.rotation.x = -0.1 + pointer.y * 0.2;
-    group.rotation.z = Math.sin(elapsed * 0.18) * 0.05;
-    group.position.y = -scrollShift * 0.8;
+    const frameTime = clock.getDelta();
+    const delta = Math.min(0.05, frameTime);
+    elapsed += delta;
+    const ease = 1 - Math.exp(-delta * 5);
+    pointer.x += (pointer.tx - pointer.x) * ease;
+    pointer.y += (pointer.ty - pointer.y) * ease;
+    scroll += (scrollTarget - scroll) * ease;
+    heroExit += (heroExitTarget - heroExit) * ease;
+    const departure = smoothstep(heroExit, 0, 1);
+    const drift = Math.sin(scroll * Math.PI * 2);
+    const reading = departure * (1 - 0.52 * smoothstep(scroll, 0.8, 1));
+    const contrast = (1 - reading * 0.65) * (narrow ? 0.44 : 1);
+
+    group.rotation.y = elapsed * 0.14 + pointer.x * 0.35 + scroll * 1.85;
+    group.rotation.x = -0.1 + pointer.y * 0.16 + departure * 0.28;
+    group.rotation.z = Math.sin(elapsed * 0.18) * 0.05 - drift * 0.29;
+    group.position.set((narrow ? 1.4 : 4.1) * drift * departure + (narrow ? 0 : 1.15) * (1 - departure),
+      0.4 + 0.9 * departure - 1.35 * scroll, 0);
+    group.scale.setScalar(scale * (0.94 - departure * 0.23 + 0.11 * scroll));
     knotGroup.rotation.y = elapsed * 0.09;
     knotGroup.rotation.x = 0.55 + Math.sin(elapsed * 0.12) * 0.18;
     ring.rotation.z = 0.35 + elapsed * 0.05;
     orbiter.position.set(Math.cos(elapsed * 0.5) * 5.4, Math.sin(elapsed * 0.5) * 3.35, Math.sin(elapsed * 0.5) * 1.1);
     orbiterSmall.position.set(Math.cos(-elapsed * 0.32 + 2) * 4.2, Math.sin(-elapsed * 0.32 + 2) * 2.6, Math.cos(elapsed * 0.4) * 1.4);
-    camera.position.x = pointer.x * 0.7;
-    camera.position.y = -pointer.y * 0.35;
-    camera.position.z = 15 - scrollShift * 1.4;
-    camera.lookAt(0, 0, 0);
+    camera.position.set(pointer.x * 0.53, -pointer.y * 0.32 + scroll * 0.85, 15 + departure * 1.5 - scroll * 1.6);
+    camera.lookAt(0, 0.15 * scroll, 0);
+    camera.updateMatrixWorld();
+    keyLight.intensity = 3.2 * contrast;
+    rimLight.intensity = 2 * contrast;
+    coilMaterial.opacity = 0.76 * contrast;
+    knotMaterial.opacity = 0.84 * (0.43 + 0.57 * contrast);
+    knotWire.material.opacity = 0.05 * contrast;
+    ring.material.opacity = 0.5 * contrast;
+    orbiter.material.opacity = 0.9 * contrast;
+    orbiterSmall.material.opacity = 0.75 * contrast;
+
+    haloBasis.position.copy(group.position).multiplyScalar(0.7);
+    haloBasis.position.z = -1.6;
+    haloBasis.rotation.set(0.47 + pointer.y * 0.08, -0.22 + 0.22 * drift, -0.28 + 0.17 * drift + elapsed * 0.028);
+    haloBasis.scale.setScalar(narrow ? 0.75 : 1);
+    haloBasis.updateMatrixWorld();
+    haloUniforms.uHaloFromCamera.value.copy(haloBasis.matrixWorld).invert().multiply(camera.matrixWorld);
+    haloUniforms.uTime.value = elapsed;
+    haloUniforms.uGlow.value = (narrow ? 0.62 : 1) * (0.88 - reading * 0.32 + 0.06 * Math.sin(elapsed * 0.7));
     renderer.render(scene, camera);
+    if (!backdrop.classList.contains('is-live')) backdrop.classList.add('is-live');
+
+    if (pixelBudget > 800000 && elapsed > 2) {
+      slowFrames = frameTime > 0.024 ? slowFrames + 1 : Math.max(0, slowFrames - 2);
+      if (slowFrames >= 40) {
+        pixelBudget = 800000;
+        resize();
+      }
+    }
     raf = requestAnimationFrame(paint);
   }
 
   function start() {
-    if (running || reduced.matches) return;
+    if (!compiled || running || document.hidden || reduced.matches || context.isContextLost()) return;
     running = true;
     clock.start();
     raf = requestAnimationFrame(paint);
@@ -213,25 +303,38 @@ export async function startCoil(canvas, host) {
     cancelAnimationFrame(raf);
   }
 
-  const viewport = new IntersectionObserver(entries => {
-    if (entries.some(entry => entry.isIntersecting)) start();
-    else stop();
-  }, { rootMargin: '120px' });
-  viewport.observe(host);
-
   const onVisibility = () => { if (document.hidden) stop(); else start(); };
   document.addEventListener('visibilitychange', onVisibility);
-  const onReduced = () => { if (reduced.matches) stop(); else start(); };
+  const fallback = () => {
+    stop();
+    backdrop.classList.remove('is-live');
+  };
+  const onReduced = () => { if (reduced.matches) fallback(); else start(); };
   reduced.addEventListener('change', onReduced);
+  canvas.addEventListener('webglcontextlost', fallback);
+  canvas.addEventListener('webglcontextrestored', start);
+  window.addEventListener('pointermove', onPointer, { passive: true });
+  document.documentElement.addEventListener('pointerleave', resetPointer);
+  window.addEventListener('scroll', onScroll, { passive: true });
+  renderer.compileAsync(scene, camera).then(() => {
+    compiled = true;
+    start();
+  }).catch(fallback);
 
   return () => {
-    stop();
-    viewport.disconnect();
+    fallback();
     resizer.disconnect();
     window.removeEventListener('pointermove', onPointer);
+    document.documentElement.removeEventListener('pointerleave', resetPointer);
     window.removeEventListener('scroll', onScroll);
     document.removeEventListener('visibilitychange', onVisibility);
     reduced.removeEventListener('change', onReduced);
+    canvas.removeEventListener('webglcontextlost', fallback);
+    canvas.removeEventListener('webglcontextrestored', start);
+    for (const geometry of [halo.geometry, coilGeometry, knotGeometry, ringGeometry, dustGeometry, orbiter.geometry, orbiterSmall.geometry]) {
+      geometry.dispose();
+    }
+    scene.traverse(object => object.material?.dispose());
     renderer.dispose();
   };
 }
@@ -240,15 +343,8 @@ export async function startCoil(canvas, host) {
  * A short-lived three.js vignette for the loading screen.
  * Signals readiness after the first render and releases resources when aborted.
  */
-export async function startLoaderArt(canvas, signal, onFirstFrame, onFailure) {
+export function startLoaderArt(canvas, signal, onFirstFrame, onFailure) {
   if (!canvas || reduced.matches || signal.aborted) return false;
-  let THREE;
-  try {
-    THREE = await import(THREE_URL);
-  } catch {
-    return false;
-  }
-  if (reduced.matches || signal.aborted) return false;
   let renderer;
   try {
     renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, powerPreference: 'low-power' });
@@ -319,7 +415,7 @@ export async function startLoaderArt(canvas, signal, onFirstFrame, onFailure) {
     const height = canvas.clientHeight;
     if (!width || !height) return;
     // The loading vignette is transient; a lower pixel ratio keeps it cheap.
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.25));
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.2, Math.sqrt(1000000 / (width * height))));
     renderer.setSize(width, height, false);
     const aspect = width / height;
     camera.aspect = aspect;
@@ -384,10 +480,28 @@ export async function startLoaderArt(canvas, signal, onFirstFrame, onFailure) {
     document.removeEventListener('visibilitychange', onVisibility);
     canvas.removeEventListener('webglcontextlost', fail);
     signal.removeEventListener('abort', stop);
+    if (signal.reason === 'handoff' && rendered && !context.isContextLost()) {
+      // Preserve the last frame for the fade while handing the GPU to the page scene.
+      try {
+        const snapshot = document.createElement('canvas');
+        const surface = snapshot.getContext('2d');
+        if (surface) {
+          snapshot.className = canvas.className;
+          snapshot.width = canvas.width;
+          snapshot.height = canvas.height;
+          renderer.render(scene, camera);
+          surface.drawImage(canvas, 0, 0);
+          canvas.replaceWith(snapshot);
+        }
+      } catch {
+        // The background still starts if a snapshot is unavailable.
+      }
+    }
     for (const object of [knot, ring, dust, orbiter]) {
       object.geometry.dispose();
       object.material.dispose();
     }
+    if (!context.isContextLost()) renderer.forceContextLoss();
     renderer.dispose();
   }
 
@@ -404,135 +518,4 @@ export async function startLoaderArt(canvas, signal, onFirstFrame, onFailure) {
     raf = requestAnimationFrame(paint);
   }
   return true;
-}
-
-/**
- * Replaces the native scrollbar with a small three.js rail.
- * Hidden entirely when reduced motion is requested or WebGL is unavailable.
- */
-export async function startScrollRail(canvas) {
-  if (!canvas || reduced.matches) return () => {};
-  let THREE;
-  try {
-    THREE = await import(THREE_URL);
-  } catch {
-    return () => {};
-  }
-  let renderer;
-  try {
-    renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, powerPreference: 'low-power' });
-  } catch {
-    return () => {};
-  }
-  renderer.setClearAlpha(0);
-
-  const scene = new THREE.Scene();
-  const camera = new THREE.PerspectiveCamera(35, 1, 0.1, 50);
-  camera.position.z = 10;
-
-  const track = [];
-  for (let i = 0; i <= 64; i++) track.push(0, 3 - (i / 64) * 6, 0);
-  const trackGeometry = new THREE.BufferGeometry();
-  trackGeometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(track), 3));
-  scene.add(new THREE.Points(trackGeometry, new THREE.PointsMaterial({
-    color: '#4f7f73', size: 0.016, transparent: true, opacity: 0.6, depthWrite: false,
-  })));
-
-  const ticks = [];
-  for (let i = 0; i <= 8; i++) ticks.push(-0.05, 3 - i * 0.75, 0, 0.05, 3 - i * 0.75, 0);
-  const tickGeometry = new THREE.BufferGeometry();
-  tickGeometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(ticks), 3));
-  scene.add(new THREE.LineSegments(tickGeometry, new THREE.LineBasicMaterial({
-    color: '#668f83', transparent: true, opacity: 0.35,
-  })));
-
-  const spine = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.003, 0.003, 6, 5),
-    new THREE.MeshBasicMaterial({ color: '#3e6f63', transparent: true, opacity: 0.4 }),
-  );
-  scene.add(spine);
-
-  const thumb = new THREE.Group();
-  const gem = new THREE.Mesh(new THREE.OctahedronGeometry(0.075, 0), new THREE.MeshBasicMaterial({ color: '#ffc17c' }));
-  const halo = new THREE.Mesh(new THREE.TorusGeometry(0.09, 0.005, 6, 28), new THREE.MeshBasicMaterial({
-    color: '#a5ead2', transparent: true, opacity: 0.55,
-  }));
-  thumb.add(gem, halo);
-  scene.add(thumb);
-
-  const progress = () => {
-    const max = document.documentElement.scrollHeight - window.innerHeight;
-    return max > 0 ? Math.min(1, Math.max(0, window.scrollY / max)) : 0;
-  };
-  let target = progress();
-  let shown = target;
-  let frame = 0;
-  let running = false;
-
-  function paint() {
-    running = false;
-    const delta = target - shown;
-    if (Math.abs(delta) > 0.0004) {
-      shown += delta * 0.2;
-      thumb.position.y = (0.5 - shown) * 6;
-      gem.rotation.y += 0.08;
-      gem.rotation.x += 0.04;
-      halo.rotation.z += 0.03;
-      renderer.render(scene, camera);
-      running = true;
-      frame = requestAnimationFrame(paint);
-    } else {
-      shown = target;
-      thumb.position.y = (0.5 - shown) * 6;
-      renderer.render(scene, camera);
-    }
-  }
-
-  function kick() {
-    target = progress();
-    if (!running) {
-      running = true;
-      frame = requestAnimationFrame(paint);
-    }
-  }
-
-  function resize() {
-    const rect = canvas.getBoundingClientRect();
-    if (!rect.width || !rect.height) return;
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    renderer.setSize(rect.width, rect.height, false);
-    camera.aspect = rect.width / rect.height;
-    camera.updateProjectionMatrix();
-    kick();
-  }
-  const resizer = new ResizeObserver(resize);
-  resizer.observe(canvas);
-  resize();
-  document.documentElement.classList.add('has-rail');
-
-  window.addEventListener('scroll', kick, { passive: true });
-  window.addEventListener('resize', resize);
-
-  function drag(event) {
-    const rect = canvas.getBoundingClientRect();
-    const ratio = Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height));
-    window.scrollTo({ top: ratio * (document.documentElement.scrollHeight - window.innerHeight), behavior: 'instant' });
-    kick();
-  }
-  canvas.addEventListener('pointerdown', event => {
-    canvas.setPointerCapture(event.pointerId);
-    drag(event);
-  });
-  canvas.addEventListener('pointermove', event => {
-    if (canvas.hasPointerCapture(event.pointerId)) drag(event);
-  });
-
-  return () => {
-    cancelAnimationFrame(frame);
-    resizer.disconnect();
-    window.removeEventListener('scroll', kick);
-    window.removeEventListener('resize', resize);
-    document.documentElement.classList.remove('has-rail');
-    renderer.dispose();
-  };
 }

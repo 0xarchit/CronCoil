@@ -150,7 +150,7 @@ if (!loader || reduced.matches) {
     clearTimeout(dwellTimer);
     clearInterval(wordTimer);
     window.removeEventListener('load', pageLoaded);
-    if (phase === 'spiral') artwork.abort();
+    artwork.abort(phase !== 'spiral' && !reduced.matches ? 'handoff' : undefined);
     advance(1, 320);
     loader.classList.add('is-done');
     revealPage();

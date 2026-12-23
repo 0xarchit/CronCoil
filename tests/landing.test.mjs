@@ -30,8 +30,8 @@ test('Pages source link accepts only GitHub repository roots', () => {
   ]) assert.equal(normalizeRepository(invalid), null);
 });
 
-test('landing loader morphs its first-paint spiral into the progress fill after a WebGL frame',
-  { skip: !process.env.CRONCOIL_CHROME && 'Set CRONCOIL_CHROME to run the loader browser test', timeout: 20000 }, async t => {
+test('landing loader hands off to one fixed WebGL scene that persists while scrolling',
+  { skip: !process.env.CRONCOIL_CHROME && 'Set CRONCOIL_CHROME to run the WebGL browser test', timeout: 30000 }, async t => {
     const staging = join(await mkdtemp(join(tmpdir(), 'croncoil-loader-test-')), 'site');
     await buildSite(staging, source);
     const server = createSiteServer(staging);
@@ -46,8 +46,18 @@ test('landing loader morphs its first-paint spiral into the progress fill after 
     t.after(() => browser.close());
 
     const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    const shaderErrors = [];
+    page.on('console', message => {
+      if (message.type() === 'error' && message.text().includes('WebGLProgram')) shaderErrors.push(message.text());
+    });
     await page.addInitScript(() => {
       const times = window.loaderTestTimes = {};
+      window.backdropDraws = 0;
+      const drawArrays = WebGL2RenderingContext.prototype.drawArrays;
+      WebGL2RenderingContext.prototype.drawArrays = function (...args) {
+        if (this.canvas.id === 'coil-canvas') window.backdropDraws++;
+        return drawArrays.apply(this, args);
+      };
       new MutationObserver(() => {
         const now = performance.now();
         if (document.querySelector('#loader.art-ready')) times.art ??= now;
@@ -94,8 +104,26 @@ test('landing loader morphs its first-paint spiral into the progress fill after 
     await page.locator('html.is-ready').waitFor();
     const { art, ready } = await page.evaluate(() => window.loaderTestTimes);
     assert.ok(ready - art >= 1950, 'landing reveal waits for the post-render hold');
+    assert.equal(await page.locator('#loader-canvas').count(), 0, 'release the loader WebGL canvas at reveal');
+    assert.equal(await page.locator('.loader-canvas').evaluate(canvas => Boolean(canvas.getContext('2d'))), true);
     await page.waitForFunction(() => document.querySelector('.loader-percent').textContent === '100%');
     await page.locator('#loader').waitFor({ state: 'hidden' });
+
+    const backdrop = page.locator('.scene-backdrop.is-live #coil-canvas');
+    await backdrop.waitFor();
+    await backdrop.evaluate(canvas => { canvas.dataset.background = 'original'; });
+    const draws = await page.evaluate(() => window.backdropDraws);
+    await page.locator('#story').evaluate(section => section.scrollIntoView({ behavior: 'instant' }));
+    await page.waitForFunction(previous => window.scrollY > innerHeight && window.backdropDraws > previous, draws);
+    const viewport = await backdrop.evaluate(canvas => {
+      const { top, left, width, height } = canvas.getBoundingClientRect();
+      return [top, left, width, height, getComputedStyle(canvas).pointerEvents];
+    });
+    assert.deepEqual(viewport, [0, 0, 390, 844, 'none']);
+    await page.locator('#scroll-rail').click({ position: { x: 10, y: 650 } });
+    await page.waitForFunction(() => window.scrollY / (document.documentElement.scrollHeight - innerHeight) > 0.85);
+    assert.equal(await page.locator('#coil-canvas[data-background="original"]').count(), 1);
+    assert.deepEqual(shaderErrors, []);
 
     const fallback = await browser.newPage();
     await fallback.addInitScript(() => {
@@ -108,6 +136,7 @@ test('landing loader morphs its first-paint spiral into the progress fill after 
     await fallback.locator('html.is-ready').waitFor({ timeout: 4000 });
     await fallback.locator('#loader').waitFor({ state: 'hidden' });
     assert.equal(await fallback.locator('#loader.art-ready').count(), 0);
+    assert.equal(await fallback.locator('.scene-backdrop.is-live').count(), 0);
   });
 
 test('staged Pages landing shows the product, copies commands, and retains the run animation',
@@ -128,6 +157,7 @@ test('staged Pages landing shows the product, copies commands, and retains the r
     page.on('request', request => requests.push(request.url()));
     page.on('pageerror', error => errors.push(error.message));
     await page.goto(url);
+    assert.equal(await page.locator('.scene-backdrop.is-live').count(), 0);
     await page.getByRole('heading', { level: 1, name: /Schedule jobs.*Watch endpoints/ }).waitFor();
     const screenshot = page.getByRole('img', { name: /CronCoil Overview/ });
     await screenshot.waitFor();

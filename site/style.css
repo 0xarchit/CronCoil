@@ -22,16 +22,13 @@ html { scroll-behavior: smooth; scroll-padding-top: 96px }
 body {
   margin: 0;
   min-height: 100vh;
+  isolation: isolate;
   font-family: var(--sans);
   color: var(--ink);
   -webkit-user-select: none;
   user-select: none;
   -webkit-touch-callout: none;
-  background:
-    radial-gradient(ellipse 75% 55% at 82% -8%, #18393b 0, transparent 62%),
-    radial-gradient(ellipse 55% 42% at -5% 18%, #122a2c 0, transparent 58%),
-    radial-gradient(ellipse 70% 50% at 50% 100%, #0d1d1f 0, transparent 65%),
-    var(--base);
+  background: var(--base);
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
@@ -106,23 +103,37 @@ html.is-loading .loader:not([hidden]) { display: block }
 /* ── Hero ───────────────────────────────────────────── */
 .hero {
   position: relative;
-  isolation: isolate;
   display: grid;
   grid-template-columns: minmax(0, .92fr) minmax(0, 1.08fr);
   align-items: center;
   gap: clamp(1.6rem, 4vw, 4rem);
   padding-block: clamp(2.8rem, 6vw, 5.6rem) clamp(2.4rem, 5vw, 4.4rem);
 }
+.scene-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+}
+.scene-backdrop::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(ellipse at 57% 35%, #15302c, transparent 70%);
+  transition: opacity .48s var(--ease);
+}
 #coil-canvas {
   position: absolute;
   inset: 0;
-  z-index: -1;
   width: 100%;
   height: 100%;
-  opacity: .72;
-  pointer-events: none;
-  -webkit-mask-image: radial-gradient(ellipse at 68% 46%, #000 0, rgb(0 0 0 / 80%) 40%, transparent 74%);
-  mask-image: radial-gradient(ellipse at 68% 46%, #000 0, rgb(0 0 0 / 80%) 40%, transparent 74%);
+  opacity: 0;
+  transition: opacity .48s var(--ease);
+}
+.scene-backdrop.is-live::before { opacity: 0 }
+.scene-backdrop.is-live #coil-canvas { opacity: 1 }
+.story-head, .run-story .chapters, .guide {
+  background: radial-gradient(ellipse at 45% 50%, rgb(11 20 22 / 60%), transparent 76%);
 }
 .hero-copy { position: relative; z-index: 2; min-width: 0 }
 .eyebrow { display: flex; align-items: center; flex-wrap: wrap; gap: .55rem; color: var(--mint); font: 600 .68rem/1.4 var(--mono); text-transform: uppercase; letter-spacing: .14em }
@@ -270,7 +281,7 @@ h3 { font-size: 1.32rem; line-height: 1.2; letter-spacing: -.03em; font-weight: 
 .trace-station.active .trace-label text { fill: #ffcf8e }
 
 /* ── Launch ────────────────────────────────────────── */
-.launch { background: #0e1d20; border-block: 1px solid var(--line) }
+.launch { background: rgb(14 29 32 / 64%); border-block: 1px solid var(--line) }
 .launch-inner { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: clamp(1.5rem, 4vw, 3rem); padding-block: clamp(3.2rem, 6.5vw, 5.6rem) }
 .launch-copy h2 { max-width: 16ch }
 .setup-intro { margin-top: 1rem; color: var(--soft); line-height: 1.66 }
@@ -597,11 +608,19 @@ html.has-rail::-webkit-scrollbar { display: none }
   width: 24px;
   height: 84vh;
   opacity: 0;
+  pointer-events: none;
   transition: opacity .6s var(--ease);
   cursor: grab;
   touch-action: none;
 }
-html.has-rail #scroll-rail { opacity: 1 }
+html.has-rail #scroll-rail { opacity: 1; pointer-events: auto }
+#scroll-rail::before {
+  content: "";
+  position: absolute;
+  inset: 3% 11px;
+  background: repeating-linear-gradient(to bottom, #668f8377 0 1px, transparent 1px 11.75%), linear-gradient(#4f7f732c, #4f7f732c) center / 1px 100% no-repeat;
+}
+#scroll-rail span { position: absolute; top: var(--rail-position, 3%); left: 50%; width: 6px; height: 6px; border-radius: 50%; background: var(--amber); box-shadow: 0 0 0 3px rgb(165 234 210 / 20%); translate: -50% -50% }
 #scroll-rail:active { cursor: grabbing }
 @media (hover: none) {
   #scroll-rail { width: 22px }
@@ -664,6 +683,7 @@ html.has-cursor:has(dialog[open]) .cursor { display: none }
 }
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto }
+  .scene-backdrop::before, #coil-canvas { transition: none }
   .popup[open].is-in, .popup.is-closing, .popup[open].is-in::backdrop { animation: none }
   .joystick-option, .joystick-origin, .stick-ring, .nav-overlay, .liquid-wave { transition-duration: .01ms; animation: none }
 }
@@ -678,13 +698,9 @@ html.has-cursor:has(dialog[open]) .cursor { display: none }
   .card-history { border-bottom: 1px solid var(--line); border-radius: 0 }
   .card-status { border-radius: 0 0 15px 15px }
   .card-history::after, .card-status::after { display: none }
-  #coil-canvas {
-    opacity: .45;
-    -webkit-mask-image: radial-gradient(ellipse at 50% 55%, #000 0, transparent 68%);
-    mask-image: radial-gradient(ellipse at 50% 55%, #000 0, transparent 68%);
-  }
 }
 @media (max-width: 760px) {
+  .hero-copy { background: radial-gradient(ellipse at 40% 50%, rgb(11 20 22 / 66%), transparent 76%) }
   .section-head, .story-head, .launch-inner, .guides, .product-grid, .footnote { grid-template-columns: 1fr }
   .cursor { display: none !important }
   .section-head .overline, .story-head .overline { grid-column: auto }
