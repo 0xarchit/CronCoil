@@ -156,6 +156,28 @@ test('staged Pages landing shows the product, copies commands, and retains the r
     const motion = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: 'no-preference' });
     await motion.goto(url);
     assert.equal(await motion.locator('#motion-toggle').count(), 0);
+    for (const width of [390, 1920, 2560]) {
+      await motion.setViewportSize({ width, height: 900 });
+      const loop = await motion.locator('.ticker-track').evaluate(track => {
+        const [first, second] = track.children;
+        const animations = track.getAnimations({ subtree: true });
+        const duration = animations[0].effect.getTiming().duration;
+        for (const animation of animations) {
+          animation.pause();
+          animation.currentTime = duration - 1;
+        }
+        const before = second.firstElementChild.getBoundingClientRect().left;
+        for (const animation of animations) animation.currentTime = duration;
+        const after = first.firstElementChild.getBoundingClientRect().left;
+        for (const animation of animations) animation.play();
+        return {
+          coversStrip: first.offsetWidth >= track.clientWidth && second.offsetWidth === first.offsetWidth,
+          seam: Math.abs(before - after),
+        };
+      });
+      assert.ok(loop.coversStrip && loop.seam < 1, 'marquee loops seamlessly at ' + width + 'px');
+    }
+    await motion.setViewportSize({ width: 1440, height: 900 });
     const centerChapter = async index => {
       await motion.locator('.chapters li').nth(index).evaluate(chapter => {
         chapter.scrollIntoView({ block: 'center', behavior: 'instant' });

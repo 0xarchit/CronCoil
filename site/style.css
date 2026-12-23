@@ -198,9 +198,11 @@ h1 em { font: italic 1.02em/1 var(--serif); color: var(--mint); letter-spacing: 
 /* ── Ticker ─────────────────────────────────────────── */
 .ticker-wrap { margin-top: clamp(1.4rem, 3vw, 2.4rem); padding-block: clamp(1.1rem, 2.6vw, 2.1rem); overflow: clip }
 .ticker { width: 104%; margin-left: -2%; border-block: 1px solid var(--line); background: #0a1315; overflow: clip; transform: rotate(-2deg) }
-.ticker-track { display: flex; align-items: center; gap: 1.5rem; width: max-content; padding-block: .8rem; color: #8ba09b; font: .66rem/1 var(--mono); text-transform: uppercase; letter-spacing: .18em }
+.ticker-track { display: flex; padding-block: .8rem; color: #8ba09b; font: .66rem/1 var(--mono); text-transform: uppercase; letter-spacing: .18em }
+/* Each copy covers the strip on its own and includes half the item gap at either edge. */
+.ticker-group { display: flex; flex: none; width: max-content; min-width: 100%; align-items: center; justify-content: space-around; gap: 1.5rem; padding-inline: .75rem; white-space: nowrap }
 .ticker-track i { color: var(--mint); font-style: normal }
-.ticker:hover .ticker-track { animation-play-state: paused }
+.ticker:hover .ticker-group { animation-play-state: paused }
 
 /* ── Section furniture ─────────────────────────────── */
 .overline { margin: 0 0 .85rem; color: var(--mint); font: 600 .66rem/1.5 var(--mono); text-transform: uppercase; letter-spacing: .16em }
@@ -628,7 +630,7 @@ html.has-cursor:has(dialog[open]) .cursor { display: none }
 @keyframes beacon { 0% { opacity: .85; transform: scale(.65) } 85%, 100% { opacity: 0; transform: scale(1.3) } }
 @keyframes rise-in { from { opacity: 0; transform: translateY(14px) } to { opacity: 1; transform: none } }
 @keyframes fade-in { from { opacity: 0 } to { opacity: 1 } }
-@keyframes marquee { to { transform: translateX(-50%) } }
+@keyframes marquee { to { transform: translateX(-100%) } }
 @keyframes ping { 0% { box-shadow: 0 0 0 0 rgb(165 234 210 / 45%) } 70%, 100% { box-shadow: 0 0 0 7px rgb(165 234 210 / 0%) } }
 @keyframes blink { 50% { opacity: 0 } }
 @keyframes shine { from { background-position: 200% 0 } to { background-position: -200% 0 } }
@@ -640,7 +642,7 @@ html.has-cursor:has(dialog[open]) .cursor { display: none }
 @media (prefers-reduced-motion: no-preference) {
   .pulse-dot { animation: ping 2.4s ease-out infinite }
   .caret { animation: blink 1.1s steps(1) infinite }
-  .ticker-track { animation: marquee 42s linear infinite }
+  .ticker-group { animation: marquee 42s linear infinite }
   .footer-mark.is-visible .wave-a { animation: liquid-drift 11s linear infinite }
   .footer-mark.is-visible .wave-b { animation: liquid-drift 17s linear infinite reverse }
   .packet { transform-box: fill-box; transform-origin: center; animation: beacon 2.2s ease-out infinite; animation-play-state: paused }
