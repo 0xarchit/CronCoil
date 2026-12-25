@@ -45,7 +45,8 @@ test('landing loader hands off to one fixed WebGL scene that persists while scro
     });
     t.after(() => browser.close());
 
-    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 2 });
+    page.setDefaultTimeout(8000);
     const shaderErrors = [];
     page.on('console', message => {
       if (message.type() === 'error' && message.text().includes('WebGLProgram')) shaderErrors.push(message.text());
@@ -53,10 +54,16 @@ test('landing loader hands off to one fixed WebGL scene that persists while scro
     await page.addInitScript(() => {
       const times = window.loaderTestTimes = {};
       window.backdropDraws = 0;
+      window.railDraws = 0;
       const drawArrays = WebGL2RenderingContext.prototype.drawArrays;
+      const drawElements = WebGL2RenderingContext.prototype.drawElements;
       WebGL2RenderingContext.prototype.drawArrays = function (...args) {
         if (this.canvas.id === 'coil-canvas') window.backdropDraws++;
         return drawArrays.apply(this, args);
+      };
+      WebGL2RenderingContext.prototype.drawElements = function (...args) {
+        if (this.canvas.id === 'scroll-rail') window.railDraws++;
+        return drawElements.apply(this, args);
       };
       new MutationObserver(() => {
         const now = performance.now();
@@ -88,6 +95,10 @@ test('landing loader hands off to one fixed WebGL scene that persists while scro
     three.resolve();
     await page.locator('#loader.art-ready').waitFor();
     await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForFunction(() => {
+      const canvas = document.querySelector('#loader-canvas');
+      return canvas && canvas.width > canvas.clientWidth * 1.5 && canvas.width * canvas.height <= 1000000;
+    });
     await page.waitForFunction(() => document.querySelector('.loader-stroke path').getAttribute('d').includes(' h'));
     assert.equal(await page.locator('.loader-stroke path[data-original]').count(), 1);
     assert.equal(await page.locator('.loader-copy').evaluate(copy => getComputedStyle(copy).opacity), '1');
@@ -120,8 +131,13 @@ test('landing loader hands off to one fixed WebGL scene that persists while scro
       return [top, left, width, height, getComputedStyle(canvas).pointerEvents];
     });
     assert.deepEqual(viewport, [0, 0, 390, 844, 'none']);
-    await page.locator('#scroll-rail').click({ position: { x: 10, y: 650 } });
+    const pixels = await backdrop.evaluate(canvas => [canvas.width, canvas.height]);
+    assert.ok(pixels[0] > 390 * 1.5 && pixels[0] * pixels[1] <= 1300000);
+    await page.waitForFunction(() => window.railDraws > 0);
+    const railDraws = await page.evaluate(() => window.railDraws);
+    await page.locator('canvas#scroll-rail').click({ position: { x: 10, y: 650 } });
     await page.waitForFunction(() => window.scrollY / (document.documentElement.scrollHeight - innerHeight) > 0.85);
+    await page.waitForFunction(previous => window.railDraws > previous, railDraws);
     assert.equal(await page.locator('#coil-canvas[data-background="original"]').count(), 1);
     assert.deepEqual(shaderErrors, []);
 

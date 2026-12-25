@@ -112,7 +112,6 @@ function onScroll() {
     const max = document.documentElement.scrollHeight - window.innerHeight;
     const ratio = max > 0 ? Math.min(1, Math.max(0, window.scrollY / max)) : 0;
     if (progressBar) progressBar.style.transform = `scaleX(${ratio})`;
-    rail?.style.setProperty('--rail-position', `${3 + ratio * 94}%`);
     masthead?.classList.toggle('is-scrolled', window.scrollY > 8);
     updateSpy();
   });
@@ -190,34 +189,12 @@ if (clock) {
 }
 
 /* ── Scroll rail and persistent WebGL background ──── */
-if (rail) {
-  const updateRail = () => {
-    document.documentElement.classList.toggle('has-rail', !reduced.matches);
-    onScroll();
-  };
-  document.addEventListener('croncoil:ready', () => {
-    updateRail();
-    reduced.addEventListener('change', updateRail);
-  }, { once: true });
-
-  const drag = event => {
-    const bounds = rail.getBoundingClientRect();
-    const ratio = Math.min(1, Math.max(0, ((event.clientY - bounds.top) / bounds.height - 0.03) / 0.94));
-    window.scrollTo({ top: ratio * (document.documentElement.scrollHeight - window.innerHeight), behavior: 'instant' });
-  };
-  rail.addEventListener('pointerdown', event => {
-    if (event.button !== 0) return;
-    rail.setPointerCapture(event.pointerId);
-    drag(event);
-  });
-  rail.addEventListener('pointermove', event => {
-    if (rail.hasPointerCapture(event.pointerId)) drag(event);
-  });
-}
-
 const canvas = document.querySelector('#coil-canvas');
 const hero = document.querySelector('.hero');
 document.addEventListener('croncoil:ready', () => {
-  if (reduced.matches || !canvas || !hero) return;
-  import('./scene.mjs').then(({ startCoil }) => startCoil(canvas, hero)).catch(() => {});
+  if (reduced.matches) return;
+  import('./scene.mjs').then(({ startCoil, startScrollRail }) => {
+    if (canvas && hero) startCoil(canvas, hero);
+    if (rail) startScrollRail(rail);
+  }).catch(() => {});
 }, { once: true });

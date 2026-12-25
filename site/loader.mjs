@@ -136,6 +136,8 @@ if (!loader || reduced.matches) {
   function hide() {
     clearTimeout(exitTimer);
     cancelAnimationFrame(frame);
+    // Finalize even if the fade timer fires before the browser paints another frame.
+    percent.textContent = '100%';
     resize.disconnect();
     artwork.abort();
     reduced.removeEventListener('change', motionChanged);

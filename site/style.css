@@ -614,13 +614,6 @@ html.has-rail::-webkit-scrollbar { display: none }
   touch-action: none;
 }
 html.has-rail #scroll-rail { opacity: 1; pointer-events: auto }
-#scroll-rail::before {
-  content: "";
-  position: absolute;
-  inset: 3% 11px;
-  background: repeating-linear-gradient(to bottom, #668f8377 0 1px, transparent 1px 11.75%), linear-gradient(#4f7f732c, #4f7f732c) center / 1px 100% no-repeat;
-}
-#scroll-rail span { position: absolute; top: var(--rail-position, 3%); left: 50%; width: 6px; height: 6px; border-radius: 50%; background: var(--amber); box-shadow: 0 0 0 3px rgb(165 234 210 / 20%); translate: -50% -50% }
 #scroll-rail:active { cursor: grabbing }
 @media (hover: none) {
   #scroll-rail { width: 22px }

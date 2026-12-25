@@ -67,6 +67,20 @@ export function startCoil(canvas, hero) {
   const teal = new THREE.Color('#3f8a75');
   const color = new THREE.Color();
 
+  // One small sprite rounds the particle edges at every resolution.
+  const sprite = document.createElement('canvas');
+  sprite.width = sprite.height = 32;
+  const surface = sprite.getContext('2d');
+  let particleMap = null;
+  if (surface) {
+    const disc = surface.createRadialGradient(16, 16, 10, 16, 16, 16);
+    disc.addColorStop(0, '#fff');
+    disc.addColorStop(1, '#fff0');
+    surface.fillStyle = disc;
+    surface.fillRect(0, 0, 32, 32);
+    particleMap = new THREE.CanvasTexture(sprite);
+  }
+
   const coilCount = compact ? 640 : 1400;
   const turns = 3.6;
   const positions = new Float32Array(coilCount * 3);
@@ -88,7 +102,8 @@ export function startCoil(canvas, hero) {
   coilGeometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
   coilGeometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
   const coilMaterial = new THREE.PointsMaterial({
-    size: compact ? 0.09 : 0.065,
+    size: compact ? 0.078 : 0.065,
+    map: particleMap,
     vertexColors: true,
     transparent: true,
     opacity: 0.92,
@@ -100,7 +115,7 @@ export function startCoil(canvas, hero) {
 
   // A lit knot gives the hero a real shaded 3D anchor, with a whisper of wireframe on top.
   const knotGroup = new THREE.Group();
-  const knotGeometry = new THREE.TorusKnotGeometry(2.0, 0.5, compact ? 120 : 200, compact ? 14 : 22, 2, 3);
+  const knotGeometry = new THREE.TorusKnotGeometry(2.0, 0.5, compact ? 160 : 200, compact ? 20 : 22, 2, 3);
   const knotMaterial = new THREE.MeshStandardMaterial({
     color: '#266b5d',
     roughness: 0.34,
@@ -146,6 +161,7 @@ export function startCoil(canvas, hero) {
   const ring = new THREE.Points(ringGeometry, new THREE.PointsMaterial({
     color: '#7fb9a7',
     size: 0.045,
+    map: particleMap,
     transparent: true,
     opacity: 0.5,
     depthWrite: false,
@@ -168,6 +184,7 @@ export function startCoil(canvas, hero) {
   group.add(new THREE.Points(dustGeometry, new THREE.PointsMaterial({
     color: '#5e9484',
     size: 0.03,
+    map: particleMap,
     transparent: true,
     opacity: 0.32,
     depthWrite: false,
@@ -196,14 +213,17 @@ export function startCoil(canvas, hero) {
   };
   let scale = 1;
   let narrow = compact;
-  let pixelBudget = lowPower ? 800000 : 2200000;
+  let reducedResolution = false;
 
   function resize() {
     const width = canvas.clientWidth;
     const height = canvas.clientHeight;
     if (!width || !height) return;
     narrow = width <= 760;
-    const ratio = Math.min(window.devicePixelRatio || 1, lowPower ? 1 : 1.4, Math.sqrt(pixelBudget / (width * height)));
+    // Small, high-density screens benefit from a sharper buffer while keeping fewer shader samples.
+    const pixelBudget = reducedResolution ? 800000 : narrow ? 1300000 : lowPower ? 800000 : 2200000;
+    const ratioLimit = narrow ? 2 : lowPower ? 1 : 1.4;
+    const ratio = Math.min(window.devicePixelRatio || 1, ratioLimit, Math.sqrt(pixelBudget / (width * height)));
     if (renderer.getPixelRatio() !== ratio) renderer.setPixelRatio(ratio);
     if (canvas.width !== Math.floor(width * ratio) || canvas.height !== Math.floor(height * ratio)) {
       renderer.setSize(width, height, false);
@@ -246,7 +266,9 @@ export function startCoil(canvas, hero) {
     const departure = smoothstep(heroExit, 0, 1);
     const drift = Math.sin(scroll * Math.PI * 2);
     const reading = departure * (1 - 0.52 * smoothstep(scroll, 0.8, 1));
-    const contrast = (1 - reading * 0.65) * (narrow ? 0.44 : 1);
+    const contrast = 1 - reading * 0.65;
+    const surfaceLight = contrast * (narrow ? 0.72 : 1);
+    const particleLight = contrast * (narrow ? 0.44 : 1);
 
     group.rotation.y = elapsed * 0.14 + pointer.x * 0.35 + scroll * 1.85;
     group.rotation.x = -0.1 + pointer.y * 0.16 + departure * 0.28;
@@ -262,14 +284,15 @@ export function startCoil(canvas, hero) {
     camera.position.set(pointer.x * 0.53, -pointer.y * 0.32 + scroll * 0.85, 15 + departure * 1.5 - scroll * 1.6);
     camera.lookAt(0, 0.15 * scroll, 0);
     camera.updateMatrixWorld();
-    keyLight.intensity = 3.2 * contrast;
-    rimLight.intensity = 2 * contrast;
-    coilMaterial.opacity = 0.76 * contrast;
-    knotMaterial.opacity = 0.84 * (0.43 + 0.57 * contrast);
+    keyLight.intensity = 3.2 * surfaceLight;
+    rimLight.intensity = 2 * surfaceLight;
+    coilMaterial.opacity = 0.76 * particleLight;
+    knotMaterial.opacity = 0.84 * (0.43 + 0.57 * surfaceLight);
+    knotWire.visible = !narrow;
     knotWire.material.opacity = 0.05 * contrast;
-    ring.material.opacity = 0.5 * contrast;
-    orbiter.material.opacity = 0.9 * contrast;
-    orbiterSmall.material.opacity = 0.75 * contrast;
+    ring.material.opacity = 0.5 * particleLight;
+    orbiter.material.opacity = 0.9 * particleLight;
+    orbiterSmall.material.opacity = 0.75 * particleLight;
 
     haloBasis.position.copy(group.position).multiplyScalar(0.7);
     haloBasis.position.z = -1.6;
@@ -282,10 +305,10 @@ export function startCoil(canvas, hero) {
     renderer.render(scene, camera);
     if (!backdrop.classList.contains('is-live')) backdrop.classList.add('is-live');
 
-    if (pixelBudget > 800000 && elapsed > 2) {
+    if (!reducedResolution && (narrow || !lowPower) && elapsed > 2) {
       slowFrames = frameTime > 0.024 ? slowFrames + 1 : Math.max(0, slowFrames - 2);
       if (slowFrames >= 40) {
-        pixelBudget = 800000;
+        reducedResolution = true;
         resize();
       }
     }
@@ -335,6 +358,7 @@ export function startCoil(canvas, hero) {
       geometry.dispose();
     }
     scene.traverse(object => object.material?.dispose());
+    particleMap?.dispose();
     renderer.dispose();
   };
 }
@@ -415,7 +439,8 @@ export function startLoaderArt(canvas, signal, onFirstFrame, onFailure) {
     const height = canvas.clientHeight;
     if (!width || !height) return;
     // The loading vignette is transient; a lower pixel ratio keeps it cheap.
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.2, Math.sqrt(1000000 / (width * height))));
+    const ratioLimit = width <= 760 ? 2 : 1.2;
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, ratioLimit, Math.sqrt(1000000 / (width * height))));
     renderer.setSize(width, height, false);
     const aspect = width / height;
     camera.aspect = aspect;
@@ -518,4 +543,129 @@ export function startLoaderArt(canvas, signal, onFirstFrame, onFailure) {
     raf = requestAnimationFrame(paint);
   }
   return true;
+}
+
+/**
+ * Replaces the native scrollbar with a small three.js rail.
+ * Hidden entirely when reduced motion is requested or WebGL is unavailable.
+ */
+export function startScrollRail(canvas) {
+  if (!canvas || reduced.matches) return () => {};
+  let renderer;
+  try {
+    renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, powerPreference: 'low-power' });
+  } catch {
+    return () => {};
+  }
+  renderer.setClearAlpha(0);
+
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(35, 1, 0.1, 50);
+  camera.position.z = 10;
+
+  const track = [];
+  for (let i = 0; i <= 64; i++) track.push(0, 3 - (i / 64) * 6, 0);
+  const trackGeometry = new THREE.BufferGeometry();
+  trackGeometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(track), 3));
+  scene.add(new THREE.Points(trackGeometry, new THREE.PointsMaterial({
+    color: '#4f7f73', size: 0.016, transparent: true, opacity: 0.6, depthWrite: false,
+  })));
+
+  const ticks = [];
+  for (let i = 0; i <= 8; i++) ticks.push(-0.05, 3 - i * 0.75, 0, 0.05, 3 - i * 0.75, 0);
+  const tickGeometry = new THREE.BufferGeometry();
+  tickGeometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(ticks), 3));
+  scene.add(new THREE.LineSegments(tickGeometry, new THREE.LineBasicMaterial({
+    color: '#668f83', transparent: true, opacity: 0.35,
+  })));
+
+  const spine = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.003, 0.003, 6, 5),
+    new THREE.MeshBasicMaterial({ color: '#3e6f63', transparent: true, opacity: 0.4 }),
+  );
+  scene.add(spine);
+
+  const thumb = new THREE.Group();
+  const gem = new THREE.Mesh(new THREE.OctahedronGeometry(0.075, 0), new THREE.MeshBasicMaterial({ color: '#ffc17c' }));
+  const halo = new THREE.Mesh(new THREE.TorusGeometry(0.09, 0.005, 6, 28), new THREE.MeshBasicMaterial({
+    color: '#a5ead2', transparent: true, opacity: 0.55,
+  }));
+  thumb.add(gem, halo);
+  scene.add(thumb);
+
+  const progress = () => {
+    const max = document.documentElement.scrollHeight - window.innerHeight;
+    return max > 0 ? Math.min(1, Math.max(0, window.scrollY / max)) : 0;
+  };
+  let target = progress();
+  let shown = target;
+  let frame = 0;
+  let running = false;
+
+  function paint() {
+    running = false;
+    const delta = target - shown;
+    if (Math.abs(delta) > 0.0004) {
+      shown += delta * 0.2;
+      thumb.position.y = (0.5 - shown) * 6;
+      gem.rotation.y += 0.08;
+      gem.rotation.x += 0.04;
+      halo.rotation.z += 0.03;
+      renderer.render(scene, camera);
+      running = true;
+      frame = requestAnimationFrame(paint);
+    } else {
+      shown = target;
+      thumb.position.y = (0.5 - shown) * 6;
+      renderer.render(scene, camera);
+    }
+  }
+
+  function kick() {
+    target = progress();
+    if (!running) {
+      running = true;
+      frame = requestAnimationFrame(paint);
+    }
+  }
+
+  function resize() {
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(rect.width, rect.height, false);
+    camera.aspect = rect.width / rect.height;
+    camera.updateProjectionMatrix();
+    kick();
+  }
+  const resizer = new ResizeObserver(resize);
+  resizer.observe(canvas);
+  resize();
+  document.documentElement.classList.add('has-rail');
+
+  window.addEventListener('scroll', kick, { passive: true });
+  window.addEventListener('resize', resize);
+
+  function drag(event) {
+    const rect = canvas.getBoundingClientRect();
+    const ratio = Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height));
+    window.scrollTo({ top: ratio * (document.documentElement.scrollHeight - window.innerHeight), behavior: 'instant' });
+    kick();
+  }
+  canvas.addEventListener('pointerdown', event => {
+    canvas.setPointerCapture(event.pointerId);
+    drag(event);
+  });
+  canvas.addEventListener('pointermove', event => {
+    if (canvas.hasPointerCapture(event.pointerId)) drag(event);
+  });
+
+  return () => {
+    cancelAnimationFrame(frame);
+    resizer.disconnect();
+    window.removeEventListener('scroll', kick);
+    window.removeEventListener('resize', resize);
+    document.documentElement.classList.remove('has-rail');
+    renderer.dispose();
+  };
 }
