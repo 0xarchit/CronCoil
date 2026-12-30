@@ -10,7 +10,7 @@ dist/
 .dev.vars.*
 !.dev.vars.example
 worker-configuration.d.ts
-__local__
+.local
 .archify
 tasks
 .agents
