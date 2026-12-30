@@ -719,7 +719,7 @@
           <dl class="details">
             <div><dt>Schedule</dt><dd>{details.scheduleDescription}<small>{details.schedule.timezone}</small></dd></div>
             <div><dt>Next run</dt><dd>{when(details.next, timezone)}</dd></div>
-            <div><dt>Request</dt><dd class="mono">{details.request.method} · {details.request.origin}</dd></div>
+            <div><dt>Request origin</dt><dd class="mono">{details.request.method} · {details.request.origin}</dd></div>
             {#if details.request.wakeCheck}<div><dt>Readiness</dt><dd>{details.request.wakeCheck === 'text' ? 'Response contains saved text' : 'Health endpoint returns 2xx'}</dd></div>{/if}
             <div><dt>Notifications</dt><dd>{details.notificationMode === 'custom' ? 'Custom policy' : details.notificationMode === 'off' ? 'Off' : 'Uses defaults'}</dd></div>
             <div><dt>Monitoring</dt><dd>{#if details.monitor.enabled}Enabled · {details.monitor.failureThreshold} failure{details.monitor.failureThreshold === 1 ? '' : 's'} · {details.monitor.recoveryThreshold} recovery success{details.monitor.recoveryThreshold === 1 ? '' : 'es'}{:else}Off{/if}

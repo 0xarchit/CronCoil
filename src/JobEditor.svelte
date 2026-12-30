@@ -502,6 +502,7 @@
     {/if}
     {#if draftJob && !editingRequest}
       <p class="mono">{draftJob.request.method} · {draftJob.request.origin}{draftJob.request.wakeCheck ? ' · Wake & Verify' : ''}</p>
+      <p class="help">Showing the request origin. CronCoil still sends the saved path and query.</p>
       {#if draftJob.request.wakeCheck === 'text'}<p class="help">Saved ready-text check is active.</p>{/if}
     {:else}
       <label>Request mode<select value={wakeCheck} onchange={selectCheck}>
@@ -514,7 +515,7 @@
           {#if wakeCheck}<input id="request-method" value="GET" readonly/>
           {:else}<select id="request-method" bind:value={request.method}>{#each methods as method}<option>{method}</option>{/each}</select>{/if}
         </div>
-        <label>Request URL<input type="url" bind:value={url} required={!draftJob} placeholder={draftJob ? draftJob.request.origin + ' (keep saved URL)' : 'https://api.example.com/task'}/></label>
+        <label>Request URL<input type="url" bind:value={url} required={!draftJob} placeholder={draftJob ? 'Leave blank to keep the full saved URL' : 'https://api.example.com/task'}/></label>
       </div>
       {#if wakeCheck === 'text'}
         <label>Ready text<input bind:value={readyText} maxlength="1024" required={savedCheck() !== 'text'}
