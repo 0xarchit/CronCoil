@@ -109,7 +109,7 @@ test('landing loader hands off to one fixed WebGL scene that persists while scro
       const end = path.getPointAtLength(path.getTotalLength());
       return [Math.abs(start.x - track.left), Math.abs(end.y - track.top - track.height / 2), end.x, track.right];
     });
-    assert.ok(alignment[0] < 1 && alignment[1] < 1 && alignment[2] <= alignment[3]);
+    assert.ok(alignment[0] < 1 && alignment[1] < 1 && alignment[2] <= alignment[3], 'Progress alignment: ' + alignment.join(', '));
     assert.equal(await page.locator('html.is-ready').count(), 0);
     heroImage.resolve();
     await page.locator('html.is-ready').waitFor();

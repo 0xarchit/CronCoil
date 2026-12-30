@@ -81,13 +81,7 @@ if (!loader || reduced.matches) {
     copy.style.opacity = smooth((t - 0.43) / 0.38);
   }
 
-  function paint(now) {
-    frame = 0;
-    const elapsed = Math.max(0, Math.min(1, (now - progress.start) / progress.duration));
-    shown = progress.from + (progress.to - progress.from) * (1 - (1 - elapsed) ** 3);
-    const label = String(Math.round(shown * 100)).padStart(3, '0') + '%';
-    if (percent.textContent !== label) percent.textContent = label;
-
+  function drawProgress(now) {
     if (phase === 'morph') {
       const t = Math.max(0, Math.min(1, (now - morphStart) / morphDuration));
       drawMorph(t);
@@ -96,6 +90,15 @@ if (!loader || reduced.matches) {
     if (phase === 'bar') {
       path.setAttribute('d', 'M' + layout.left + ' ' + layout.y + ' h' + layout.width * shown);
     }
+  }
+
+  function paint(now) {
+    frame = 0;
+    const elapsed = Math.max(0, Math.min(1, (now - progress.start) / progress.duration));
+    shown = progress.from + (progress.to - progress.from) * (1 - (1 - elapsed) ** 3);
+    const label = String(Math.round(shown * 100)).padStart(3, '0') + '%';
+    if (percent.textContent !== label) percent.textContent = label;
+    drawProgress(now);
     if (phase === 'morph' || elapsed < 1) requestFrame();
   }
 
@@ -111,7 +114,7 @@ if (!loader || reduced.matches) {
   const resize = new ResizeObserver(() => {
     if (phase === 'spiral') return;
     measure();
-    requestFrame();
+    drawProgress(performance.now());
   });
   resize.observe(loader);
   resize.observe(copy);
