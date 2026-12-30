@@ -32,6 +32,8 @@ const bindings = (version, install = uuid) => ({
 function fixture(opts = {}) {
   const blob = JSON.stringify({ ...bundle, statusEdgeCache: opts.statusEdgeCache });
   const writes = [], lines = [], probes = [], assetHashes = [], records = new Map(), backups = new Map(), quarantined = [];
+  const ownerBackups = new Map();
+  let liveOwnerToken;
   const workers = new Map([[account, [{ id: 'croncoil', tag: 'tag-a' }]], [other, [{ id: 'croncoil', tag: 'tag-b' }]]]);
   if (opts.empty) workers.set(account, []);
   if (opts.multi) workers.get(account).push({ id: 'croncoil-test', tag: 'tag-test' });
@@ -56,6 +58,10 @@ function fixture(opts = {}) {
         return value;
       },
       saveBackup: async value => backups.set(id + name, value),
+      replaceBackup: async value => backups.set(id + name, value),
+      ownerBackup: 'local-owner-token.json',
+      readOwnerBackup: async () => ownerBackups.get(id + name),
+      saveOwnerBackup: async value => ownerBackups.set(id + name, value),
       quarantineBackup: async () => {
         const value = backups.get(id + name);
         backups.delete(id + name);
@@ -72,6 +78,7 @@ function fixture(opts = {}) {
       const url = new URL(input);
       const releaseMetadata = JSON.stringify({ ...metadata, ...opts.metadata });
       if (url.host === 'api.github.com') {
+        assert.equal(opts.reset, undefined, 'owner rotation does not need a GitHub release');
         assert.equal(init.headers.authorization, undefined);
         const latestRequest = url.pathname === '/repos/0xarchit/CronCoil/releases/latest';
         if (!latestRequest && url.pathname !== '/repos/0xarchit/CronCoil/releases/tags/v' + release) return error(404);
@@ -92,6 +99,13 @@ function fixture(opts = {}) {
         return new Response(opts.badDigest ? blob.slice(0, -1) + ' ' : blob);
       }
       if (url.hostname.endsWith('.workers.dev')) {
+        if (url.pathname === '/api/v1/login') {
+          assert.equal(init.headers.origin, url.origin);
+          assert.equal(init.headers.authorization, undefined);
+          if (opts.reset.blockLogin) return new Response(null, { status: 503 });
+          if (JSON.parse(init.body).token !== liveOwnerToken) return Response.json({ code: 'credentials' }, { status: 401 });
+          return Response.json({ csrf: 'c'.repeat(43) });
+        }
         const pending = [...staged.keys()].some(version => url.hostname.startsWith(version.slice(0, 8) + '-'));
         if (!pending && opts.protectedLive &&
             (init.headers?.['CF-Access-Client-Id'] !== 'fixture' ||
@@ -136,6 +150,17 @@ function fixture(opts = {}) {
       const id = path.split('/')[2];
       if (/\/workers\/scripts$/.test(path)) return yes(workers.get(id));
       if (path.endsWith('/subdomain')) return yes({ enabled: true, subdomain: id === account ? 'personal' : 'team' });
+      if (path.endsWith('/secrets') && init.method === 'PUT') {
+        const pending = ownerBackups.get(account + 'croncoil').pending;
+        assert.deepEqual(JSON.parse(init.body), {
+          name: 'CRONCOIL_OWNER_TOKEN', type: 'secret_text', text: pending.token,
+        });
+        writes.push(path);
+        liveOwnerToken = pending.token;
+        deployment = 'owner-rotation';
+        if (opts.reset.lostReply) throw new Error('Response lost');
+        return yes({ name: 'CRONCOIL_OWNER_TOKEN', type: 'secret_text' });
+      }
       if (path.endsWith('/assets-upload-session')) {
         assetHashes.push(Object.values(JSON.parse(init.body).manifest)[0].hash);
         return yes({ jwt: 'asset-jwt', buckets: [assetHashes.slice(-1)] });
@@ -193,13 +218,41 @@ function fixture(opts = {}) {
       if (dependencies.failFirstDeploy) throw new Error('Deploy response lost');
     },
   };
-  return { dependencies, writes, lines, probes, records, backups, quarantined,
+  return { dependencies, writes, lines, probes, records, backups, quarantined, ownerBackups,
     active: () => current, setActive: (version, id = deployment) => { current = version; deployment = id; } };
 }
 
 const byAccount = ['--account', account, '--worker', 'croncoil'];
 const deploy = ['deploy', ...byAccount, '--yes'];
 const update = ['update', ...byAccount, '--expect-worker-tag', 'tag-a', '--yes'];
+const reset = ['reset-token', ...byAccount, '--expect-worker-tag', 'tag-a', '--yes'];
+
+test('owner reset saves before writing, changes only the owner secret, and preserves the encryption backup', async () => {
+  const mock = fixture({ reset: { lostReply: true } });
+  const key = Buffer.alloc(32, 33).toString('base64');
+  mock.backups.set(account + 'croncoil', { CRONCOIL_OWNER_TOKEN: 'a'.repeat(43), CRONCOIL_ENCRYPTION_KEY: key });
+  await run([...reset, '--dry-run'], mock.dependencies);
+  assert.deepEqual(mock.writes, []);
+  await run(reset, mock.dependencies);
+  const token = mock.ownerBackups.get(account + 'croncoil').CRONCOIL_OWNER_TOKEN;
+  assert.match(token, /^[\w-]{43}$/);
+  assert.notEqual(token, 'a'.repeat(43));
+  assert.deepEqual(mock.backups.get(account + 'croncoil'), { CRONCOIL_OWNER_TOKEN: token, CRONCOIL_ENCRYPTION_KEY: key });
+  assert.equal(mock.writes.length, 1);
+  assert.equal(mock.lines.some(line => line.includes(token)), false);
+});
+
+test('an unverified reset can recover without a second write or a previous credential backup', async () => {
+  const options = { blockLogin: true };
+  const mock = fixture({ reset: options });
+  await assert.rejects(run(reset, mock.dependencies), /could not be verified/);
+  const saved = mock.ownerBackups.get(account + 'croncoil');
+  options.blockLogin = false;
+  await run(reset, mock.dependencies);
+  assert.equal(mock.writes.length, 1);
+  assert.equal(mock.ownerBackups.get(account + 'croncoil').CRONCOIL_OWNER_TOKEN, saved.pending.token);
+  assert.equal(mock.backups.size, 0);
+});
 
 test('packed deploy uses an empty account, journals credentials, and verifies a lost deploy reply', async () => {
   const mock = fixture({ empty: true });

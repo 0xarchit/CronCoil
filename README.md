@@ -87,6 +87,8 @@ To inspect the target without deploying, run `npx croncoil@latest update --dry-r
 
 Use the CLI to manage this Worker. If you connect it to Git, future builds from that repository can overwrite the CLI deployment.
 
+Lost the dashboard login token? Run `npx croncoil@latest reset-token --worker YOUR_WORKER_NAME` with Cloudflare access to that Worker. Save the replacement from the file printed by the CLI. [Token reset guide](cli/README.md#reset-the-dashboard-login-token)
+
 ## Technical overview
 
 <a href=".github/assets/croncoil-architecture.svg">

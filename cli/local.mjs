@@ -338,12 +338,17 @@ export function localState(env) {
       if (!token) throw new Error('Could not acquire ' + lockPath + '. Another operation may own it.');
       activeLocks.set(lockPath, token);
       const backup = join(directory, worker + '.secrets.json');
+      const ownerBackup = join(directory, worker + '.owner-token.json');
       const recordPath = join(directory, worker + '.json');
       try {
         return await run({
           backup,
           readBackup: () => read(backup),
           saveBackup: value => writeAtomically(backup, value, { overwrite: false, mode: 0o600 }),
+          replaceBackup: value => writeAtomically(backup, value),
+          ownerBackup,
+          readOwnerBackup: () => read(ownerBackup),
+          saveOwnerBackup: value => writeAtomically(ownerBackup, value),
           quarantineBackup: async () => {
             const invalid = backup + '.invalid-' + Date.now();
             try { await rename(backup, invalid); return invalid; }

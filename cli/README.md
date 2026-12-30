@@ -1,6 +1,6 @@
 # CronCoil CLI
 
-Install and update CronCoil in your own Cloudflare account. You need Node.js 24 and an enabled `workers.dev` subdomain.
+Install and manage CronCoil in your own Cloudflare account. You need Node.js 24 and an enabled `workers.dev` subdomain.
 
 ## Install
 
@@ -13,6 +13,16 @@ Sign in to Cloudflare when prompted, choose your account, and review the Worker 
 The backup contains both `CRONCOIL_OWNER_TOKEN` and `CRONCOIL_ENCRYPTION_KEY`. Store both values in your password manager; the encryption key cannot be recovered if the backup is lost. The CLI writes the backup and its update journal as owner-only files where the operating system supports permissions, using a temporary file and atomic rename or link. On a fresh deploy it validates the saved backup before continuing and moves an unusable leftover backup aside before generating new credentials.
 
 If a deploy or update stops while a Worker is pending verification, restore the printed credentials backup before rerunning the command. If the backup is missing or does not parse as a valid owner token and 32-byte base64 encryption key, the CLI reports the exact path and refuses to announce recovery. With no copy of the backup, those credentials cannot be recovered; remove the pending Worker or deploy again with a new Worker name. If a Worker already has a completed installation, use a new name rather than replacing it.
+
+## Reset the dashboard login token
+
+```sh
+npx croncoil@latest reset-token --worker croncoil
+```
+
+Replace `croncoil` with your Worker name. Sign in to Cloudflare with permission to edit the Worker and confirm the target. You can recover access without the old owner token. The reset signs out existing dashboard sessions and leaves your encryption key and saved jobs intact.
+
+Save the new token from the path printed by the CLI. If a valid credentials backup is available on this machine, the CLI updates it with the replacement token. Otherwise it writes an owner-token-only file. Rerun the same command if verification is interrupted. Use `--dry-run` to check the target without resetting it.
 
 ## Update
 

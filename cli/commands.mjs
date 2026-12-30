@@ -29,6 +29,7 @@ const help = [
   'CronCoil CLI',
   '  npx croncoil@latest deploy     Create a Worker in your Cloudflare account.',
   '  npx croncoil@latest update     Update a Worker installed by the CLI.',
+  '  npx croncoil@latest reset-token --worker croncoil  Reset the dashboard login token.',
   '  npx croncoil@latest update --worker croncoil --dry-run  Review a named Worker.',
   '',
   'Use Node.js 24 and enable a workers.dev subdomain in Cloudflare.',
@@ -40,7 +41,7 @@ const help = [
   'Options:',
   '  --account ID                  Select a Cloudflare account ID.',
   '  --worker NAME                 Select a Worker by name.',
-  '  --expect-worker-tag TAG       Pin the Worker identity for unattended updates.',
+  '  --expect-worker-tag TAG       Pin the Worker identity for unattended updates and token resets.',
   '  --yes                         Confirm with explicit account and Worker options.',
   '  --release VERSION             Choose a published Worker version, e.g. 0.2.3.',
   '  --version                     Print the CLI version.',
@@ -581,6 +582,88 @@ async function update(options, ctx) {
   });
 }
 
+async function resetToken(options, { api, account, io, state, env, fetcher }) {
+  const name = options.worker;
+  const worker = (await api.workers(account.id)).find(item => item.id === name);
+  if (!worker?.tag || (options['expect-worker-tag'] && worker.tag !== options['expect-worker-tag'])) {
+    throw new Error('Worker was not found or its identity does not match');
+  }
+  const url = await api.dashboard(account.id, name);
+  await state.lock(account.id, name, async journal => {
+    const baseline = await current(api, account.id, name, worker.tag);
+    if (baseline?.split) throw new Error('Resolve split production traffic before resetting the owner token');
+    if (!baseline?.managed) throw new Error('This Worker is not a managed CronCoil CLI installation');
+    checkBindings(baseline.bindings);
+    const record = await journal.readRecord();
+    requireKnownIdentity(record, worker, baseline);
+    if (record?.pending || record?.pendingVerification) throw new Error('Finish the pending deploy or update before resetting the owner token');
+
+    io.print('Account: ' + account.name + ' (' + account.id + ')');
+    io.print('Worker: ' + name + ' (' + worker.tag + ')');
+    io.print('Dashboard: ' + url + '/login');
+    if (options['dry-run']) {
+      io.print('Dry run complete. The owner token is unchanged.');
+      return;
+    }
+
+    const saved = await journal.readOwnerBackup();
+    const pending = saved?.pending;
+    if (saved && (saved.uuid !== baseline.uuid || saved.tag !== worker.tag ||
+        (pending && (!ownerTokenPattern.test(pending.token ?? '') || typeof pending.deployment !== 'string')))) {
+      throw new Error('Saved owner-token recovery data does not match this Worker: ' + journal.ownerBackup);
+    }
+    io.print(pending ? 'A previous reset is pending. This run will verify or retry the same token.'
+      : 'Resetting the dashboard token signs out existing sessions.');
+    await confirm(io, options.yes);
+    const token = pending?.token ?? randomBytes(32).toString('base64url');
+    const identity = { uuid: baseline.uuid, tag: worker.tag };
+
+    async function login() {
+      try {
+        const response = await fetcher(url + '/api/v1/login', {
+          method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
+          headers: { ...accessHeaders(env), origin: url, 'content-type': 'application/json' },
+          body: JSON.stringify({ token }),
+        });
+        const data = await response.json();
+        return response.status === 200 && ownerTokenPattern.test(data?.csrf ?? '') ? 'verified'
+          : response.status === 401 && data?.code === 'credentials' ? 'rejected' : 'unknown';
+      } catch { return 'unknown'; }
+    }
+
+    const recovery = () => new Error('The owner-token reset could not be verified. Rerun reset-token for the same Worker to recover. Backup: ' + journal.ownerBackup);
+    const previous = pending ? await login() : null;
+    if (previous !== 'verified') {
+      if (pending && (previous !== 'rejected' || pending.deployment !== baseline.deploymentId)) throw recovery();
+      await journal.saveOwnerBackup({ ...saved, ...identity, pending: { token, deployment: baseline.deploymentId } });
+      io.print('Owner-token recovery file: ' + journal.ownerBackup);
+      const before = await current(api, account.id, name, worker.tag);
+      if (!before?.managed || before.uuid !== baseline.uuid || before.deploymentId !== baseline.deploymentId) throw recovery();
+      await io.stage('Updating the owner token in Cloudflare.', async () => {
+        let failed = false;
+        try { await api.putOwnerToken(account.id, name, token); } catch { failed = true; }
+        for (let attempt = 0; attempt < 4; attempt++) {
+          if (attempt) await io.wait(1000);
+          if (await login() === 'verified') return;
+        }
+        if (failed) io.print('Cloudflare did not confirm the secret write.');
+        throw recovery();
+      });
+    }
+    const active = await current(api, account.id, name, worker.tag);
+    if (!active?.managed || active.uuid !== baseline.uuid || active.release !== baseline.release) throw recovery();
+    checkBindings(active.bindings, baseline);
+    const { keys } = await loadBackup(journal);
+    if (keys) await journal.replaceBackup({ ...keys, CRONCOIL_OWNER_TOKEN: token });
+    await journal.saveOwnerBackup({ ...identity, CRONCOIL_OWNER_TOKEN: token });
+    io.print('Owner token reset: ' + url + '/login');
+    io.print('Save the replacement token from: ' + (keys ? journal.backup : journal.ownerBackup));
+    if (io.interactive && !options.yes) {
+      try { if (io.copyOwnerToken(token)) io.print('Dashboard login token copied to clipboard.'); } catch {}
+    }
+  });
+}
+
 export async function run(args, overrides = {}) {
   const { values: options, positionals } = parseArgs({ args, allowPositionals: true, options: {
     account: { type: 'string' }, worker: { type: 'string' }, 'expect-worker-tag': { type: 'string' },
@@ -592,15 +675,18 @@ export async function run(args, overrides = {}) {
   io.print(wordmark);
   if (options.help || !positionals.length) return io.print(help);
   const [command] = positionals;
-  if (positionals.length !== 1 || !['deploy', 'update'].includes(command)) throw new Error(help);
+  if (positionals.length !== 1 || !['deploy', 'update', 'reset-token'].includes(command)) throw new Error(help);
   const env = overrides.env ?? process.env;
   const requested = options.account ?? env.CLOUDFLARE_ACCOUNT_ID;
   if ((options.account && env.CLOUDFLARE_ACCOUNT_ID && options.account !== env.CLOUDFLARE_ACCOUNT_ID) ||
       (requested !== undefined && !accountId.test(requested))) throw new Error('Cloudflare account ID is invalid or conflicts with the environment');
   if (options.worker !== undefined && !workerName.test(options.worker)) throw new Error('Invalid Worker name');
+  if (command === 'reset-token' && (!options.worker || options.release !== undefined)) {
+    throw new Error('Use reset-token --worker NAME. Token resets do not take a release version.');
+  }
   if ((options.yes || !io.interactive) && !options['dry-run'] &&
-      (!options.account || !options.worker || !options.yes || (command === 'update' && !options['expect-worker-tag']))) {
-    throw new Error('Unattended writes require --account, --worker, --yes and, for update, --expect-worker-tag');
+      (!options.account || !options.worker || !options.yes || (command !== 'deploy' && !options['expect-worker-tag']))) {
+    throw new Error('Unattended writes require --account, --worker, --yes and, for updates or token resets, --expect-worker-tag');
   }
   if (options.release !== undefined && !stableVersion(options.release)) throw new Error('Use --release MAJOR.MINOR.PATCH');
   const fetcher = overrides.fetcher ?? fetch;
@@ -608,11 +694,15 @@ export async function run(args, overrides = {}) {
   try {
     io.stage ??= stageOutput({ ...io, interactive: io.interactive && !options.yes }, process.stdout, env);
     io.print('CronCoil CLI ' + version);
-    const [release, latest] = await io.stage('Checking GitHub for the selected Worker release.', () => Promise.all([
-      loadRelease(options.release, version, fetcher),
-      options.release ? latestReleaseVersion(fetcher).catch(() => null) : null,
-    ]));
-    io.print('Latest Worker release: ' + (options.release ? latest ?? 'unavailable' : release.version));
+    let release;
+    if (command !== 'reset-token') {
+      const [selected, latest] = await io.stage('Checking GitHub for the selected Worker release.', () => Promise.all([
+        loadRelease(options.release, version, fetcher),
+        options.release ? latestReleaseVersion(fetcher).catch(() => null) : null,
+      ]));
+      release = selected;
+      io.print('Latest Worker release: ' + (options.release ? latest ?? 'unavailable' : release.version));
+    }
     io.print('Checking Cloudflare access and available accounts.');
     const token = await (overrides.authenticate ?? authenticate)(env, io.interactive && !options['dry-run'],
       message => io.print(message));
@@ -623,9 +713,9 @@ export async function run(args, overrides = {}) {
     if (!account || !accountId.test(account.id)) throw new Error('Cloudflare account was not found or is inaccessible');
     io.probe ??= (...probeArgs) => health(fetcher, ...probeArgs);
     io.wait ??= delay;
-    const ctx = { api, account, io, state: overrides.state ?? localState(env), release, env, token,
+    const ctx = { api, account, io, state: overrides.state ?? localState(env), release, env, token, fetcher,
       getBundle: () => loadBundle(release, fetcher), deployWorker: overrides.deployWorker ?? deployWithWrangler };
-    await (command === 'deploy' ? deploy : update)(options, ctx);
+    await (command === 'reset-token' ? resetToken : command === 'deploy' ? deploy : update)(options, ctx);
     io.print(links);
   } finally {
     removeSignalHandlers();

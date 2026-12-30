@@ -174,7 +174,10 @@ export function cloudflare(token, fetcher = fetch) {
     });
   }
 
-  return { accounts: () => list('/accounts'), workers, active, dashboard, previewUrls, version, stage, promote };
+  const putOwnerToken = (id, name, token) => result(workerPath(id, name) + '/secrets', {
+    method: 'PUT', body: { name: 'CRONCOIL_OWNER_TOKEN', type: 'secret_text', text: token },
+  });
+  return { accounts: () => list('/accounts'), workers, active, dashboard, previewUrls, version, stage, promote, putOwnerToken };
 }
 
 function normalizedExports(exports) {
