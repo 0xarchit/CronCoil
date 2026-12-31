@@ -366,6 +366,10 @@ test('T9 · legacy Worker storage contracts read and write state produced by the
   const notification = (await api('notifications', 'POST', {
     type: 'webhook', name: 'Rollback alerts', url: 'https://' + receiver + '/notify',
   })).result;
+  // The legacy job inherits workspace defaults, including for already-queued alerts.
+  assert.equal((await api('notifications/defaults', 'PUT', {
+    notificationIds: [notification.id], events: ['failure'], threshold: 3,
+  })).status, 200);
   assert.equal((await api('heartbeats', 'POST', { name: 'Rollback heartbeat', interval: 5, grace: 1 })).status, 201);
   assert.equal((await api('status-pages', 'POST', {
     title: 'Rollback page', published: true,
