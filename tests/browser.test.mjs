@@ -456,11 +456,14 @@ test('production dashboard schedules an India-time job that executes with the br
 test('request mode defaults, destination confirmation, and stale cached editors behave safely', { skip: !executablePath, timeout: 60_000 }, async t => {
   await bundleWorker();
   const other = 'other.example.com';
-  const mf = await runtime({ onFetch: () => new Response(null, { status: 204 }) });
+  const nextHost = 'next.example.com';
+  const relay = 'relay.example.com';
+  const mf = await runtime({ onFetch: () => new Response(null, { status: 204 }),
+    bindings: { CRONCOIL_PROXY_RELAY_URL: `https://${relay}/forward`, CRONCOIL_PROXY_RELAY_TOKEN: 'fixture-token' } });
   t.after(() => mf.dispose());
   const api = sessionClient(mf);
   await api('login', 'POST', { token: owner });
-  assert.equal((await putSettings(api, { ...(await api('settings')).result, allowlist: [receiver, other] })).status, 200);
+  assert.equal((await putSettings(api, { ...(await api('settings')).result, allowlist: [receiver, other, relay] })).status, 200);
   const editable = job => ({
     name: job.name, description: job.description, tags: job.tags, enabled: job.enabled,
     schedule: job.schedule, missed: job.missed, notificationMode: job.notificationMode,
@@ -569,7 +572,7 @@ test('request mode defaults, destination confirmation, and stale cached editors 
 
   const secretJob = await create('Destination change', {
     method: 'POST', auth: { type: 'bearer', token: 'synthetic-browser-secret' },
-    headers: [['x-api-key', 'synthetic-browser-header']], body: { type: 'json', value: '{"check":true}' },
+    headers: [['x-api-key', 'synthetic-browser-header']], body: { type: 'json', value: '{"check":true}' }, proxy: 'office',
   });
   await page.goto(origin + '/jobs/' + secretJob.id + '/edit');
   await page.getByLabel('Edit request', { exact: true }).check();
@@ -584,15 +587,27 @@ test('request mode defaults, destination confirmation, and stale cached editors 
   assert.equal(moved.request.hasAuth, false, 'Hidden saved request fields are dropped without confirmation');
 
   const keptJob = await create('Confirmed change', {
-    method: 'POST', auth: { type: 'bearer', token: 'synthetic-browser-secret' },
+    method: 'POST', auth: { type: 'bearer', token: 'synthetic-browser-secret' }, proxy: 'office',
   });
   await page.goto(origin + '/jobs/' + keptJob.id + '/edit');
   await page.getByLabel('Edit request', { exact: true }).check();
   await page.getByLabel('Request URL').fill('https://' + other + '/kept');
-  await page.getByRole('checkbox', { name: 'Keep saved request details for the new destination' }).check();
+  await carry.check();
+  await page.getByLabel('Request URL').fill('https://' + other + '/new-path');
+  assert.equal(await carry.isChecked(), true, 'Path-only changes keep confirmation');
+  await page.getByLabel('Request URL').fill('https://' + nextHost + '/kept');
+  await page.getByRole('button', { name: 'Approve ' + nextHost, exact: true }).click();
+  await page.getByText(`${nextHost} is approved.`, { exact: true }).waitFor();
+  assert.ok((await api('settings')).result.allowlist.includes(nextHost));
+  const consentForDifferentHost = await carry.isChecked();
+  await carry.check();
   await page.getByRole('button', { name: 'Save job' }).click();
-  await eventually(async () => (await api('jobs/' + keptJob.id)).result.request.origin === 'https://' + other);
-  assert.equal((await api('jobs/' + keptJob.id)).result.request.hasAuth, true, 'Confirmed destination changes keep saved fields');
+  await eventually(async () => (await api('jobs/' + keptJob.id)).result.request.origin === 'https://' + nextHost);
+  const kept = (await api('jobs/' + keptJob.id)).result.request;
+  assert.equal(kept.hasAuth, true, 'Confirmed destination changes keep saved fields');
+  assert.equal(kept.proxy, 'office');
+  assert.deepEqual({ inheritedProxy: moved.request.proxy ?? null, consentForDifferentHost },
+    { inheritedProxy: null, consentForDifferentHost: false });
   assert.deepEqual(errors, []);
 });
 

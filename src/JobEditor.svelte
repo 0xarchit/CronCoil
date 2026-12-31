@@ -132,7 +132,7 @@
   let replaceRules = $state(false);
   let editingRequest = $state(false);
   let approvingHost = $state(false);
-  let carryDestination = $state(false);
+  let confirmedOrigin = $state('');
   let issue = $state('');
   let previewIssue = $state('');
   let authDetails = $state<HTMLDetailsElement>();
@@ -147,11 +147,18 @@
   let waiting = $state(false);
   let previewing = $state(false);
   let formReady = $state(false);
-  let destinationChanged = $derived.by(() => {
-    if (!draftJob || !editingRequest) return false;
+  let replacementOrigin = $derived.by(() => {
+    if (!draftJob || !editingRequest) return '';
     const value = url.trim();
-    if (!value) return false;
-    try { return new URL(value).origin !== draftJob.request.origin; } catch { return false; }
+    if (!value) return '';
+    try {
+      const origin = new URL(value).origin;
+      return origin === draftJob.request.origin ? '' : origin;
+    } catch { return ''; }
+  });
+  let carryDestination = $derived(!!replacementOrigin && confirmedOrigin === replacementOrigin);
+  $effect(() => {
+    if (confirmedOrigin && confirmedOrigin !== replacementOrigin) confirmedOrigin = '';
   });
   function stateSnapshot() {
     return JSON.stringify({ form, request, url, headers, params, rules, unit, proxy, wakeCheck, readyText,
@@ -260,7 +267,7 @@
     replaceAuth = false;
     replaceRules = false;
     editingRequest = false;
-    carryDestination = false;
+    confirmedOrigin = '';
     preview = undefined;
     previewIssue = '';
     draftAnchor = undefined;
@@ -340,9 +347,11 @@
     const { method, timeout, follow, expected, retries, delay, exponential, idempotency, preview, retryWrites } = request;
     const req: Partial<RequestConfig> = {
       method, timeout, follow, expected, retries, delay, exponential, idempotency, preview,
-      retryWrites: retryWrites ?? false, proxy: proxy.trim() || null,
+      retryWrites: retryWrites ?? false,
     };
-    if (destinationChanged && carryDestination) req.confirmDestinationChange = true;
+    const proxyName = proxy.trim();
+    if (!replacementOrigin || carryDestination || proxyName !== savedProxy()) req.proxy = proxyName || null;
+    if (carryDestination) req.confirmDestinationChange = true;
     if (wakeCheck) {
       req.method = 'GET';
       req.body = { type: 'none', value: '' };
@@ -541,10 +550,11 @@
         <p class="help">Use a health URL that returns a 2xx status only when the app is ready.</p>
       {/if}
       <DestinationApproval {url} allowlist={settings.allowlist} bind:busy={approvingHost} {approveHost} editing={!!draftJob}/>
-      {#if destinationChanged}
+      {#if replacementOrigin}
         <div class="destination-approval">
-          <p class="help" role="status">Changing the destination clears saved headers, query parameters, body, authentication, assertions and Wake ready text unless you confirm.</p>
-          <label class="check"><input type="checkbox" bind:checked={carryDestination}/> Keep saved request details for the new destination</label>
+          <p class="help" role="status">Moving to <strong>{replacementOrigin}</strong> clears saved headers, query parameters, body, authentication, assertions, proxy, and Wake ready text unless you confirm. Replacement values you enter will be used.</p>
+          <label class="check"><input type="checkbox" checked={carryDestination}
+            onchange={(event) => confirmedOrigin = event.currentTarget.checked ? replacementOrigin : ''}/> Keep saved request details for the new destination</label>
         </div>
       {/if}
       {#if bodyAllowed}
@@ -557,7 +567,10 @@
       <details>
         <summary>Headers, query and proxy</summary>
         <label>HTTP proxy name (optional)<input bind:value={proxy} maxlength="64" placeholder="Leave blank for a direct request"/>
-          <small>Use a proxy name configured on your installation’s HTTP proxy relay.</small></label>
+          <small>Use a proxy name configured on your installation’s HTTP proxy relay.</small>
+          {#if replacementOrigin && !carryDestination && savedProxy() && proxy.trim() === savedProxy()}
+            <small>The saved proxy will be cleared for this destination.</small>
+          {/if}</label>
         <div class="fields">
           {#if draftJob}<label class="check"><input bind:checked={replaceHeaders} type="checkbox"/> Replace headers</label><label class="check"><input bind:checked={replaceQuery} type="checkbox"/> Replace query parameters</label>{/if}
           {#if !draftJob || replaceHeaders}<label>Headers<textarea bind:value={headers} rows="3" placeholder="Accept: application/json"></textarea><small>One name: value per line</small></label>{/if}
