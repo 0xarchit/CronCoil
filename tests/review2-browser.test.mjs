@@ -81,6 +81,22 @@ test('a test result clears on request edits and a collapsed required field is re
     await page.getByLabel('Request URL').fill('https://' + receiver + '/second');
     await result.waitFor({ state: 'detached' });
 
+    const intercepted = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    await page.route('**/api/v1/jobs/test', async route => {
+      const response = await route.fetch();
+      intercepted.resolve();
+      await release.promise;
+      await route.fulfill({ response });
+    }, { times: 1 });
+    await page.getByRole('button', { name: 'Test request', exact: true }).click();
+    try {
+      await intercepted.promise;
+      await page.getByLabel('Request URL').fill('https://' + receiver + '/third');
+    } finally { release.resolve(); }
+    await eventually(() => page.getByRole('button', { name: 'Test request', exact: true }).isEnabled());
+    assert.equal(await result.count(), 0);
+
     await page.getByText('Authentication', { exact: true }).click();
     await page.getByLabel('Authentication type').selectOption('bearer');
     await page.getByText('Authentication', { exact: true }).click();

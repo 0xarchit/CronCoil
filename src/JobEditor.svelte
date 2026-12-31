@@ -397,7 +397,8 @@
     }
   }
   let testingRequest = $state(false);
-  let testResult = $state<{ ok: boolean; status: number | null; duration: number; outcome: string; error: string | null; preview: string | null }>();
+  type RequestTestResult = { ok: boolean; status: number | null; duration: number; outcome: string; error: string | null; preview: string | null };
+  let testResult = $state<RequestTestResult>();
   let testedSnapshot = '';
   // A test result only describes the request it was run against (L10).
   $effect(() => {
@@ -411,13 +412,17 @@
     testingRequest = true;
     testResult = undefined;
     issue = '';
+    const snapshot = stateSnapshot();
     try {
       const payload = !draftJob || editingRequest ? buildRequestPayload() : {};
       const endpoint = draftJob ? `jobs/${draftJob.id}/test` : 'jobs/test';
-      testedSnapshot = stateSnapshot();
-      testResult = await api(endpoint, 'POST', { request: payload });
+      const result = await api<RequestTestResult>(endpoint, 'POST', { request: payload });
+      if (stateSnapshot() === snapshot) {
+        testedSnapshot = snapshot;
+        testResult = result;
+      }
     } catch (err) {
-      issue = message(err);
+      if (stateSnapshot() === snapshot) issue = message(err);
     } finally {
       testingRequest = false;
     }
