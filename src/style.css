@@ -450,6 +450,7 @@ summary { cursor: pointer; font-weight: 650; }
 .error, .notice { padding: .7rem .9rem; border-radius: var(--control-radius); }
 .stale-notice { background: var(--warning-bg); color: var(--warning); }
 .stale-notice button { margin-inline-start: .4rem; }
+.trigger-settings, .trigger-credentials { display: grid; gap: .6rem; min-width: 0; }
 .error button { margin-left: .5rem; min-height: 2rem; }
 .center-screen { display: grid; min-height: 100dvh; place-items: center; padding: 1rem; }
 .login { width: min(25rem, 100%); padding: 1.8rem; border-radius: var(--radius); border: 1px solid var(--border); background: var(--surface); box-shadow: var(--shadow); }

@@ -161,6 +161,12 @@ const migrations: Migration[] = [
   },
   // Partial index so the orphan-attempt check only touches unfinished rows (P1).
   'CREATE INDEX IF NOT EXISTS attempts_unfinished ON attempts(run_id) WHERE finished IS NULL',
+  // Preserve the manual source used by older Workers and record webhook origin separately.
+  db => {
+    if (!db.rows<{ name: string }>('PRAGMA table_info(runs)').some(column => column.name === 'triggered_by')) {
+      db.write('ALTER TABLE runs ADD COLUMN triggered_by TEXT');
+    }
+  },
 ];
 export type JobRow = {
   id: string; name: string; config: string; method: string; origin: string; has_auth: number;
@@ -537,11 +543,11 @@ export class Store {
     }
     const rows = outcome === 'unsuccessful'
       ? this.rows<Attempt>(['failure', 'interrupted'].map(kind => `SELECT * FROM (
-          SELECT a.*, r.state AS run_state FROM attempts a LEFT JOIN runs r ON r.id = a.run_id
+          SELECT a.*, r.state AS run_state, r.triggered_by AS triggeredBy FROM attempts a LEFT JOIN runs r ON r.id = a.run_id
           WHERE ${[...where, 'a.outcome = ?'].join(' AND ')} ORDER BY a.started DESC, a.id DESC LIMIT 26)`)
         .join(' UNION ALL ') + ' ORDER BY started DESC, id DESC LIMIT 26',
         ...['failure', 'interrupted'].flatMap(kind => [...values, kind]))
-      : this.rows<Attempt>(`SELECT a.*, r.state AS run_state FROM attempts a LEFT JOIN runs r ON r.id = a.run_id
+      : this.rows<Attempt>(`SELECT a.*, r.state AS run_state, r.triggered_by AS triggeredBy FROM attempts a LEFT JOIN runs r ON r.id = a.run_id
         ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
         ORDER BY a.started DESC, a.id DESC LIMIT 26`, ...values);
     const page = rows.slice(0, 25);
@@ -556,7 +562,7 @@ export class Store {
     const paged = !!id && id.length <= 64 && Number.isSafeInteger(previous);
     const query = `SELECT id, source, scheduled, finished, CASE WHEN state = 'missed' THEN 'cancelled' ELSE state END AS state,
       CASE WHEN state = 'missed' OR (state = 'cancelled' AND reason = 'Missed while the scheduler was inactive')
-        THEN 'missed' END AS scheduleOutcome, reason, response_ms AS responseMs, attempts, readiness FROM runs
+        THEN 'missed' END AS scheduleOutcome, reason, response_ms AS responseMs, attempts, readiness, triggered_by AS triggeredBy FROM runs
       WHERE job_id = ? AND source = ? AND finished >= ?${paged ? ' AND (finished, id) < (?, ?)' : ''}
       ORDER BY finished DESC, id DESC LIMIT 26`;
     const args = (kind: string) => [job, kind, since, ...(paged ? [previous, id] : [])];

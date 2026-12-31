@@ -236,6 +236,78 @@ test('bulk deletion uses a dashboard confirmation and preserves selection on can
     assert.equal((await api('jobs')).result.length, 0);
   });
 
+test('webhook trigger credentials can be copied, dismissed, rotated, and revoked',
+  { skip, timeout: 60_000 }, async t => {
+    await access(executablePath);
+    await bundleWorker();
+    const mf = await runtime({ onFetch: () => new Response(null, { status: 204 }) });
+    t.after(() => mf.dispose());
+    const api = sessionClient(mf);
+    await api('login', 'POST', { token: owner });
+    await api('settings', 'PUT', { ...(await api('settings')).result, allowlist: [receiver], saveWriteMode: false });
+    const created = await fixture(api, 'Webhook example');
+    assert.equal(created.status, 201);
+    const id = created.result.id;
+    const browser = await chromium.launch({ executablePath, headless: true });
+    t.after(() => browser.close());
+    const origin = (await mf.ready).origin;
+    const page = await open(browser, origin, { width: 390, height: 844 });
+    await page.addInitScript(() => {
+      let copied = '';
+      Object.defineProperty(navigator, 'clipboard', { value: {
+        writeText: async value => { copied = value; }, readText: async () => copied,
+      } });
+    });
+    await page.goto(origin + '/jobs/' + id);
+    await page.getByRole('button', { name: 'Generate trigger token' }).click();
+    const tokenInput = page.getByLabel('Trigger token', { exact: true });
+    const urlInput = page.getByLabel('Trigger URL', { exact: true });
+    const token = await tokenInput.inputValue();
+    const url = await urlInput.inputValue();
+    const trigger = async value => (await page.request.post(url, { headers: { authorization: `Bearer ${value}` } })).status();
+    await page.getByRole('button', { name: 'Copy trigger URL' }).click({ timeout: 3500 });
+    await eventually(async () => (await page.evaluate(() => navigator.clipboard.readText())) === url);
+    await page.getByRole('button', { name: 'Copy trigger token' }).click();
+    await eventually(async () => (await page.evaluate(() => navigator.clipboard.readText())) === token);
+    await page.getByRole('button', { name: 'Done', exact: true }).click();
+    await tokenInput.waitFor({ state: 'detached' });
+    assert.equal(await trigger(token), 202, 'A paused schedule still accepts an explicit webhook');
+    await eventually(async () => (await api('jobs/' + id)).result.last === 'success');
+
+    const rotate = page.getByRole('button', { name: 'Rotate trigger token' });
+    await rotate.click();
+    const rotation = page.getByRole('alertdialog', { name: 'Rotate trigger token?' });
+    await rotation.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await rotation.waitFor({ state: 'hidden' });
+    assert.equal(await trigger(token), 202, 'Cancelling rotation preserves the current token');
+    await eventually(async () => (await api('jobs/' + id + '/runs')).result.rows.length === 2);
+    await rotate.click();
+    await rotation.getByRole('button', { name: 'Rotate token', exact: true }).click();
+    const replacement = await tokenInput.inputValue();
+    assert.ok(replacement !== token);
+    assert.equal(await trigger(token), 401);
+    assert.equal(await trigger(replacement), 202);
+    await eventually(async () => (await api('jobs/' + id + '/runs')).result.rows.length === 3);
+    // Navigate within the app so a stale component state would reveal the token again.
+    await page.getByRole('link', { name: 'Jobs', exact: true }).click();
+    await page.getByRole('link', { name: 'Webhook example', exact: true }).click();
+    await page.getByRole('heading', { name: 'Webhook example', exact: true }).waitFor();
+    assert.equal(await tokenInput.count(), 0);
+    await page.getByRole('button', { name: 'Show history' }).click();
+    await page.getByText('Webhook', { exact: true }).first().waitFor();
+    await page.getByText('GET · webhook · attempt 1', { exact: true }).first().waitFor();
+
+    await page.getByRole('button', { name: 'Revoke trigger token' }).click();
+    const revocation = page.getByRole('alertdialog', { name: 'Revoke trigger token?' });
+    await revocation.getByRole('button', { name: 'Revoke token', exact: true }).click();
+    await page.getByRole('button', { name: 'Generate trigger token' }).waitFor();
+    assert.equal(await trigger(replacement), 401);
+    const lastToken = await api(`jobs/${id}/trigger-token`, 'POST');
+    assert.equal(lastToken.status, 200);
+    assert.equal((await api(`jobs/${id}`, 'DELETE')).status, 200);
+    assert.equal(await trigger(lastToken.result.token), 401);
+  });
+
 test('workspace export starts a real download', { skip, timeout: 60_000 }, async t => {
   await access(executablePath);
   await bundleWorker();

@@ -120,11 +120,11 @@ export class Queue {
       await this.db.storage.setAlarm(Math.max(now + 5, at));
     }
   }
-  enqueue(job: JobRow, source: RunRow['source'], scheduled: number, due: number) {
+  enqueue(job: JobRow, source: RunRow['source'], scheduled: number, due: number, triggeredBy: 'webhook' | null = null) {
     const id = crypto.randomUUID();
-    const inserted = this.db.write(`INSERT INTO runs (id, job_id, job_name, revision, source, scheduled, state)
-      VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(job_id, revision, source, scheduled) DO NOTHING`,
-      id, job.id, job.name, job.execution_revision, source, scheduled, 'queued');
+    const inserted = this.db.write(`INSERT INTO runs (id, job_id, job_name, revision, source, scheduled, state, triggered_by)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(job_id, revision, source, scheduled) DO NOTHING`,
+      id, job.id, job.name, job.execution_revision, source, scheduled, 'queued', triggeredBy);
     if (inserted) {
       this.db.write('INSERT INTO pending (run_id, due, attempt) VALUES (?, ?, 1)', id, due);
       return id;

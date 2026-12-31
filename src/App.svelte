@@ -151,6 +151,7 @@
   function syncRoute(scrollToTop = false) {
     confirmation?.close();
     route = path();
+    if (issuedTrigger && route !== '/jobs/' + issuedTrigger.jobId) issuedTrigger = undefined;
     routeSearch = location.search;
     if (route === '/jobs') {
       search = filter = resultFilter = '';
@@ -562,7 +563,7 @@
     try {
       const res = await api<{ token: string; url: string }>(`jobs/${job.id}/trigger-token`, 'POST');
       if (generation !== sessionGeneration) return;
-      issuedTrigger = { jobId: job.id, ...res };
+      if (route === '/jobs/' + job.id) issuedTrigger = { jobId: job.id, ...res };
       applyTriggerState(job.id, true);
     } catch (error) { if (generation === sessionGeneration) issue = message(error); }
     finally { if (generation === sessionGeneration) triggerBusy = false; }
@@ -580,6 +581,33 @@
       info = 'Webhook trigger revoked.';
     } catch (error) { if (generation === sessionGeneration) issue = message(error); }
     finally { if (generation === sessionGeneration) triggerBusy = false; }
+  }
+  function confirmTriggerChange(job: Job, command: 'rotate' | 'revoke', trigger: HTMLElement) {
+    const rotate = command === 'rotate';
+    confirmation?.show({
+      title: rotate ? 'Rotate trigger token?' : 'Revoke trigger token?',
+      description: rotate ? 'The current token stops working immediately. Update any clients that call this trigger.'
+        : 'The current token stops working immediately. Generate a new token to enable webhook triggers again.',
+      label: rotate ? 'Rotate token' : 'Revoke token',
+      trigger,
+      run: () => void (rotate ? generateTrigger(job) : revokeTrigger(job)),
+    });
+  }
+  async function copyTrigger(field: 'url' | 'token') {
+    const credential = issuedTrigger;
+    if (!credential) return;
+    const label = field === 'url' ? 'Trigger URL' : 'Trigger token';
+    try {
+      await navigator.clipboard.writeText(credential[field]);
+      if (issuedTrigger === credential) info = label + ' copied.';
+    } catch {
+      if (issuedTrigger === credential) issue = 'Clipboard unavailable. Select the ' + label.toLowerCase() + ' to copy it manually.';
+    }
+  }
+  async function dismissTrigger() {
+    issuedTrigger = undefined;
+    await tick();
+    document.getElementById('trigger-token-action')?.focus({ preventScroll: true });
   }
 </script>
 
@@ -762,19 +790,26 @@
               <div><dt>Usage ({settings.retention}d)</dt><dd>{details.usage.runsInRetention} runs ({details.usage.successesInRetention} succeeded · {details.usage.failuresInRetention} failed) · {details.usage.attemptsInRetention} attempts{details.usage.avgDurationMs !== null ? ` · avg ${details.usage.avgDurationMs} ms` : ''}</dd></div>
             {/if}
           </dl>
-          <div class="stack">
+          <div class="trigger-settings">
             <strong>Webhook trigger</strong>
             <p class="help">Trigger this job externally via <code>POST /api/v1/trigger/{details.id}</code> with a Bearer token.</p>
             {#if issuedTrigger?.jobId === details.id}
-              <div class="notice" role="status">
-                <p>Save this trigger token now — it will not be shown again.</p>
+              <div class="notice trigger-credentials" role="region" aria-label="New webhook trigger credentials">
+                <p>Save this trigger token now. Closing this panel hides it for good.</p>
                 <label>Trigger URL<input readonly value={issuedTrigger.url}/></label>
                 <label>Trigger token<input readonly value={issuedTrigger.token}/></label>
+                <div class="actions">
+                  <button type="button" onclick={() => copyTrigger('url')}>Copy trigger URL</button>
+                  <button type="button" onclick={() => copyTrigger('token')}>Copy trigger token</button>
+                  <button type="button" onclick={dismissTrigger}>Done</button>
+                </div>
               </div>
             {/if}
             <div class="actions">
-              <button type="button" disabled={triggerBusy} onclick={() => generateTrigger(details!)}>{details.hasTriggerToken ? 'Rotate trigger token' : 'Generate trigger token'}</button>
-              {#if details.hasTriggerToken}<button type="button" class="danger" disabled={triggerBusy} onclick={() => revokeTrigger(details!)}>Revoke trigger</button>{/if}
+              <button id="trigger-token-action" type="button" disabled={triggerBusy} onclick={event => details!.hasTriggerToken
+                ? confirmTriggerChange(details!, 'rotate', event.currentTarget) : generateTrigger(details!)}>{details.hasTriggerToken ? 'Rotate trigger token' : 'Generate trigger token'}</button>
+              {#if details.hasTriggerToken}<button type="button" class="danger" disabled={triggerBusy}
+                onclick={event => confirmTriggerChange(details!, 'revoke', event.currentTarget)}>Revoke trigger token</button>{/if}
             </div>
           </div>
           {#key details.id}<UpcomingRuns job={details}/>{/key}

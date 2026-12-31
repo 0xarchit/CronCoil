@@ -139,7 +139,7 @@
                   onclick={() => openAttempt(row.id)}><ChevronDown size={15}/></button>
                 <a class="row-link" href={'/jobs/' + row.job_id + '/history'} title="Open retained history for this job">{row.job_name}</a>
               </div>
-              <small>{row.method ?? 'Unknown method'} · {row.source} · attempt {row.attempt}</small></td>
+              <small>{row.method ?? 'Unknown method'} · {row.triggeredBy === 'webhook' ? 'webhook' : row.source} · attempt {row.attempt}</small></td>
             <td class="log-start" role="cell"><span class="mobile-label" aria-hidden="true">Started</span>{when(row.started, timezone)}</td>
             <td class="log-outcome" role="cell">
               <span class={'badge ' + (row.readiness === 'retrying' && (!row.run_state || row.run_state === 'queued') ? 'running' : row.outcome)}>

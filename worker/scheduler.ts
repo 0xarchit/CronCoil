@@ -962,7 +962,7 @@ export class Scheduler extends DurableObject<Env> {
           conflict('A run is already outstanding');
         }
         this.triggerRateLimit(Date.now());
-        return this.queue.enqueue(current, 'manual', now, now);
+        return this.queue.enqueue(current, 'manual', now, now, 'webhook');
       });
       return json({ id: run, queue: this.queue.status(this.required(triggerRoute[1]), Date.now()) }, 202);
     }

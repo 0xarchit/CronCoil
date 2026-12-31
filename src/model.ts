@@ -203,6 +203,7 @@ export function completedWithFailedRun(job: Pick<Job, 'state' | 'last'>): boolea
   return job.state === 'completed' && job.last !== null && job.last !== 'success';
 }
 export interface Attempt {
+  triggeredBy?: 'webhook' | null;
   method?: RequestConfig['method'] | null;
   id: string;
   run_id: string;
@@ -224,6 +225,7 @@ export interface Attempt {
   run_state?: 'queued' | 'success' | 'failure' | 'interrupted' | 'cancelled' | 'missed' | null;
 }
 export interface RunOutcome {
+  triggeredBy?: 'webhook' | null;
   id: string;
   source: 'scheduled' | 'manual';
   scheduled: number;

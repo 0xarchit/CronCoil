@@ -3,7 +3,7 @@ import { mkdtemp } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { before, test } from 'node:test';
 import { parseCurl } from '../src/curl.ts';
-import { bundleWorker, owner, putSettings, receiver, runtime, sessionClient } from './runtime.mjs';
+import { bundleWorker, eventually, owner, putSettings, receiver, runtime, sessionClient } from './runtime.mjs';
 
 before(bundleWorker);
 
@@ -60,7 +60,7 @@ test('usage views, readiness report, test requests, bulk controls, import/export
   assert.equal(readiness.result.ready, true);
   assert.equal(readiness.result.encryptionKeyValid, true);
   assert.equal(readiness.result.storageOk, true);
-  assert.equal(readiness.result.schemaVersion, 24);
+  assert.equal(readiness.result.schemaVersion, 25);
   const leanOverview = await api('analytics?dashboard=1&activity=1&usage=0');
   assert.equal(leanOverview.status, 200);
   assert.equal(leanOverview.result.usage, undefined);
@@ -129,6 +129,11 @@ test('usage views, readiness report, test requests, bulk controls, import/export
     method: 'POST', headers: { authorization: `Bearer ${trig.result.token}` },
   });
   assert.equal(okTrig.status, 202);
+  const { id: triggeredRunId } = await okTrig.json();
+  const triggeredRun = await eventually(async () => (await api(`jobs/${j1.result.id}/runs?source=manual`))
+    .result.rows.find(run => run.id === triggeredRunId));
+  assert.equal(triggeredRun.source, 'manual');
+  assert.equal(triggeredRun.triggeredBy, 'webhook');
 
   assert.equal((await api(`jobs/${j1.result.id}/trigger-token`, 'DELETE')).status, 200);
   const revokedTrig = await mf.dispatchFetch(`https://croncoil.example.com/api/v1/trigger/${j1.result.id}`, {

@@ -119,7 +119,7 @@
     {#if open}
       <div class="history-toolbar">
         <label>Run source<select value={source} onchange={event => changeSource(event.currentTarget.value)}>
-          <option value="">All runs</option><option value="scheduled">Scheduled runs</option><option value="manual">Manual runs</option>
+          <option value="">All runs</option><option value="scheduled">Scheduled runs</option><option value="manual">Manual and webhook runs</option>
         </select></label>
         <button type="button" disabled={loading} onclick={refreshHistory}>{loading ? 'Refreshing…' : 'Refresh history'}</button>
         {#if loadedAt}<span class="help">History refreshed {when(loadedAt, timezone)}</span>{/if}
@@ -146,7 +146,7 @@
                   <span class={'badge ' + run.state}>{outcomeText[run.scheduleOutcome ?? run.state]}</span>
                   <time datetime={new Date(run.finished).toISOString()}>{when(run.finished, timezone)}</time>
                 </button>
-                <small>{run.source === 'manual' ? 'Manual' : 'Scheduled'}</small>
+                <small>{run.triggeredBy === 'webhook' ? 'Webhook' : run.source === 'manual' ? 'Manual' : 'Scheduled'}</small>
               </div>
               {#if selected?.id === run.id}{@render inspection(selected)}{/if}
             </li>
