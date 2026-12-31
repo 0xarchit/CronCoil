@@ -77,6 +77,7 @@
   let deliveryLoading = $state(false);
   let deliveryRequest = 0;
   let deliveryAppended = false;
+  let deliveryRetryCursor: string | undefined;
   let selectedJobIds = $state<string[]>([]);
   let bulkBusy = $state(false);
   let triggerBusy = $state(false);
@@ -194,6 +195,7 @@
     deliveryLoading = false;
     deliveryRequest++;
     deliveryAppended = false;
+    deliveryRetryCursor = undefined;
     selectedJobIds = [];
     bulkBusy = false;
     triggerBusy = false;
@@ -338,8 +340,12 @@
             deliveries = deliveriesResult.value.deliveries;
             deliveryNext = deliveriesResult.value.next;
             deliveryIssue = '';
+            deliveryRetryCursor = undefined;
           }
-        } else if (deliveriesResult.state === 'failed' && deliveryRequest === deliveryAtStart) deliveryIssue = deliveriesResult.error;
+        } else if (deliveriesResult.state === 'failed' && deliveryRequest === deliveryAtStart && !deliveryAppended && !deliveryLoading) {
+          deliveryIssue = deliveriesResult.error;
+          deliveryRetryCursor = undefined;
+        }
       }
       if (!(cacheKey in loadedAt)) issue = '';
       loadedAt[cacheKey] = Date.now();
@@ -357,16 +363,23 @@
     const request = ++deliveryRequest;
     deliveryLoading = true;
     deliveryIssue = '';
+    deliveryRetryCursor = undefined;
     try {
       const page = await api<DeliveryPage>('notifications/deliveries?limit=15' + (cursor ? '&cursor=' + encodeURIComponent(cursor) : ''));
       if (request !== deliveryRequest) return;
       deliveries = cursor ? [...deliveries, ...page.deliveries] : page.deliveries;
       deliveryNext = page.next;
       deliveryAppended = !!cursor;
-    } catch (error) { if (request === deliveryRequest) deliveryIssue = message(error); }
+    } catch (error) {
+      if (request === deliveryRequest) {
+        deliveryIssue = message(error);
+        deliveryRetryCursor = cursor;
+      }
+    }
     finally { if (request === deliveryRequest) deliveryLoading = false; }
   }
   function refreshDeliveries() { void fetchDeliveries(); }
+  function retryDeliveries() { void fetchDeliveries(deliveryRetryCursor); }
   function loadMoreDeliveries() { if (deliveryNext) void fetchDeliveries(deliveryNext); }
   async function refresh() {
     if (refreshing) return;
@@ -846,7 +859,7 @@
         <header class="page-head"><h1>Settings</h1><button class="refresh icon" aria-label="Refresh settings" title="Refresh settings" disabled={refreshing} onclick={refresh}><RefreshCw class={refreshing ? 'spin' : ''} size={16}/></button></header>
         {#if '/settings' in loadedAt}
           <SettingsPanel {settings} {targets} defaults={notificationDefaults} {deliveries} {deliveryNext} {deliveryIssue} {deliveryLoading}
-            {refreshDeliveries} {loadMoreDeliveries}
+            {refreshDeliveries} {retryDeliveries} {loadMoreDeliveries}
             {savePreferences} {saveDefaults} {saveTarget} {removeTarget} revoke={() => sessionAction(true)}
             {density} {theme} {setTheme} {setDensity} {release}/>
         {/if}

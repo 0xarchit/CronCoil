@@ -1,16 +1,17 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { Bell, BellRing, Globe2, LoaderCircle, Package, Palette, Pencil, Save, Shield, Trash2 } from '@lucide/svelte';
   import { api, ApiFailure, message, when } from './client';
   import { clearDraft, mergeTyped, readDraft, saveDraft } from './drafts';
   import NotificationFields from './NotificationFields.svelte';
+  import ConfirmAction from './ConfirmAction.svelte';
   import type { Delivery, Notification, NotificationPolicy, ReadinessReport, Settings } from './model';
   type Theme = 'system' | 'light' | 'dark';
-  let { settings, targets, defaults, deliveries, deliveryNext, deliveryIssue, deliveryLoading, refreshDeliveries, loadMoreDeliveries, savePreferences, saveDefaults, saveTarget, removeTarget, revoke,
+  let { settings, targets, defaults, deliveries, deliveryNext, deliveryIssue, deliveryLoading, refreshDeliveries, retryDeliveries, loadMoreDeliveries, savePreferences, saveDefaults, saveTarget, removeTarget, revoke,
     density, theme, setTheme, setDensity, release }: {
     settings: Settings; targets: Notification[]; deliveries: Delivery[];
     deliveryNext: string | null; deliveryIssue: string; deliveryLoading: boolean;
-    refreshDeliveries: () => void; loadMoreDeliveries: () => void;
+    refreshDeliveries: () => void; retryDeliveries: () => void; loadMoreDeliveries: () => void;
     defaults: NotificationPolicy;
     savePreferences: (settings: Settings) => void; saveDefaults: (policy: NotificationPolicy) => void;
     saveTarget: (target: Notification) => void; removeTarget: (id: string) => void; revoke: () => Promise<void>;
@@ -44,6 +45,8 @@
   let policy = $state(initialDefaults());
   function newTarget(): Notification { return { id: '', name: '', type: 'webhook', url: '', token: '', chat: '' }; }
   let target = $state(newTarget());
+  let destinationName = $state<HTMLInputElement>();
+  let destinationConfirmation = $state<ConfirmAction>();
   let issue = $state('');
   let info = $state('');
   let deliveryTest = $state<{ id: string; text: string; failed?: boolean }>();
@@ -142,8 +145,10 @@
       saveTarget(saved);
     }, 'Destination saved.');
   }
-  function editDestination(item: Notification) {
+  async function editDestination(item: Notification) {
     target = { ...newTarget(), id: item.id, name: item.name, type: item.type, topicId: item.topicId };
+    await tick();
+    destinationName?.focus();
   }
   function testDestination(item: Notification) {
     return act('test', async () => {
@@ -156,14 +161,19 @@
       }
     });
   }
-  function removeDestination(item: Notification) {
-    if (!confirm('Remove ' + item.name + '?')) return;
-    return act('remove', async () => {
-      await api('notifications/' + item.id, 'DELETE');
-      if (target.id === item.id) target = newTarget();
-      policy.notificationIds = policy.notificationIds.filter(id => id !== item.id);
-      removeTarget(item.id);
-    }, 'Destination removed.');
+  function confirmRemoveDestination(item: Notification, trigger: HTMLElement) {
+    destinationConfirmation?.show({
+      title: 'Remove ' + item.name + '?',
+      label: 'Remove destination',
+      description: 'This removes the destination from alert policies and stops queued deliveries to it.',
+      trigger,
+      run: () => void act('remove', async () => {
+        await api('notifications/' + item.id, 'DELETE');
+        if (target.id === item.id) target = newTarget();
+        policy.notificationIds = policy.notificationIds.filter(id => id !== item.id);
+        removeTarget(item.id);
+      }, 'Destination removed.'),
+    });
   }
   function checkReadiness() {
     return act('readiness', async () => {
@@ -208,6 +218,7 @@
 
 {#if issue}<p class="error" role="alert">{issue}</p>{/if}
 {#if info}<p class="notice" role="status">{info}</p>{/if}
+<ConfirmAction bind:this={destinationConfirmation}/>
 <div class="settings-layout">
   <form class="panel section settings-preferences" aria-labelledby="settings-workspace" onsubmit={save}>
     <div class="settings-head">
@@ -315,7 +326,7 @@
               <div class="actions">
                 <button type="button" disabled={!!busy} aria-label={'Send test to ' + item.name} onclick={() => testDestination(item)}>Send test</button>
                 <button class="icon" type="button" disabled={!!busy} aria-label={'Edit ' + item.name} title="Edit" onclick={() => editDestination(item)}><Pencil size={16}/></button>
-                <button class="icon" type="button" disabled={!!busy} aria-label={'Remove ' + item.name} title="Remove" onclick={() => removeDestination(item)}><Trash2 size={16}/></button>
+                <button class="icon" type="button" disabled={!!busy} aria-label={'Remove ' + item.name} title="Remove" onclick={event => confirmRemoveDestination(item, event.currentTarget)}><Trash2 size={16}/></button>
               </div>
             </li>
           {:else}<li class="help">No notification destinations configured.</li>{/each}
@@ -324,7 +335,7 @@
       <form class="destination-editor" onsubmit={saveDestination} aria-label={target.id ? 'Edit notification destination' : 'New notification destination'}>
         <h3>{target.id ? 'Edit destination' : 'New destination'}</h3>
         <div class="fields">
-          <label>Name<input bind:value={target.name} maxlength="100" required/></label>
+          <label>Name<input bind:this={destinationName} bind:value={target.name} maxlength="100" required/></label>
           <label>Provider<select bind:value={target.type} disabled={!!target.id}><option value="webhook">Generic webhook</option><option value="discord">Discord</option><option value="telegram">Telegram</option></select></label>
           {#if target.type === 'telegram'}
             <label>Bot token<input type="password" bind:value={target.token} autocomplete="off" required={!target.id}
@@ -345,7 +356,7 @@
       <h3>Recent deliveries</h3>
       <button type="button" disabled={deliveryLoading || !!busy} onclick={refreshDeliveries}>{deliveryLoading ? 'Refreshing…' : 'Refresh deliveries'}</button>
     </div>
-    {#if deliveryIssue}<p class="error" role="alert">{deliveryIssue}<button type="button" disabled={deliveryLoading} onclick={refreshDeliveries}>Retry</button></p>{/if}
+    {#if deliveryIssue}<p class="error" role="alert">{deliveryIssue}<button type="button" disabled={deliveryLoading} onclick={retryDeliveries}>Retry</button></p>{/if}
     {#if deliveries.length}
       <ul class="plain-list" class:stale={!!deliveryIssue}>{#each deliveries as delivery (delivery.id)}
         <li><span>{delivery.name ?? 'Removed destination'} · {delivery.event}<small>{delivery.finished == null ? 'Pending' : delivery.error ?? 'Delivered'}</small></span><small>{when(delivery.finished, settings.timezone)}</small></li>

@@ -187,7 +187,9 @@ export async function notify(config: Notification, message: string, hosts: strin
       body: JSON.stringify(payload), signal: controller.signal }, false, hosts, own);
     await response.body?.cancel().catch(() => {});
     return { error: response.ok ? null : 'Notification returned HTTP ' + response.status };
-  } catch {
+  } catch (error) {
+    if (controller.signal.aborted) return { error: 'Notification timed out' };
+    if (error instanceof DestinationError || error instanceof DnsUnavailable) return { error: error.message };
     return { error: 'Notification could not be delivered' };
   } finally { clearTimeout(timer); }
 }

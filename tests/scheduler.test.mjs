@@ -397,6 +397,29 @@ test('webhook validation rejects bad URLs and can test delivery as the owner', a
   assert.deepEqual((await api('notifications')).result.deliveries, []);
 });
 
+test('Discord test sends suppress mentions and explain blocked destinations without exposing credentials', async t => {
+  const payloads = [];
+  const { api } = await setup(t, { onFetch: async request => {
+    payloads.push(await request.json());
+    return new Response('Provider body containing fixture-secret', { status: 403 });
+  } });
+  const created = await api('notifications', 'POST', {
+    name: 'Discord fixture', type: 'discord', url: 'https://' + receiver + '/webhook/fixture-secret',
+  });
+  assert.equal(created.status, 201);
+  const route = 'notifications/' + created.result.id + '/test';
+  const refused = await api(route, 'POST');
+  assert.equal(refused.status, 422);
+  assert.match(refused.result.message, /HTTP 403/);
+  assert.doesNotMatch(JSON.stringify(refused.result), /fixture-secret|Provider body/);
+  assert.deepEqual(payloads, [{ content: 'CronCoil test notification', allowed_mentions: { parse: [] } }]);
+  assert.equal((await putSettings(api, { ...(await api('settings')).result, allowlist: [] })).status, 200);
+  const blocked = await api(route, 'POST');
+  assert.equal(blocked.status, 422);
+  assert.match(blocked.result.message, /approved-host policy/);
+  assert.equal(payloads.length, 1);
+});
+
 test('proxy jobs use the authorized relay and still reject unapproved destinations', async t => {
   const gateway = 'relay.example.com';
   const secret = 'relay-fixture-secret';

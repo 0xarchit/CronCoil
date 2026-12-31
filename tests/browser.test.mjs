@@ -356,6 +356,79 @@ test('workspace preferences preserve concurrent saves and discard reverted draft
     assert.deepEqual((await api('settings')).result, saved);
   });
 
+test('notification destinations mask provider credentials, confirm removal, and retry older deliveries',
+  { skip: !executablePath, timeout: 45_000 }, async t => {
+    await bundleWorker();
+    const outbound = [];
+    const mf = await runtime({ onFetch: async request => {
+      outbound.push({ url: new URL(request.url).pathname, payload: await request.json() });
+      return new Response(null, { status: 204 });
+    } });
+    t.after(() => mf.dispose());
+    const api = sessionClient(mf);
+    assert.equal((await api('login', 'POST', { token: owner })).status, 200);
+    assert.equal((await putSettings(api, { ...(await api('settings')).result, allowlist: ['api.telegram.org'] })).status, 200);
+    const token = '123456:fixture-telegram-token';
+    const chat = '-1001234567890';
+    const destination = await api('notifications', 'POST', { name: 'Backup alerts', type: 'telegram', token, chat, topicId: 42 });
+    assert.equal(destination.status, 201);
+    assert.equal((await api('notifications/defaults', 'PUT', { notificationIds: [destination.result.id], events: ['failure'], threshold: 2 })).status, 200);
+    const browser = await chromium.launch({ executablePath });
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    const fixtureDelivery = number => ({ id: 'fixture-' + number, name: 'Delivery fixture ' + number,
+      event: 'failure', tries: 1, finished: Date.now(), error: null });
+    let failed = false;
+    await page.route(url => url.pathname === '/api/v1/notifications/deliveries', route => {
+      const cursor = new URL(route.request().url()).searchParams.get('cursor');
+      if (cursor === 'second') {
+        if (failed) return route.fulfill({ json: { deliveries: [fixtureDelivery(3)], next: null } });
+        failed = true;
+        return route.fulfill({ status: 503, json: { message: 'Temporary delivery history failure' } });
+      }
+      if (cursor === 'first') return route.fulfill({ json: { deliveries: [fixtureDelivery(2)], next: 'second' } });
+      return route.fulfill({ json: { deliveries: [fixtureDelivery(1)], next: 'first' } });
+    });
+    await page.goto((await mf.ready).origin);
+    await page.getByLabel('Owner token', { exact: true }).fill(owner);
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    await page.getByRole('link', { name: 'Settings', exact: true }).click();
+    const more = page.getByRole('button', { name: 'Load older deliveries' });
+    await more.click();
+    await page.getByText(/Delivery fixture 2/).waitFor();
+    await more.click();
+    const error = page.getByRole('alert').filter({ hasText: 'Temporary delivery history failure' });
+    await error.getByRole('button', { name: 'Retry', exact: true }).click();
+    await page.getByText(/Delivery fixture 3/).waitFor({ timeout: 3000 });
+    await page.getByText(/Delivery fixture 2/).waitFor();
+
+    await page.getByRole('button', { name: 'Edit Backup alerts' }).click();
+    const editor = page.getByRole('form', { name: 'Edit notification destination' });
+    assert.equal(await editor.getByLabel('Bot token').inputValue(), '');
+    assert.equal(await editor.getByLabel('Chat ID').inputValue(), '');
+    assert.equal(await editor.getByLabel('Topic ID (optional)').inputValue(), '42');
+    await editor.getByLabel('Topic ID (optional)').fill('43');
+    await editor.getByRole('button', { name: 'Save destination' }).click();
+    await page.getByText('Destination saved.', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Send test to Backup alerts' }).click();
+    await page.getByText('Test notification delivered.', { exact: true }).waitFor();
+    assert.deepEqual(outbound, [{ url: '/bot' + token + '/sendMessage', payload: {
+      chat_id: chat, text: 'CronCoil test notification', message_thread_id: 43,
+    } }]);
+
+    const remove = page.getByRole('button', { name: 'Remove Backup alerts' });
+    await remove.click();
+    const dialog = page.getByRole('alertdialog');
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    assert.equal((await api('notifications')).result.targets.length, 1);
+    await remove.click();
+    await dialog.getByRole('button', { name: 'Remove destination' }).click();
+    await page.getByText('Destination removed.', { exact: true }).waitFor();
+    const { result } = await api('notifications');
+    assert.deepEqual(result.targets, []);
+    assert.deepEqual(result.defaults.notificationIds, []);
+  });
+
 test('settings reports the installed release and distinguishes a stale readiness report from a live check',
   { skip: !executablePath, timeout: 40_000 }, async t => {
     await bundleWorker();
