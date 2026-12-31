@@ -90,6 +90,47 @@ test('a test result clears on request edits and a collapsed required field is re
     assert.equal(await token.evaluate(input => input.closest('details')?.open), true);
   });
 
+test('cURL import preserves the raw query, path, headers and payload through save and test',
+  { skip, timeout: 60_000 }, async t => {
+    await access(executablePath);
+    await bundleWorker();
+    const received = [];
+    const mf = await runtime({ onFetch: async req => {
+      received.push({ url: req.url, method: req.method, header: req.headers.get('x-example'),
+        auth: req.headers.get('authorization'), body: await req.text() });
+      return new Response(null, { status: 204 });
+    } });
+    t.after(() => mf.dispose());
+    const api = sessionClient(mf);
+    await api('login', 'POST', { token: owner });
+    await api('settings', 'PUT', { ...(await api('settings')).result, allowlist: [receiver] });
+    const browser = await chromium.launch({ executablePath, headless: true });
+    t.after(() => browser.close());
+    const origin = (await mf.ready).origin;
+    const page = await open(browser, origin);
+    await page.getByRole('link', { name: 'New job', exact: true }).click();
+    await page.getByLabel('Name', { exact: true }).fill('cURL fixture');
+    await page.getByLabel('Enable schedule').uncheck();
+    await page.getByRole('button', { name: 'Import cURL' }).click();
+    const url = 'https://' + receiver + '/docs/v1?part%3Done=%20a%20&part=two&part=three';
+    const body = '{"message":"hello 🌱"}';
+    await page.getByLabel('Paste cURL command').fill(`curl '${url}' -H 'X-Example: round-trip' -H 'Content-Type: application/json' -u 'fixture:password' -d '${body}'`);
+    await page.getByRole('button', { name: 'Apply cURL' }).click();
+    await page.getByRole('button', { name: 'Test request', exact: true }).click();
+    await page.getByText('Test succeeded').waitFor();
+    const expected = { url, method: 'POST', header: 'round-trip', auth: 'Basic ' + Buffer.from('fixture:password').toString('base64'), body };
+    assert.deepEqual(received, [expected]);
+
+    await page.getByRole('button', { name: 'Save job' }).click();
+    await page.getByRole('heading', { name: 'cURL fixture', exact: true }).waitFor();
+    await page.goto(page.url() + '/edit');
+    await page.getByRole('button', { name: 'Test request', exact: true }).click();
+    await page.getByText('Test succeeded').waitFor();
+    assert.deepEqual(received, [expected, expected]);
+    const [job] = (await api('jobs')).result;
+    assert.equal((await api(`jobs/${job.id}/runs`)).result.rows.length, 0);
+  });
+
 test('jobs show one accessible select-all at desktop and mobile widths',
   { skip, timeout: 60_000 }, async t => {
     await access(executablePath);

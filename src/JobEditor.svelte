@@ -377,7 +377,8 @@
       url = parsed.url;
       headers = parsed.headers.map(([k, v]) => `${k}: ${v}`).join('\n');
       replaceHeaders = true;
-      params = parsed.query.map(([k, v]) => `${k}=${v}`).join('\n');
+      // The imported URL already contains its query. Moving it into the line editor would re-encode it.
+      params = '';
       replaceQuery = true;
       request.body = parsed.body;
       replaceBody = true;

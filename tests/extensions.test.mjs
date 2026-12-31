@@ -14,8 +14,7 @@ test('parseCurl extracts method, URL, query, headers, auth, and body', () => {
     -H "X-Custom: yes" \\
     -d '{"ok":true}' -L -m 15`);
   assert.equal(post.method, 'POST');
-  assert.equal(post.url, 'https://api.example.com/v1/hooks');
-  assert.deepEqual(post.query, [['env', 'prod']]);
+  assert.equal(post.url, 'https://api.example.com/v1/hooks?env=prod');
   assert.deepEqual(post.auth, { type: 'bearer', token: 'secret-tok', username: '', password: '' });
   assert.deepEqual(post.headers, [['X-Custom', 'yes']]);
   assert.deepEqual(post.body, { type: 'json', value: '{"ok":true}' });

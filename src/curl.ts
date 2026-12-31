@@ -5,7 +5,6 @@ export interface ParsedCurl {
   method: RequestConfig['method'];
   url: string;
   headers: [string, string][];
-  query: [string, string][];
   body: RequestConfig['body'];
   auth: RequestConfig['auth'];
   /** The Idempotency-Key header was present; the control generates the value. */
@@ -215,10 +214,6 @@ export function parseCurl(input: string): ParsedCurl {
     warnings.push('The URL fragment (' + parsedUrl.hash + ') was removed because CronCoil cannot send it.');
     parsedUrl.hash = '';
   }
-  const query: [string, string][] = [];
-  for (const [k, v] of parsedUrl.searchParams.entries()) query.push([k, v]);
-  parsedUrl.search = '';
-
   if (headers.length > maxHeaders) throw new Error('Too many headers. CronCoil accepts up to ' + maxHeaders + ' request headers.');
 
   const hasData = dataParts.length > 0;
@@ -263,7 +258,6 @@ export function parseCurl(input: string): ParsedCurl {
     method,
     url: parsedUrl.toString(),
     headers: importedHeaders,
-    query,
     body,
     auth,
     ...(idempotency ? { idempotency } : {}),
