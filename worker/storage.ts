@@ -167,6 +167,10 @@ const migrations: Migration[] = [
       db.write('ALTER TABLE runs ADD COLUMN triggered_by TEXT');
     }
   },
+  // Alarms repeatedly look for exceptional state, which is usually absent.
+  `CREATE INDEX IF NOT EXISTS jobs_pending_failure ON jobs(id) WHERE pending_failure_id IS NOT NULL;
+   CREATE INDEX IF NOT EXISTS heartbeats_pending_failure ON heartbeats(id) WHERE pending_failure_id IS NOT NULL;
+   CREATE INDEX IF NOT EXISTS jobs_deleted ON jobs(id) WHERE deleted = 1;`,
 ];
 export type JobRow = {
   id: string; name: string; config: string; method: string; origin: string; has_auth: number;
