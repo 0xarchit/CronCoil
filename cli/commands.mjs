@@ -641,7 +641,16 @@ async function resetToken(options, { api, account, io, state, env, fetcher }) {
       if (!before?.managed || before.uuid !== baseline.uuid || before.deploymentId !== baseline.deploymentId) throw recovery();
       await io.stage('Updating the owner token in Cloudflare.', async () => {
         let failed = false;
-        try { await api.putOwnerToken(account.id, name, token); } catch { failed = true; }
+        try { await api.putOwnerToken(account.id, name, token); }
+        catch (error) {
+          if (error?.codes?.some(code => code === 10214 || code === 10215)) {
+            // Cloudflare rejected the write because it would deploy a different version.
+            await journal.saveOwnerBackup({ ...saved, ...identity, pending: undefined });
+            throw new Error('The latest Worker version is not deployed. Review Cloudflare Deployments before retrying the token reset.');
+          }
+          failed = true;
+          if (error?.codes?.length) io.print('Cloudflare secret write error codes: ' + error.codes.join(', '));
+        }
         for (let attempt = 0; attempt < 4; attempt++) {
           if (attempt) await io.wait(1000);
           if (await login() === 'verified') return;

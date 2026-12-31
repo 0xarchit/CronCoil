@@ -156,6 +156,7 @@ function fixture(opts = {}) {
           name: 'CRONCOIL_OWNER_TOKEN', type: 'secret_text', text: pending.token,
         });
         writes.push(path);
+        if (opts.reset.undeployed) return Response.json({ success: false, errors: [{ code: 10215 }] }, { status: 400 });
         liveOwnerToken = pending.token;
         deployment = 'owner-rotation';
         if (opts.reset.lostReply) throw new Error('Response lost');
@@ -252,6 +253,17 @@ test('an unverified reset can recover without a second write or a previous crede
   assert.equal(mock.writes.length, 1);
   assert.equal(mock.ownerBackups.get(account + 'croncoil').CRONCOIL_OWNER_TOKEN, saved.pending.token);
   assert.equal(mock.backups.size, 0);
+});
+
+test('owner reset diagnoses a rolled-back Worker and can retry after the deployment is resolved', async () => {
+  const options = { undeployed: true };
+  const mock = fixture({ reset: options });
+  await assert.rejects(run(reset, mock.dependencies), /latest Worker version is not deployed/);
+  assert.equal(mock.ownerBackups.get(account + 'croncoil').pending, undefined);
+  options.undeployed = false;
+  await run(reset, mock.dependencies);
+  assert.match(mock.ownerBackups.get(account + 'croncoil').CRONCOIL_OWNER_TOKEN, /^[\w-]{43}$/);
+  assert.equal(mock.writes.length, 2);
 });
 
 test('packed deploy uses an empty account, journals credentials, and verifies a lost deploy reply', async () => {

@@ -36,7 +36,8 @@ export function cloudflare(token, fetcher = fetch) {
     const data = await response.json().catch(() => null);
     if (!response.ok || data?.success !== true) {
       const codes = Array.isArray(data?.errors) ? data.errors.map(error => error.code).filter(Number.isInteger) : [];
-      throw new Error('Cloudflare API failed (HTTP ' + response.status + (codes.length ? ', codes ' + codes.join(', ') : '') + ')');
+      throw Object.assign(new Error('Cloudflare API failed (HTTP ' + response.status +
+        (codes.length ? ', codes ' + codes.join(', ') : '') + ')'), { codes });
     }
     return data;
   }
