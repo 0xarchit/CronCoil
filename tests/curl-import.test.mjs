@@ -18,6 +18,16 @@ function expectWarning(parsed, pattern) {
   assert.match(warningText(parsed), pattern, 'expected an import warning matching ' + pattern);
 }
 
+test('cURL timeout import preserves supported values and reports adjustments at both bounds', () => {
+  const command = seconds => parseCurl(`curl --max-time ${seconds} https://api.example.com/`);
+  assert.equal(command(0.1).timeout, 100);
+  assert.equal(command(30).timeout, 30_000);
+  assert.equal(command(0.05).timeout, 100);
+  expectWarning(command(0.05), /timeout.*100 ms/i);
+  assert.equal(command(31).timeout, 30_000);
+  expectWarning(command(31), /timeout.*30000 ms/i);
+});
+
 test('Authorization headers map to auth controls instead of reserved headers', () => {
   const bearer = parseCurl('curl -H "Authorization: Bearer secret-tok" https://api.example.com/');
   assert.deepEqual(bearer.auth, { type: 'bearer', token: 'secret-tok', username: '', password: '' });

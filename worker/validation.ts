@@ -1,4 +1,4 @@
-import { acceptsBody, defaultRequest, defaultSettings, effectiveRetryWrites, maxScheduleIntervalMinutes, methods, requestBodyLimit, wakeDefaults, type Assertion, type JobInput, type JobMonitorSettings, type NotificationPolicy, type RequestConfig, type Schedule, type Settings } from '../src/model';
+import { acceptsBody, defaultRequest, defaultSettings, effectiveRetryWrites, maxScheduleIntervalMinutes, methods, requestBodyLimit, requestTimeoutBounds, wakeDefaults, type Assertion, type JobInput, type JobMonitorSettings, type NotificationPolicy, type RequestConfig, type Schedule, type Settings } from '../src/model';
 import { meetsMinimumInterval } from './cadence';
 import { MAX_ALLOWLIST_HOSTS } from './limits';
 import { scheduleInfo } from './engine';
@@ -170,7 +170,7 @@ export function readRequest(input: unknown, current: RequestConfig | undefined, 
     return value[name] === true;
   };
   return { method, url, headers, query, body, auth, expected, assertions: rules, wake, ...(proxy ? { proxy } : {}),
-    timeout: integer(value.timeout, 'Timeout in milliseconds', 100, 30000),
+    timeout: integer(value.timeout, 'Timeout in milliseconds', requestTimeoutBounds.min, requestTimeoutBounds.max),
     follow: flag('follow', 'Follow redirects'), retries: integer(value.retries, 'Retry count', 0, 3),
     delay: integer(value.delay, 'Retry delay', 1000, 3600000), exponential: flag('exponential', 'Exponential retry'),
     idempotency: flag('idempotency', 'Idempotency key'), preview: flag('preview', 'Preview response'), retryWrites };

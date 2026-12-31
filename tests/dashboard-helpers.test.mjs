@@ -1,10 +1,21 @@
 // Code Review 2 UI fixes that can be exercised without a browser.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { localTime, when } from '../src/client.ts';
+import { api, localTime, requestTimeoutMs, when } from '../src/client.ts';
 import { parseCurl } from '../src/curl.ts';
 import { intervalInputFloor, restoredIntervalUnit } from '../src/editor.ts';
-import { completedWithFailedRun } from '../src/model.ts';
+import { completedWithFailedRun, requestTimeoutBounds } from '../src/model.ts';
+
+test('job request tests have time to receive the maximum upstream timeout result', async t => {
+  const timer = t.mock.method(AbortSignal, 'timeout', () => new AbortController().signal);
+  t.mock.method(globalThis, 'fetch', async () => Response.json({}));
+  await api('jobs/test', 'POST', {});
+  await api('jobs/fixture/test', 'POST', {});
+  await api('jobs');
+  assert.ok(timer.mock.calls[0].arguments[0] > requestTimeoutBounds.max);
+  assert.equal(timer.mock.calls[1].arguments[0], timer.mock.calls[0].arguments[0]);
+  assert.equal(timer.mock.calls[2].arguments[0], requestTimeoutMs);
+});
 
 test('Basic authorization headers are decoded into auth controls', () => {
   const parsed = parseCurl('curl -H "Authorization: Basic dXNlcjpwYXNz" https://api.example.com/');

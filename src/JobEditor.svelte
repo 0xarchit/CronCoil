@@ -8,7 +8,7 @@
   import DestinationApproval from './DestinationApproval.svelte';
   import NotificationFields from './NotificationFields.svelte';
   import RequestBodyEditor from './RequestBodyEditor.svelte';
-  import { acceptsBody, defaultRequest, maxScheduleIntervalMinutes, methods, requestBodyLimit, wakeDefaults, writeRequestMethod, type Assertion, type Job, type JobInput, type Notification, type NotificationPolicy, type RequestConfig, type Schedule, type Settings } from './model';
+  import { acceptsBody, defaultRequest, maxScheduleIntervalMinutes, methods, requestBodyLimit, requestTimeoutBounds, wakeDefaults, writeRequestMethod, type Assertion, type Job, type JobInput, type Notification, type NotificationPolicy, type RequestConfig, type Schedule, type Settings } from './model';
 
   let { job, settings, targets, defaults, saved, approveHost, back }: {
     job?: Job; settings: Settings; targets: Notification[]; saved: (job: Job) => void; back: string;
@@ -190,7 +190,7 @@
   async function validateRequestFields() {
     if (draftJob && !editingRequest) return true;
     if (!wakeCheck && !request.expected.trim()) return focusInvalid(timingDetails, 'request-expected');
-    if (!inRange(request.timeout, 100, 30000)) return focusInvalid(timingDetails, 'request-timeout');
+    if (!inRange(request.timeout, requestTimeoutBounds.min, requestTimeoutBounds.max)) return focusInvalid(timingDetails, 'request-timeout');
     if (!inRange(request.retries, 0, 3)) return focusInvalid(timingDetails, 'request-retries');
     if (!inRange(request.delay, 1000, 3600000)) return focusInvalid(timingDetails, 'request-delay');
     if (!draftJob || replaceAuth) {
@@ -594,7 +594,7 @@
       <details open={!!wakeCheck} bind:this={timingDetails}>
         <summary>{wakeCheck ? 'Timeout and cold-start retries' : 'Timeout, retries and assertions'}</summary>
         <div class="fields">
-          <label>Timeout (ms)<input id="request-timeout" type="number" min="100" max="30000" bind:value={request.timeout}/></label>
+          <label>Timeout (ms)<input id="request-timeout" type="number" min={requestTimeoutBounds.min} max={requestTimeoutBounds.max} bind:value={request.timeout}/></label>
           {#if !wakeCheck}<label>Expected statuses<input id="request-expected" bind:value={request.expected} placeholder="200-299, 404"/></label>{/if}
           <label>Retry count<input id="request-retries" type="number" min="0" max="3" bind:value={request.retries}/></label>
           <label>Retry delay (ms)<input id="request-delay" type="number" min="1000" max="3600000" bind:value={request.delay}/></label>

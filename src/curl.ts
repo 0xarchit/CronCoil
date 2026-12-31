@@ -1,4 +1,4 @@
-import type { RequestConfig } from './model';
+import { requestTimeoutBounds, type RequestConfig } from './model.ts';
 const curlMethods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'] as const;
 
 export interface ParsedCurl {
@@ -191,7 +191,11 @@ export function parseCurl(input: string): ParsedCurl {
       follow = true;
     } else if (token === '-m' || token === '--max-time') {
       const seconds = Number(nextValue(token));
-      if (Number.isFinite(seconds) && seconds > 0) timeout = Math.min(Math.max(Math.round(seconds * 1000), 1000), 25000);
+      if (Number.isFinite(seconds) && seconds > 0) {
+        const milliseconds = Math.round(seconds * 1000);
+        timeout = Math.min(Math.max(milliseconds, requestTimeoutBounds.min), requestTimeoutBounds.max);
+        if (timeout !== milliseconds) warnings.push(`The imported timeout was adjusted to ${timeout} ms.`);
+      }
     } else if (ignoredFlags[token]) {
       warnings.push(ignoredFlags[token]);
     } else if (!token.startsWith('-')) {

@@ -1,3 +1,5 @@
+import { requestTimeoutBounds } from './model.ts';
+
 let csrf = '';
 export function setCsrf(value: string) { csrf = value; }
 let sessionExpired: ((reason?: string) => void) | undefined;
@@ -16,8 +18,8 @@ export class ApiFailure extends Error {
 /** A stalled API call must never leave the dashboard loading forever (L24). */
 export const requestTimeoutMs = 30_000;
 export const timeoutMessage = 'CronCoil did not respond in time. Check your connection and try again.';
-function withTimeout(signal?: AbortSignal) {
-  const timeout = AbortSignal.timeout(requestTimeoutMs);
+function withTimeout(signal?: AbortSignal, milliseconds = requestTimeoutMs) {
+  const timeout = AbortSignal.timeout(milliseconds);
   return { signal: signal ? AbortSignal.any([signal, timeout]) : timeout, timedOut: () => timeout.aborted && !signal?.aborted };
 }
 let csrfRefresh: Promise<void> | undefined;
@@ -42,7 +44,9 @@ async function refreshCsrf() {
 }
 export async function api<T>(path: string, method = 'GET', input?: unknown, signal?: AbortSignal): Promise<T> {
   const requestCsrf = csrf;
-  const control = withTimeout(signal);
+  // Allow the Worker to reach the upstream deadline and return its diagnostics.
+  const jobTest = method === 'POST' && /^jobs(?:\/[^/]+)?\/test$/.test(path);
+  const control = withTimeout(signal, jobTest ? requestTimeoutBounds.max + 5_000 : requestTimeoutMs);
   let response: Response;
   try {
     response = await fetch('/api/v1/' + path, { method, credentials: 'same-origin',
