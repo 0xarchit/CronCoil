@@ -651,7 +651,7 @@
             <span class="toolbar-count" aria-live="polite">{shown.length === listed.length ? listed.length : shown.length + ' of ' + listed.length} {listed.length === 1 ? 'job' : 'jobs'}</span>
           </div>
           {#if selectedJobIds.length}
-            <div class="actions" role="region" aria-label="Bulk job actions">
+            <div class="actions bulk-job-actions" role="region" aria-label="Bulk job actions">
               <span>{selectedJobIds.length} selected</span>
               <button type="button" disabled={bulkBusy} onclick={() => runBulk('resume')}>Resume</button>
               <button type="button" disabled={bulkBusy} onclick={() => runBulk('pause')}>Pause</button>
@@ -676,7 +676,7 @@
               </tr></thead>
               <tbody role="rowgroup">{#each shown as job (job.id)}
                 <tr role="row">
-                  <td role="cell"><input type="checkbox" aria-label={'Select ' + job.name} checked={selectedJobIds.includes(job.id)} onchange={() => toggleJobSelection(job.id)}/></td>
+                  <td class="job-selection" role="cell"><input type="checkbox" aria-label={'Select ' + job.name} checked={selectedJobIds.includes(job.id)} onchange={() => toggleJobSelection(job.id)}/></td>
                   <td class="job-identity" role="cell"><a class="row-link" href={'/jobs/' + job.id}>{job.name}</a>
                     <small class="job-summary"><span class="method">{job.request.method}</span><span title={job.scheduleDescription}>{job.scheduleDescription}</span></small>
                   </td>

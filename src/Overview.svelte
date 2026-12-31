@@ -150,6 +150,7 @@
           {#if now}<small>{startsIn(job.next, now)}</small>{/if}</div></li>
     {/each}</ul>
   </section>
+  <div class="overview-support">
   {#if data.monitoring}
     <section class="panel section monitoring-panel">
       <div class="section-heading"><div><h2>Monitoring</h2><p class="help">Private incidents, heartbeats, and maintenance</p></div>
@@ -179,4 +180,5 @@
       </dl>
       {/if}
     </section>
+  </div>
 </div>

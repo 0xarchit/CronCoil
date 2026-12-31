@@ -103,7 +103,35 @@ input, textarea, select {
 select { appearance: auto; min-height: 2.5rem; }
 select:disabled { opacity: .7; }
 textarea { resize: vertical; }
-input[type="checkbox"] { width: 1rem; height: 1rem; accent-color: var(--accent); flex: none; }
+select:not([multiple], [size]) {
+  appearance: none;
+  padding-inline-end: 1.9rem;
+  background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+  background-position: right .95rem center, right .67rem center;
+  background-size: .28rem .28rem;
+  background-repeat: no-repeat;
+}
+input[type="checkbox"] {
+  appearance: none;
+  display: inline-grid;
+  place-items: center;
+  vertical-align: middle;
+  width: 1rem;
+  height: 1rem;
+  padding: 0;
+  flex: none;
+  border-color: var(--muted);
+  border-radius: .25rem;
+  cursor: pointer;
+}
+input[type="checkbox"]:checked, input[type="checkbox"]:indeterminate { background: var(--accent); border-color: var(--accent); }
+input[type="checkbox"]:checked::before { content: ''; width: .55rem; height: .32rem; border: solid var(--on-accent); border-width: 0 0 2px 2px; transform: translateY(-1px) rotate(-45deg); }
+input[type="checkbox"]:indeterminate::before { content: ''; width: .52rem; height: 2px; background: var(--on-accent); }
+input[type="checkbox"]:disabled { opacity: .6; cursor: default; }
+@media (forced-colors: active) {
+  select:not([multiple], [size]), input[type="checkbox"] { appearance: auto; background-image: none; }
+  input[type="checkbox"]::before { content: none !important; }
+}
 input::placeholder, textarea::placeholder { color: var(--muted); opacity: .9; }
 label { min-width: 0; font-weight: 580; }
 label:not(.check, .search) { display: grid; gap: .38rem; }
@@ -238,13 +266,8 @@ form > button { justify-self: start; }
 .stat p span { opacity: .7; }
 .stat h2 a { color: inherit; }
 .stat a:hover { color: var(--accent); }
-.overview-grid { display: grid; gap: 1.15rem; grid-template-columns: minmax(14.5rem, 1fr) minmax(0, 1.95fr); }
-.overview-grid > section { align-content: start; }
-@media (min-width: 1101px) {
-  .overview-grid { grid-template-rows: auto 1fr; }
-  .overview-grid .activity-panel { grid-column: 2; grid-row: 1 / span 2; }
-  .overview-grid .upcoming-panel { grid-column: 1; grid-row: 2; }
-}
+.overview-grid { display: grid; align-items: start; gap: 1.15rem; grid-template-columns: minmax(14.5rem, 1fr) minmax(0, 1.95fr); }
+.overview-support { display: grid; min-width: 0; gap: inherit; }
 .activity-head { align-items: flex-start; }
 .activity-head p { margin-top: .16rem; }
 .chart { --chart-height: 11.5rem; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .75rem; margin-top: .45rem; }
@@ -362,8 +385,9 @@ td small.job-summary { display: flex; gap: .36rem; align-items: baseline; }
 .badge.failure, .badge.interrupted, .error { background: var(--negative-bg); color: var(--negative); }
 .badge.paused, .badge.running, .badge.blocked { background: var(--warning-bg); color: var(--warning); }
 .toolbar { @apply flex flex-wrap items-center gap-2; padding: .78rem .95rem; }
-.toolbar-select-all { display: none; }
+.toolbar .toolbar-select-all { display: none; }
 .toolbar-count { margin-left: auto; color: var(--muted); font-size: .78rem; font-variant-numeric: tabular-nums; }
+.bulk-job-actions { padding: .65rem .95rem; border-block-start: 1px solid var(--border); }
 .search { display: flex; position: relative; align-items: center; color: var(--muted); min-width: min(100%, 12rem); }
 .search svg { position: absolute; left: .65rem; pointer-events: none; }
 .search input { width: min(18rem, 100%); padding-left: 2rem; min-height: 2.5rem; }
@@ -539,16 +563,17 @@ summary { cursor: pointer; font-weight: 650; }
   thead { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   /* The header select-all is clipped here, so keep it out of the tab order and use the toolbar control (L26). */
   thead .header-select { visibility: hidden; }
-  .toolbar-select-all { display: flex; }
+  .toolbar .toolbar-select-all { display: flex; }
   tbody tr { display: grid; gap: .45rem .75rem; padding: .8rem .95rem; border-top: 1px solid var(--border); }
   td { padding: 0; border-top: 0; min-width: 0; white-space: normal; }
   .mobile-label { display: block; color: var(--muted); font: 630 .68rem/1.3 system-ui, sans-serif; margin-bottom: .12rem; }
-  .jobs-table tr { grid-template-columns: minmax(0, 1fr) auto; }
-  .job-identity { grid-area: 1 / 1; }
+  .jobs-table tr { position: relative; grid-template-columns: minmax(0, 1fr) auto; }
+  .job-selection { position: absolute; inset-block-start: .87rem; inset-inline-start: .95rem; }
+  .job-identity { grid-area: 1 / 1; padding-inline-start: 1.65rem; }
   .job-state { grid-area: 1 / 2; justify-self: end; }
-  .job-next { grid-area: 2 / 1; }
+  .job-next { grid-area: 2 / 1 / 3 / -1; }
   .job-result { grid-area: 3 / 1; }
-  .job-actions { grid-area: 2 / 2 / span 2; align-self: end; }
+  .job-actions { grid-area: 3 / 2; align-self: end; }
   .job-actions .actions { justify-content: end; flex-wrap: nowrap; }
   .logs-table tr { grid-template-columns: minmax(0, 1.45fr) minmax(2rem, .62fr) minmax(4.25rem, .9fr); }
   .log-identity { grid-area: 1 / 1 / 2 / 3; }
@@ -603,7 +628,7 @@ summary { cursor: pointer; font-weight: 650; }
   .toolbar { padding: .7rem .82rem; }
   .toolbar select { max-width: 48%; }
   .toolbar-count { margin-left: 0; }
-  .job-actions .actions { display: grid; grid-template-columns: repeat(2, 2.75rem); justify-items: center; }
+  .job-actions .actions { gap: .35rem; }
   .run-time { max-width: 8.5rem; }
   .form-actions { bottom: max(.42rem, env(safe-area-inset-bottom)); }
   .editor-nav { gap: .3rem; }

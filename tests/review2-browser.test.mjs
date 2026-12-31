@@ -85,7 +85,7 @@ test('a test result clears on request edits and a collapsed required field is re
     assert.equal(await token.evaluate(input => input.closest('details')?.open), true);
   });
 
-test('on mobile the clipped header select-all leaves the tab order and the toolbar control is shown',
+test('jobs show one accessible select-all at desktop and mobile widths',
   { skip, timeout: 60_000 }, async t => {
     await access(executablePath);
     await bundleWorker();
@@ -98,15 +98,26 @@ test('on mobile the clipped header select-all leaves the tab order and the toolb
     const browser = await chromium.launch({ executablePath, headless: true });
     t.after(() => browser.close());
     const origin = (await mf.ready).origin;
-    const page = await open(browser, origin, { width: 390, height: 844 });
+    const page = await open(browser, origin);
 
     await page.goto(origin + '/jobs');
     await page.getByRole('table', { name: 'Scheduled jobs' }).waitFor();
     const header = page.locator('thead .header-select');
+    const toolbar = page.locator('.toolbar-select-all input');
+    const selectAll = page.getByRole('checkbox', { name: 'Select all visible jobs', exact: true });
+    assert.equal(await header.isVisible(), true);
+    assert.equal(await toolbar.isVisible(), false);
+    assert.equal(await selectAll.count(), 1);
+
+    await page.setViewportSize({ width: 320, height: 844 });
     assert.equal(await header.evaluate(input => getComputedStyle(input).visibility), 'hidden');
     assert.equal(await header.evaluate(input => { input.focus(); return input === document.activeElement; }), false);
-    const toolbar = page.locator('.toolbar-select-all input');
     assert.equal(await toolbar.isVisible(), true);
+    assert.equal(await selectAll.count(), 1);
+    const row = page.getByRole('row').filter({ hasText: 'Mobile selection' });
+    const checkbox = await row.getByRole('checkbox').boundingBox();
+    const name = await row.getByRole('link', { name: 'Mobile selection', exact: true }).boundingBox();
+    assert.ok(checkbox.x + checkbox.width <= name.x && Math.abs(checkbox.y - name.y) < 8);
     await toolbar.check();
     await page.getByRole('region', { name: 'Bulk job actions' }).waitFor();
     await page.getByText('1 selected', { exact: true }).waitFor();
