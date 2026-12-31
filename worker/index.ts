@@ -149,10 +149,11 @@ export default {
       const request = new Request(url.origin + url.pathname, {
         method: req.method, ...(client ? { headers: { 'cf-connecting-ip': client } } : {}),
       });
+      // The Workers Cache can serve a warmed GET for HEAD before the entrypoint runs.
+      if (req.method === 'HEAD') return publicStatus(request, env);
       try {
         const response = await ctx.exports.PublicStatus.fetch(request);
-        // A cached GET could answer a HEAD lookup; never forward its body on HEAD.
-        const result = new Response(req.method === 'HEAD' ? null : response.body, response);
+        const result = new Response(response.body, response);
         result.headers.delete('cache-tag');
         result.headers.delete('cloudflare-cdn-cache-control');
         return result;
