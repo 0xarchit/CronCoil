@@ -303,6 +303,7 @@ form > button { justify-self: start; }
 .run-summary { min-width: 0; overflow-wrap: anywhere; }
 .run-kind { padding-inline-start: 1.5rem; }
 .run-history { gap: 0; }
+.job-history { display: grid; gap: .8rem; }
 .run-history > div:not([hidden]) + div:not([hidden]) { display: grid; gap: .8rem; margin-top: .85rem; }
 .history-toolbar { display: flex; gap: .75rem; align-items: end; flex-wrap: wrap; }
 .history-toolbar label { min-width: 9.5rem; }
@@ -513,7 +514,7 @@ summary { cursor: pointer; font-weight: 650; }
 .trend-bars { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); align-items: end;
   gap: 2px; height: 7rem; border-bottom: 1px solid var(--border); }
 .trend-slot { height: 100%; display: grid; align-items: end; }
-.trend-bar { background: var(--accent); max-width: 1.4rem; width: 100%; margin-inline: auto; border-radius: .16rem .16rem 0 0; }
+.trend-bar { background: var(--accent); min-height: 2px; max-width: 1.4rem; width: 100%; margin-inline: auto; border-radius: .16rem .16rem 0 0; }
 .trend-values { padding: 0; list-style: none; }
 .trend-values li { display: flex; justify-content: space-between; gap: .5rem; padding-block: .3rem; border-bottom: 1px solid var(--border); }
 .operations-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; align-items: start; }
@@ -614,6 +615,7 @@ summary { cursor: pointer; font-weight: 650; }
   .outcome-mark { min-width: 2.75rem; }
 }
 @media (max-width: 470px) {
+  .job-history > .section-heading:has(> .help), .run-evidence > .section-heading { flex-direction: column; align-items: flex-start; }
   .dashboard-head .actions > :is(button, a) { min-height: 2.75rem; padding-inline: .53rem; }
   .dashboard-head .actions > .icon { min-width: 2.75rem; }
   .stat h2 { align-items: flex-start; }

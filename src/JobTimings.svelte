@@ -14,9 +14,9 @@
   let loading = $state(false);
   let request: AbortController | undefined;
   let scheduled = $derived(data?.filter(sample => sample.source === 'scheduled' && sample.attempt === 1) ?? []);
-  let trendRange = $state<HistoryRange>('7d');
+  let trendRange = $state<HistoryRange>();
   let trends = $state<Partial<Record<HistoryRange, TimingTrend>>>({});
-  let trend = $derived(trends[trendRange]);
+  let trend = $derived(trendRange ? trends[trendRange] : undefined);
   let trendLoading = $state(false);
   let trendIssue = $state('');
   let trendRequest: AbortController | undefined;
@@ -47,6 +47,9 @@
   function toggle() {
     open = !open;
     if (open && !data) void load();
+  }
+  function refreshTrend() {
+    if (trendRange) void loadTrend(trendRange, true);
   }
   async function loadTrend(range: HistoryRange, force = false) {
     trendRange = range;
@@ -87,8 +90,8 @@
       <div class="trend">
         <div class="section-heading"><h3>Latency trend</h3><RangePicker value={trendRange} label="Latency trend range" select={range => loadTrend(range)}/></div>
         {#if trendLoading}<p class="help" role="status">Loading retained latency…</p>{/if}
-        {#if trend?.at}<p class="help">Trend refreshed {when(trend.at, timezone)} <button type="button" disabled={trendLoading} onclick={() => loadTrend(trendRange, true)}><RefreshCw size={14} class={trendLoading ? 'spin' : ''}/> Refresh trend</button></p>{/if}
-        {#if trendIssue}<p class="error" role="alert">{trendIssue}<button type="button" onclick={() => loadTrend(trendRange, true)}>Retry</button></p>{/if}
+        {#if trend?.at}<p class="help">Trend refreshed {when(trend.at, timezone)} <button type="button" disabled={trendLoading} onclick={refreshTrend}><RefreshCw size={14} class={trendLoading ? 'spin' : ''}/> Refresh trend</button></p>{/if}
+        {#if trendIssue}<p class="error" role="alert">{trendIssue}<button type="button" onclick={refreshTrend}>Retry</button></p>{/if}
         {#if trend}
           <p class="help">{sampleCount} retained HTTP {sampleCount === 1 ? 'sample' : 'samples'} · window starts {when(trend.since, 'UTC')}</p>
           {#if sampleCount}

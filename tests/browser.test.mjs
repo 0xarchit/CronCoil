@@ -251,6 +251,7 @@ test('Jobs stays idle until manually refreshed and history loads on demand', { s
   await row.getByRole('link', { name: 'Edit Refresh fixture' }).waitFor();
   await row.getByRole('link', { name: 'Refresh fixture', exact: true }).click();
   await page.getByRole('heading', { name: 'Check history' }).waitFor();
+  await page.getByText(/1 dispatched attempt.*0 retained attempt records/).waitFor({ timeout: 3500 });
   assert.equal(historyReads, 0, 'Opening a job does not load run history');
   await page.getByRole('button', { name: 'Show history' }).click();
   await page.getByText('There are no completed runs in the retained history for this filter.').waitFor();
@@ -263,6 +264,12 @@ test('Jobs stays idle until manually refreshed and history loads on demand', { s
   await page.getByText('No completed attempts with recorded duration.').waitFor();
   await page.getByText('No first scheduled attempts were retained.').waitFor();
   assert.equal(historyReads, 4, 'One timing fetch supplies both charts');
+  const latencyRanges = page.getByRole('group', { name: 'Latency trend range' });
+  assert.equal(await latencyRanges.getByRole('button', { pressed: true }).count(), 0, 'The trend stays unselected until requested');
+  await latencyRanges.getByRole('button', { name: '7d' }).click();
+  await page.getByText('No retained HTTP attempt latency samples in this range.').waitFor();
+  await page.getByText(/1 retained finished run with response latency/).waitFor();
+  assert.equal(historyReads, 5);
 });
 
 test('production dashboard schedules an India-time job that executes with the browser closed',

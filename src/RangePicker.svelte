@@ -1,6 +1,6 @@
 <script lang="ts">
   import { historyRanges, type HistoryRange } from './model';
-  let { value, label, select }: { value: HistoryRange; label: string; select: (value: HistoryRange) => void } = $props();
+  let { value, label, select }: { value?: HistoryRange; label: string; select: (value: HistoryRange) => void } = $props();
 </script>
 
 <div class="range-picker" role="group" aria-label={label}>

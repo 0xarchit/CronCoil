@@ -141,6 +141,7 @@ export interface JobUsage {
   jobId: string;
   runsInRetention: number;
   attemptsInRetention: number;
+  dispatchedAttemptsInRetention?: number;
   successesInRetention: number;
   failuresInRetention: number;
   avgDurationMs: number | null;

@@ -267,6 +267,8 @@ test('run history keeps successful outcomes, paginates tied finish times, and sc
   assert.equal(details.run.state, 'success');
   assert.ok(details.run.responseMs >= 0);
   assert.equal(details.run.attempts, 1);
+  const { result: mixedUsage } = await after('usage?job=' + job.id);
+  assert.equal(mixedUsage.dispatchedAttemptsInRetention, undefined, 'Legacy runs without counts must not produce a partial total');
   const mixed = (await after(path)).result;
   assert.equal(mixed.rows[0].id, manual.id);
   assert.equal(mixed.rows[1].id, 'scheduled-29');

@@ -128,6 +128,8 @@ for (const saveWriteMode of [true, false]) {
       return result.last === 'success' && result;
     }, 5000);
     assert.equal(finished.queue.state, 'idle');
+    assert.equal(finished.usage.dispatchedAttemptsInRetention, 1);
+    assert.equal(finished.usage.attemptsInRetention, saveWriteMode ? 0 : 1);
     const runs = (await api('jobs/' + id + '/runs')).result.rows;
     assert.equal(runs.length, 1);
     assert.equal(runs[0].state, 'success');
@@ -168,6 +170,8 @@ for (const saveWriteMode of [true, false]) {
       return result.last === 'success' && result;
     }, 6000);
     assert.equal(finished.last, 'success');
+    assert.equal(finished.usage.dispatchedAttemptsInRetention, 3);
+    assert.equal(finished.usage.attemptsInRetention, saveWriteMode ? 2 : 3);
     const rows = (await api('logs?job=' + id)).result.rows;
     assert.ok(rows.length >= 1);
     assert.ok(rows.every(row => row.run_state === 'success'), 'Retry rows expose the parent run final state');

@@ -787,7 +787,12 @@
                 <small>Daily attempts used: {details.queue.budget.attemptsToday} of {details.queue.budget.dailyAttempts}</small></dd></div>
             {/if}
             {#if details.usage}
-              <div><dt>Usage ({settings.retention}d)</dt><dd>{details.usage.runsInRetention} runs ({details.usage.successesInRetention} succeeded · {details.usage.failuresInRetention} failed) · {details.usage.attemptsInRetention} attempts{details.usage.avgDurationMs !== null ? ` · avg ${details.usage.avgDurationMs} ms` : ''}</dd></div>
+              {@const usage = details.usage}
+              <div><dt>Usage ({settings.retention}d)</dt><dd>
+                {usage.runsInRetention} {usage.runsInRetention === 1 ? 'run' : 'runs'} ({usage.successesInRetention} succeeded · {usage.failuresInRetention} failed)
+                {#if usage.avgDurationMs !== null} · avg {usage.avgDurationMs} ms{/if}
+                <small>{#if usage.dispatchedAttemptsInRetention != null}{usage.dispatchedAttemptsInRetention} dispatched {usage.dispatchedAttemptsInRetention === 1 ? 'attempt' : 'attempts'}{' · '}{/if}{usage.attemptsInRetention} retained attempt {usage.attemptsInRetention === 1 ? 'record' : 'records'}</small>
+              </dd></div>
             {/if}
           </dl>
           <div class="trigger-settings">

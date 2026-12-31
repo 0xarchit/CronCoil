@@ -704,10 +704,11 @@ export class Store {
   }
   jobUsage(jobId: string, now: number, retention: number): JobUsage {
     const cutoff = now - retention * DAY;
-    const runs = this.one<{ total: number; successes: number; failures: number; avgDurationMs: number | null }>(`
+    const runs = this.one<{ total: number; successes: number; failures: number; avgDurationMs: number | null; dispatched: number | null }>(`
       SELECT COUNT(*) AS total,
         COALESCE(SUM(state = 'success'), 0) AS successes,
         COALESCE(SUM(state IN ('failure', 'interrupted')), 0) AS failures,
+        CASE WHEN COUNT(attempts) = COUNT(*) THEN COALESCE(SUM(attempts), 0) END AS dispatched,
         AVG(response_ms) AS avgDurationMs
       FROM runs WHERE job_id = ? AND finished IS NOT NULL AND finished >= ?`, jobId, cutoff)!;
     const attempts = this.value('SELECT COUNT(*) AS value FROM attempts WHERE job_id = ? AND started >= ?', jobId, cutoff);
@@ -715,6 +716,8 @@ export class Store {
       jobId,
       runsInRetention: runs.total,
       attemptsInRetention: attempts,
+      // Older runs may not have a reliable dispatch count. Report a total only when it is complete.
+      ...(runs.dispatched !== null ? { dispatchedAttemptsInRetention: runs.dispatched } : {}),
       successesInRetention: runs.successes,
       failuresInRetention: runs.failures,
       avgDurationMs: runs.avgDurationMs === null ? null : Math.round(runs.avgDurationMs),
