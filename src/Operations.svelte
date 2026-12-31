@@ -32,6 +32,7 @@
   let loadIssue = $state('');
   let jobsIssue = $state('');
   let incidentsIssue = $state('');
+  let retryOlderIncidents = $state(false);
   let fetching = $state(true);
   let maintenanceName = $state('');
   let subjects = $state<string[]>([]);
@@ -52,7 +53,7 @@
     const recent = workspace?.deliveries?.recent ?? [];
     return [
       { key: 'pending', label: 'Pending', items: recent.filter(item => item.finished == null) },
-      { key: 'failed', label: 'Failed', items: recent.filter(item => item.finished != null && item.error != null) },
+      { key: 'failed', label: 'Failed or skipped', items: recent.filter(item => item.finished != null && item.error != null) },
       { key: 'delivered', label: 'Delivered', items: recent.filter(item => item.finished != null && item.error == null) },
     ].filter(group => group.items.length);
   });
@@ -79,7 +80,12 @@
         resolvedIncidents = append ? [...resolvedIncidents, ...page.rows] : page.rows;
         resolvedNext = page.next;
       }
-    } catch (error) { if (!signal?.aborted && request === incidentRequest) incidentsIssue = message(error); }
+    } catch (error) {
+      if (!signal?.aborted && request === incidentRequest) {
+        retryOlderIncidents = append;
+        incidentsIssue = message(error);
+      }
+    }
     finally { if (request === incidentRequest) loadingIncidents = false; }
   }
   async function refresh(includeJobs = false) {
@@ -119,15 +125,31 @@
     void refresh(true);
     return () => { active = false; controller?.abort(); };
   });
-  async function change(section: string, done: string, operation: () => Promise<unknown>) {
+  async function change(section: 'incidents' | 'maintenance', done: string, operation: () => Promise<unknown>) {
     if (pending) return;
     pending = section;
     failure = undefined;
     try {
       await operation();
-      if (active) { feedback = done; await refresh(); }
+      if (active) {
+        feedback = done;
+        if (section === 'maintenance') await refresh();
+      }
     } catch (error) { if (active) failure = { section, text: message(error) }; }
     finally { pending = ''; }
+  }
+  function acknowledgeIncident(item: Incident) {
+    return change('incidents', 'Incident acknowledged.', async () => {
+      const updated = await api<Incident>('incidents/' + item.id + '/acknowledge', 'POST');
+      if (updated.resolved === null) {
+        openIncidents = openIncidents.map(row => row.id === item.id ? updated : row);
+      } else {
+        // The monitor can recover while acknowledgement is in flight.
+        openIncidents = openIncidents.filter(row => row.id !== item.id);
+        openCount = Math.max(0, openCount - 1);
+        resolvedCount += 1;
+      }
+    });
   }
   function saveMaintenance(event: SubmitEvent) {
     event.preventDefault();
@@ -153,11 +175,12 @@
 {#if workspace}<div class="operations-grid">
     <Panel title="Incidents" description="Monitored jobs open an incident at their failure threshold and resolve at their recovery threshold. Heartbeat monitors open one when overdue and resolve on the next ping.">
       {@render issue('incidents')}
-      {#if incidentsIssue}<p class="error" role="alert">Incident history unavailable: {incidentsIssue}<button type="button" onclick={() => loadIncidents(incidentView, false)}>Retry history</button></p>{/if}
+      {#if incidentsIssue}<p class="error" role="alert">{retryOlderIncidents ? 'Could not load older incidents' : 'Incident history unavailable'} · {incidentsIssue}
+        <button type="button" disabled={!!pending || fetching || loadingIncidents} onclick={() => loadIncidents(incidentView, retryOlderIncidents)}>Retry history</button></p>{/if}
       <div class="actions" role="group" aria-label="Incident history">
-        <button type="button" aria-pressed={incidentView === 'open'} disabled={loadingIncidents}
+        <button type="button" aria-pressed={incidentView === 'open'} disabled={loadingIncidents || pending === 'incidents'}
           onclick={() => switchIncidents('open')}>Open ({openCount})</button>
-        <button type="button" aria-pressed={incidentView === 'resolved'} disabled={loadingIncidents}
+        <button type="button" aria-pressed={incidentView === 'resolved'} disabled={loadingIncidents || pending === 'incidents'}
           onclick={() => switchIncidents('resolved')}>Resolved ({resolvedCount})</button>
       </div>
       {#if loadingIncidents && !rows.length}<p class="help" role="status">Loading incidents…</p>
@@ -166,12 +189,14 @@
         <ul class="plain-list operations-list">{#each rows as item (item.id)}
           <li><div><strong>{item.name}</strong><small>Opened {when(item.opened, timezone)}</small>
             {#if item.acknowledged}<small>Acknowledged {when(item.acknowledged, timezone)}</small>{/if}
-            {#if item.resolved}<small>Resolved {when(item.resolved, timezone)}</small>{/if}</div>
+            {#if item.resolved}<small>Resolved {when(item.resolved, timezone)}</small>
+              {#if item.reason}<small>{item.reason}</small>{/if}
+            {/if}</div>
             <div class="actions"><StatusBadge label={item.resolved ? 'Resolved' : 'Open'} tone={item.resolved ? 'success' : 'failure'}/>
-              {#if !item.resolved && !item.acknowledged}<button type="button" disabled={!!pending} onclick={() => change('incidents', 'Incident acknowledged.', () => api('incidents/' + item.id + '/acknowledge', 'POST'))}>Acknowledge</button>{/if}</div>
+              {#if !item.resolved && !item.acknowledged}<button type="button" disabled={!!pending || fetching || loadingIncidents} onclick={() => acknowledgeIncident(item)}>Acknowledge</button>{/if}</div>
           </li>
         {/each}</ul>
-        {#if nextCursor}<div class="actions"><button type="button" disabled={loadingIncidents || !!pending}
+        {#if nextCursor}<div class="actions"><button type="button" disabled={fetching || loadingIncidents || !!pending}
           onclick={() => loadIncidents(incidentView, true)}>Load older {incidentView} incidents</button></div>{/if}
       {/if}
     </Panel>
@@ -222,7 +247,7 @@
 
     <Panel title="Alert deliveries" description="Recent notification delivery states from monitoring alerts. Pending deliveries remain until delivered, superseded, or removed.">
       {#if workspace.deliveries}
-        <p class="help">Pending: {workspace.deliveries.pending} · Delivered: {workspace.deliveries.delivered} · Failed: {workspace.deliveries.failed}</p>
+        <p class="help">Pending: {workspace.deliveries.pending} · Delivered: {workspace.deliveries.delivered} · Failed or skipped: {workspace.deliveries.failed}</p>
         {#if deliveryGroups.length}
           {#each deliveryGroups as group (group.key)}
             <h3>{group.label} ({group.items.length})</h3>
@@ -230,12 +255,13 @@
               <li><div><strong>{delivery.name ?? 'Removed destination'}</strong>
                 <small>{delivery.event} · {delivery.tries} {delivery.tries === 1 ? 'try' : 'tries'}{#if delivery.finished != null} · {when(delivery.finished, timezone)}{/if}</small>
                 {#if delivery.error}<small class="field-error">{delivery.error}</small>{/if}</div>
-                <StatusBadge label={delivery.finished == null ? 'Pending' : delivery.error ? 'Failed' : 'Delivered'}
+                <StatusBadge label={delivery.finished == null ? 'Pending' : delivery.error ? 'Undelivered' : 'Delivered'}
                   tone={delivery.finished == null ? 'paused' : delivery.error ? 'failure' : 'success'}/></li>
             {/each}</ul>
           {/each}
         {:else}<p class="help">No recent notification deliveries.</p>{/if}
       {:else}<p class="help">Delivery summary is unavailable. Refresh operations to try again.</p>{/if}
+      <div class="actions"><a class="button" href="/settings">Delivery history in Settings</a></div>
     </Panel>
 
     <Panel title="Transition history" description="Ordered failure and recovery transitions recorded for jobs and heartbeat monitors.">

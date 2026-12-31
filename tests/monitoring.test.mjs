@@ -91,11 +91,8 @@ test('confirmed incidents follow final runs, preserve acknowledgement, and respe
   assert.equal((await mf.dispatchFetch(publicPath(rotated.result.slug), { method: 'HEAD' })).status, 404);
   assert.equal((await api('maintenance/' + maintenance.result.id, 'DELETE')).status, 200);
 
-  const current = (await api(path)).result;
-  assert.equal((await api(path, 'PUT', { ...input, revision: current.revision, request: { ...input.request, method: 'GET' } })).status, 200);
   status = 204;
   const acks = Promise.all([1, 2].map(() => api('incidents/' + incidents[0].id + '/acknowledge', 'POST')));
-  // A streak reset makes failures 0 before the recovering run finishes, so wait for the run itself.
   await runToSuccess();
   const [first, repeated] = await acks;
   assert.equal(first.result.acknowledged, repeated.result.acknowledged);
@@ -103,6 +100,10 @@ test('confirmed incidents follow final runs, preserve acknowledgement, and respe
   assert.ok(resolved.acknowledged && resolved.resolved);
   await eventually(() => alerts.length === 1);
   assert.match(alerts[0], /recovered/);
+  const current = (await api(path)).result;
+  assert.equal((await api(path, 'PUT', { ...input, revision: current.revision, request: { ...input.request, method: 'GET' } })).status, 200);
+  await runToSuccess();
+  assert.equal((await operationState(api)).transitions.filter(item => item.subject === job.id && item.event === 'recovery').length, 1);
   assert.equal((await api('logs?method=POST')).result.rows.length, 6, 'Original methods remain attached to retained failures');
   assert.equal((await api('logs?method=GET')).result.rows.length, 0, 'Save Write Mode skips successful detailed logs');
 });
@@ -307,7 +308,20 @@ test('status pages share sources, isolate public settings and incidents, and hid
   const otherMarkup = await (await publicPage('personal')).text();
   assert.match(otherMarkup, /Daily task/);
   assert.doesNotMatch(otherMarkup, /Runner outage|External runner/);
-  for (const privateText of [job.id, heartbeat.id, 'Private service', 'Private external task', receiver, 'private-fixture', created.result.token]) {
+  const privateNote = 'Private monitor diagnosis';
+  assert.equal((await mf.dispatchFetch(origin + '/api/v1/heartbeat/' + heartbeat.id, {
+    method: 'POST', headers: { authorization: 'Bearer ' + created.result.token, 'content-type': 'application/json' },
+    body: JSON.stringify({ status: 'fail', message: privateNote }),
+  })).status, 204);
+  const ops = await operationState(api);
+  const privateIncident = ops.incidents.find(item => item.subject === heartbeat.id);
+  assert.ok(privateIncident);
+  assert.ok(ops.transitions.some(item => item.detail?.includes(privateNote)));
+  assert.equal((await sessionClient(mf)('incidents?state=open')).status, 401);
+  assert.equal((await sessionClient(mf)('monitoring')).status, 401);
+  markup = await (await publicPage('contest')).text();
+  assert.match(markup, /Runner outage/);
+  for (const privateText of [job.id, heartbeat.id, 'Private service', 'Private external task', receiver, 'private-fixture', created.result.token, privateIncident.id, privateNote]) {
     assert.ok(!markup.includes(privateText));
   }
   const resolved = await api(incidentUrl, 'PUT', {

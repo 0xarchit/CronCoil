@@ -808,6 +808,54 @@ test('status page edits omit incident history and incident forms accept second-p
     await form.getByRole('button', { name: 'Cancel' }).click();
   });
 
+test('Operations retries the same incident page and acknowledges older incidents in place',
+  { skip: !executablePath, timeout: 45_000 }, async t => {
+    await bundleWorker();
+    const persist = await mkdtemp(resolve('.wrangler', 'operations-browser-'));
+    let mf = await runtime({ persist });
+    t.after(() => mf?.dispose());
+    const setup = sessionClient(mf);
+    assert.equal((await setup('login', 'POST', { token: owner })).status, 200);
+    await mf.dispose();
+    mf = undefined;
+    const db = await openDatabase(persist);
+    const now = Date.now();
+    try {
+      const insert = db.prepare('INSERT INTO incidents (id, subject, name, opened, resolved, reason) VALUES (?, ?, ?, ?, ?, ?)');
+      for (let i = 0; i < 51; i++) insert.run(crypto.randomUUID(), crypto.randomUUID(), 'Private incident ' + i, now - 60_000 + i, null, null);
+      insert.run(crypto.randomUUID(), crypto.randomUUID(), 'Superseded fixture', now - 60_000, now - 1000, 'Superseded by a new job configuration');
+    } finally { db.close(); }
+    mf = await runtime({ persist });
+    const browser = await chromium.launch({ executablePath });
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    await page.goto((await mf.ready).origin + '/operations');
+    await page.getByLabel('Owner token', { exact: true }).fill(owner);
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    await page.getByRole('link', { name: 'Operations', exact: true }).click();
+    await page.setViewportSize({ width: 390, height: 844 });
+    const older = page.getByRole('button', { name: 'Load older open incidents' });
+    await older.waitFor();
+    const isOlder = url => url.pathname === '/api/v1/incidents' && url.searchParams.has('cursor');
+    await page.route(isOlder, route => route.fulfill({
+      status: 503, json: { message: 'Temporary incident history failure' },
+    }), { times: 1 });
+    await older.click();
+    await page.getByRole('alert').filter({ hasText: 'Temporary incident history failure' }).waitFor();
+    await page.getByText('Private incident 50', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Retry history' }).click();
+    const oldest = page.getByRole('listitem').filter({ has: page.getByText('Private incident 0', { exact: true }) });
+    await oldest.waitFor({ timeout: 3000 });
+    await oldest.getByRole('button', { name: 'Acknowledge' }).click();
+    await oldest.getByText(/^Acknowledged /).waitFor();
+    await page.getByText('Incident acknowledged.', { exact: true }).waitFor();
+    assert.equal(await oldest.getByRole('button', { name: 'Acknowledge' }).count(), 0);
+    assert.equal(await older.count(), 0);
+    await page.getByRole('button', { name: 'Resolved (1)' }).click();
+    await page.getByText('Superseded by a new job configuration', { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
+  });
+
 test('monitoring editor and operations surface thresholds, heartbeat events, and transition history',
   { skip: !executablePath, timeout: 60_000 }, async t => {
     await bundleWorker();
