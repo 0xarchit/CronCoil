@@ -170,18 +170,19 @@
         {#if evidence.run.attempts != null} · {evidence.run.attempts} {evidence.run.attempts === 1 ? 'attempt' : 'attempts'}{/if}
         {#if evidence.run.readiness} · readiness {evidence.run.readiness === 'ready' ? 'ready' : evidence.run.readiness === 'retrying' ? 'waiting to retry' : 'not ready'}{/if}
       </p>
+      {#if evidence.run.readyElapsedMs != null}<p class="help">Time to readiness · {evidence.run.readyElapsedMs} ms</p>{/if}
     {/if}
     {#if loadingEvidence}<p class="inline-progress" role="status"><LoaderCircle size={15} class="spin"/> Loading run details…</p>
     {:else if evidenceIssue}<p class="error" role="alert">{evidenceIssue}<button type="button" onclick={() => selected && loadEvidence(selected.id)}>Retry</button></p>
     {:else if evidence}
-      <h3>Attempts</h3>
+      <h3>Retained attempts</h3>
       {#if evidence.attempts.length}
         <ul class="plain-list">
           {#each evidence.attempts as attempt (attempt.id)}
             <li><div><strong>Attempt {attempt.attempt} · {attempt.outcome}</strong>
               <small>{when(attempt.started, timezone)}{#if attempt.status != null} · HTTP {attempt.status}{/if}
                 {#if attempt.duration != null} · {attempt.duration} ms{/if}
-                {#if attempt.readiness} · readiness {attempt.readiness === 'ready' ? 'ready' : attempt.readiness === 'retrying' ? 'waiting to retry' : 'not ready'}{/if}
+                {#if attempt.readiness} · {attempt.readiness === 'ready' ? 'Ready' : attempt.readiness === 'retrying' ? 'Retry queued' : 'Not ready'}{/if}
                 {#if selected.source === 'scheduled'} · Start delay {attempt.drift} ms{/if}</small>
               {#if attempt.error}<small>{attempt.error}</small>{/if}</div></li>
           {/each}

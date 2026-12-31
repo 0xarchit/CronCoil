@@ -137,6 +137,7 @@ for (const saveWriteMode of [true, false]) {
     assert.equal(evidence.run.state, 'success');
     assert.ok(evidence.run.responseMs >= 0);
     assert.equal(evidence.run.attempts, 1);
+    assert.equal(evidence.run.readyElapsedMs, undefined, 'Ordinary HTTP runs have no readiness duration');
     assert.equal(evidence.attempts.length, saveWriteMode ? 0 : 1);
     if (!saveWriteMode) assert.equal(evidence.attempts[0].outcome, 'success');
     const trend = (await api('jobs/' + id + '/runs?trend=7d')).result;
@@ -175,6 +176,8 @@ for (const saveWriteMode of [true, false]) {
     assert.equal(evidence.run.state, 'success');
     assert.equal(evidence.run.readiness, 'ready');
     assert.equal(evidence.run.attempts, 3);
+    assert.equal(evidence.run.readyElapsedMs, evidence.run.finished - evidence.attempts[0].started);
+    assert.ok(evidence.run.readyElapsedMs >= 2000);
     if (saveWriteMode) {
       assert.equal(evidence.attempts.length, 2, 'Only failed Wake attempts remain retained');
       assert.ok(evidence.attempts.every(attempt => attempt.outcome === 'failure'));
@@ -184,3 +187,17 @@ for (const saveWriteMode of [true, false]) {
     }
   });
 }
+
+test('first-attempt readiness time is available without an attempt log', async t => {
+  const mf = await runtime({ onFetch: () => new Response(null, { status: 204 }) });
+  t.after(() => mf.dispose());
+  const { api } = await configure(mf, { saveWriteMode: true });
+  const job = (await api('jobs', 'POST', once('Ready status', Date.now() + 120_000, { wake: { readyText: null } }))).result;
+  assert.equal((await api('jobs/' + job.id + '/run', 'POST')).status, 202);
+  const run = await eventually(async () => (await api('jobs/' + job.id + '/runs')).result.rows[0]);
+  const evidence = (await api('jobs/' + job.id + '/runs?run=' + run.id)).result;
+  assert.equal(evidence.run.readiness, 'ready');
+  assert.ok(evidence.run.responseMs >= 0);
+  assert.equal(evidence.run.readyElapsedMs, evidence.run.responseMs);
+  assert.deepEqual(evidence.attempts, []);
+});

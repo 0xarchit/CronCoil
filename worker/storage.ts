@@ -574,14 +574,20 @@ export class Store {
         THEN 'missed' END AS scheduleOutcome, finished, response_ms, attempts, readiness
       FROM runs WHERE id = ? AND job_id = ? AND finished >= ?`, run, job, since);
     if (!summary) return;
+    const attempts = this.rows<RunEvidence['attempts'][number]>(`SELECT id, started, attempt, status, outcome, duration, drift, error, readiness
+      FROM attempts WHERE run_id = ? ORDER BY attempt ASC`, run);
+    const first = attempts[0];
+    // Save Write Mode keeps the run and failed attempts, even when it omits the successful attempt.
+    const readyElapsedMs = summary.readiness !== 'ready' ? null : first?.attempt === 1
+      ? Math.max(0, summary.finished - first.started) : summary.attempts === 1 ? summary.response_ms : null;
     return {
-      attempts: this.rows(`SELECT id, started, attempt, status, outcome, duration, drift, error, readiness
-        FROM attempts WHERE run_id = ? ORDER BY attempt ASC`, run),
+      attempts,
       deliveries: this.rows(`SELECT d.id, n.name, d.event, d.tries, d.finished, d.error, d.event_id AS eventId
         FROM deliveries d LEFT JOIN notifications n ON d.target = n.id WHERE d.run_id = ? ORDER BY d.id`, run),
       run: { state: summary.state, finished: summary.finished, responseMs: summary.response_ms,
         ...(summary.scheduleOutcome ? { scheduleOutcome: summary.scheduleOutcome } : {}),
-        attempts: summary.attempts ?? null, readiness: summary.readiness ?? null },
+        attempts: summary.attempts ?? null, readiness: summary.readiness ?? null,
+        ...(readyElapsedMs != null ? { readyElapsedMs } : {}) },
     };
   }
   /**

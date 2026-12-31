@@ -246,6 +246,7 @@ export interface RunEvidence {
     responseMs: number | null;
     attempts: number | null;
     readiness: 'ready' | 'retrying' | 'not_ready' | null;
+    readyElapsedMs?: number;
   };
 }
 export type TimingSample = Pick<Attempt, 'id' | 'started' | 'source' | 'attempt' | 'outcome' | 'duration' | 'drift'>;
