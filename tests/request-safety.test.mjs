@@ -240,6 +240,36 @@ test('H03 retries separate permanent rejections, assertion failures, transport e
   assert.equal(noConsentLogs.length, 1);
 });
 
+test('an interrupted preview body preserves the HTTP status outcome', async t => {
+  const mf = await runtime({ onFetch: req => {
+    const status = new URL(req.url).pathname === '/ok' ? 200 : 404;
+    return new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('partial body'));
+        setTimeout(() => controller.error(new Error('Fixture body interrupted')), 100);
+      },
+    }), { status, headers: { 'content-length': '100' } });
+  } });
+  t.after(() => mf.dispose());
+  const api = await login(mf);
+  assert.equal((await putSettings(api, { ...(await api('settings')).result, allowlist: [receiver] })).status, 200);
+
+  for (const [path, status, ok] of [['/ok', 200, true], ['/missing', 404, false]]) {
+    const result = await api('jobs/test', 'POST', { request: { url: 'https://' + receiver + path, preview: true, timeout: 2000 } });
+    assert.equal(result.status, 200);
+    assert.equal(result.result.status, status);
+    assert.equal(result.result.ok, ok);
+    assert.equal(result.result.preview, null);
+    assert.equal(result.result.error, ok ? null : 'Unexpected HTTP status');
+  }
+  const requiredBody = await api('jobs/test', 'POST', { request: { url: 'https://' + receiver + '/ok', timeout: 2000,
+    assertions: [{ type: 'contains', text: 'complete body' }], preview: true } });
+  assert.equal(requiredBody.status, 200);
+  assert.equal(requiredBody.result.status, 200);
+  assert.equal(requiredBody.result.ok, false);
+  assert.equal(requiredBody.result.preview, null);
+});
+
 test('H03 legacy stored write jobs keep explicit retry configuration', async t => {
   const persist = await mkdtemp(resolve('.wrangler', 'legacy-write-'));
   let mf = await runtime({ persist, onFetch: () => new Response(null, { status: 503 }) });

@@ -128,18 +128,23 @@ export async function executeHttp(config: RequestConfig, run: string, hosts: str
     let error: string | null = accepted ? null : 'Unexpected HTTP status';
     const previewEnabled = config.preview && credentialFree && !redirected;
     const marker = config.wake?.readyText;
+    const needsBody = accepted && (!!marker || config.assertions.length > 0);
     let preview: string | null = null;
-    if (marker || config.assertions.length || previewEnabled) {
-      const body = await boundedBody(response, marker || config.assertions.length ? 64 * 1024 : PREVIEW_READ_LIMIT);
-      if (!error && marker && assertions(body.text, [{ type: 'contains', text: marker }])) {
+    if (needsBody || previewEnabled) {
+      // A diagnostic preview is best effort once the HTTP status is known.
+      const body = await boundedBody(response, needsBody ? 64 * 1024 : PREVIEW_READ_LIMIT).catch(error => {
+        if (needsBody) throw error;
+        return null;
+      });
+      if (body && !error && marker && assertions(body.text, [{ type: 'contains', text: marker }])) {
         error = body.truncated ? 'Ready text not found within the first 64 KiB' : 'Ready text not found in the response';
       }
-      if (!error && config.assertions.length) {
+      if (body && !error && config.assertions.length) {
         const rule = body.truncated ? null : assertions(body.text, config.assertions);
         if (body.truncated) error = 'Response exceeded the assertion size limit';
         else if (rule) error = 'Response assertion ' + rule + ' failed';
       }
-      if (previewEnabled) preview = redactPreview(body.text, url, config);
+      if (body && previewEnabled) preview = redactPreview(body.text, url, config);
     } else await response.body?.cancel().catch(() => {});
     let retryable = false;
     if (error) {
