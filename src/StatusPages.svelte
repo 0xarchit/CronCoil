@@ -45,6 +45,10 @@
   const resource = (pageId: string) => 'status-pages/' + encodeURIComponent(pageId);
   const tone = (state: string) => state === 'Operational' ? 'success' : state.includes('Outage') ? 'failure' : 'paused';
   const sourceName = (item: StatusComponent) => sources.find(source => source.id === item.sourceId && source.type === item.sourceType)?.name ?? 'Unavailable source';
+  const selectedSourceKnown = $derived(!!component && sources.some(source =>
+    source.id === component?.sourceId && source.type === component?.sourceType));
+  const sourceUnchanged = $derived(!!component && page?.components.some(item =>
+    item.id === component?.id && item.sourceId === component?.sourceId && item.sourceType === component?.sourceType));
   function takeSettings({ title, slug, description, logo, theme, layout, published, historyDays, showLatency, timezone }: StatusPageSettings) {
     settings = { title, slug, description, logo, theme, layout, published, historyDays, showLatency, timezone };
   }
@@ -62,7 +66,7 @@
     else { jobs = []; failures.push('Jobs: ' + message(jobResult.reason)); }
     if (heartbeatResult.status === 'fulfilled') heartbeats = heartbeatResult.value;
     else { heartbeats = []; failures.push('Heartbeats: ' + message(heartbeatResult.reason)); }
-    sourcesReady = failures.length === 0;
+    sourcesReady = failures.length < 2;
     sourcesIssue = failures.join(' ');
     sourcesLoading = false;
   }
@@ -157,7 +161,7 @@
   function saveComponent(event: SubmitEvent) {
     event.preventDefault();
     const draft = component;
-    if (!page || !draft?.sourceId) return;
+    if (!page || !draft?.sourceId || (!selectedSourceKnown && !sourceUnchanged)) return;
     if (!draft.label.trim()) { error = 'Enter a public display label'; return; }
     draft.label = draft.label.trim();
     const next = page.components.some(item => item.id === draft.id)
@@ -314,7 +318,7 @@
       <form class="stack" aria-label="Component settings" onsubmit={saveComponent}>
         <label>Source<select aria-label="Source" required disabled={!sourcesReady} value={component.sourceId ? component.sourceType + ':' + component.sourceId : ''} onchange={setSource}>
           <option value="">Choose a job or heartbeat</option>
-          {#if component.sourceId && !sources.some(source => source.id === component?.sourceId)}<option value={component.sourceType + ':' + component.sourceId}>Unavailable source</option>{/if}
+          {#if component.sourceId && !selectedSourceKnown}<option value={component.sourceType + ':' + component.sourceId}>Unavailable source</option>{/if}
           {#each sources as item (item.type + ':' + item.id)}
             <option value={item.type + ':' + item.id}>{item.name} ({item.type === 'job' ? 'Job' : 'Heartbeat'})</option>
           {/each}
@@ -335,7 +339,7 @@
             </div>
           </fieldset>
         {/if}
-        <div class="actions"><button class="primary" disabled={pending || !sourcesReady}>Save component</button><button type="button" onclick={() => component = undefined}>Cancel</button></div>
+        <div class="actions"><button class="primary" disabled={pending || (!selectedSourceKnown && !sourceUnchanged)}>Save component</button><button type="button" onclick={() => component = undefined}>Cancel</button></div>
       </form>
     {/if}
   </Panel>

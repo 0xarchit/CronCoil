@@ -177,7 +177,11 @@ test('two public pages share one job with independent labels, visibility, and co
       await form.waitFor({ state: 'hidden' });
     }
     const origin = (await mf.ready).origin;
+    await page.route('**/api/v1/heartbeats', route => route.fulfill({
+      status: 503, json: { message: 'Fixture heartbeat list unavailable' },
+    }), { times: 1 });
     await create('Contest Sync', 'contest-sync');
+    await page.getByRole('alert').filter({ hasText: 'Fixture heartbeat list unavailable' }).waitFor();
     assert.equal((await page.request.get(origin + '/status/contest-sync')).status(), 404);
     await page.getByLabel('Group name').fill('Infrastructure');
     await page.getByRole('button', { name: 'Add group' }).click();
