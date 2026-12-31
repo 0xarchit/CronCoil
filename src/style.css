@@ -633,6 +633,7 @@ summary { cursor: pointer; font-weight: 650; }
   .form-actions { bottom: max(.42rem, env(safe-area-inset-bottom)); }
   .editor-nav { gap: .3rem; }
   .editor-nav button { padding-inline: .55rem; }
+  #job-request .section-heading { flex-direction: column; align-items: flex-start; }
 }
 @media (prefers-reduced-motion: no-preference) {
   button, .button, .sidebar nav a { transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease; }

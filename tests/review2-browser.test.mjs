@@ -40,6 +40,11 @@ test('the editor draft restores the interval unit instead of turning hours into 
     const page = await open(browser, (await mf.ready).origin);
 
     await page.getByRole('link', { name: 'New job', exact: true }).click();
+    await page.setViewportSize({ width: 390, height: 844 });
+    const requestHeading = await page.getByRole('heading', { name: 'HTTP request' }).boundingBox();
+    const importCurl = await page.getByRole('button', { name: 'Import cURL' }).boundingBox();
+    assert.equal(importCurl.x, requestHeading.x);
+    assert.ok(importCurl.y >= requestHeading.y + requestHeading.height);
     await page.getByLabel('Name', { exact: true }).fill('Draft interval');
     await page.getByLabel('Request URL').fill('https://' + receiver + '/draft');
     const interval = page.getByRole('spinbutton', { name: 'Interval', exact: true });
