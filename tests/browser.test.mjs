@@ -839,6 +839,12 @@ test('monitoring editor and operations surface thresholds, heartbeat events, and
     assert.equal(await monitorEnabled.isChecked(), true);
     assert.equal(await page.getByLabel('Failure threshold').inputValue(), '1');
     assert.equal(await page.getByLabel('Recovery threshold').inputValue(), '2');
+    await page.getByText(/Scheduled and manual runs both count toward these thresholds/).waitFor();
+    await monitorEnabled.uncheck();
+    assert.equal(await page.getByLabel('Failure threshold').isDisabled(), true);
+    assert.equal(await page.getByLabel('Recovery threshold').isDisabled(), true);
+    assert.equal(await page.getByText(/Scheduled and manual runs both count toward these thresholds/).count(), 0);
+    await monitorEnabled.check();
     await page.getByLabel('Recovery threshold').fill('3');
     await page.getByRole('button', { name: 'Save job' }).click();
     await page.getByRole('heading', { name: 'UI monitor job', exact: true }).waitFor();

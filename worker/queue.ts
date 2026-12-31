@@ -387,14 +387,12 @@ export class Queue {
         failures, successes, result.outcome, complete, clearPending, job.id);
     }
     const monitor = this.monitoring.jobMonitor(job.id, jobConfig);
-    if (monitor.enabled) this.monitoring.incident(job.id, job.name, failures, now, monitor, successes);
+    const recoveredIncident = monitor.enabled && this.monitoring.incident(job.id, job.name, failures, now, monitor, successes);
     const notifyOff = jobConfig.notificationMode === 'off';
     const policy = jobConfig.notificationMode === 'default' ? this.db.notificationDefaults() : jobConfig;
     const recoveryThreshold = monitor.enabled ? monitor.recoveryThreshold : 1;
-    // Legacy jobs that failed before transitions existed still need one recovery transition.
-    const hadFailure = this.monitoring.transitionPending(job.id) ||
-      (!this.monitoring.hasTransitions(job.id) && job.failures > 0);
-    const recovering = succeeded && successes >= recoveryThreshold && hadFailure;
+    const recovering = succeeded && successes >= recoveryThreshold &&
+      (recoveredIncident || this.monitoring.jobFailurePending(job));
     const events: ('failure' | 'repeated' | 'recovery')[] = [];
     if (!notifyOff) {
       if (failures) events.push('failure');

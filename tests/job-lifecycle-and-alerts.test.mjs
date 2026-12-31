@@ -90,7 +90,8 @@ test('resuming a job keeps its maintenance-pending failure', async t => {
 });
 
 test('a generation change supersedes the open incident with a reason, not a recovery', async t => {
-  const mf = await runtime({ onFetch: () => new Response('failure', { status: 500 }) });
+  let failing = true;
+  const mf = await runtime({ onFetch: () => failing ? new Response('failure', { status: 500 }) : new Response(null, { status: 204 }) });
   t.after(() => mf.dispose());
   const api = await login(mf);
   await preferences(api, { allowlist: [receiver] });
@@ -114,6 +115,20 @@ test('a generation change supersedes the open incident with a reason, not a reco
   assert.equal((await api('monitoring')).result.openCount, 0);
   const transitions = (await api('monitoring')).result.transitions.filter(item => item.subject === created.id);
   assert.deepEqual(transitions.map(item => item.event), ['failure'], 'supersede records no recovery transition');
+  const run = async outcome => {
+    assert.equal((await api('jobs/' + created.id + '/run', 'POST')).status, 202);
+    await eventually(async () => (await api('jobs/' + created.id)).result.last === outcome);
+  };
+  const events = async () => (await api('monitoring')).result.transitions.filter(item => item.subject === created.id)
+    .sort((a, b) => a.sequence - b.sequence).map(item => item.event);
+  failing = false;
+  await run('success');
+  assert.deepEqual(await events(), ['failure'], 'the first success on the edited job does not recover the previous generation');
+  failing = true;
+  await run('failure');
+  failing = false;
+  await run('success');
+  assert.deepEqual(await events(), ['failure', 'failure', 'recovery']);
 });
 
 test('an unevaluable persisted schedule is quarantined without stopping other jobs', async t => {

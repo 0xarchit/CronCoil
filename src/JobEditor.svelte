@@ -659,7 +659,9 @@
       <label>Failure threshold<input type="number" min="1" max="50" step="1" bind:value={form.monitorFailure} required disabled={!form.monitorEnabled}/></label>
       <label>Recovery threshold<input type="number" min="1" max="50" step="1" bind:value={form.monitorRecovery} required disabled={!form.monitorEnabled}/></label>
     </div>
-    <p class="help">Private incidents open after {form.monitorFailure} consecutive failed run{form.monitorFailure === 1 ? '' : 's'} and resolve after {form.monitorRecovery} consecutive successful run{form.monitorRecovery === 1 ? '' : 's'}. Notification events are configured below, and public status pages keep their own per-component thresholds.</p>
+    {#if form.monitorEnabled}
+      <p class="help">Scheduled and manual runs both count toward these thresholds once the run finishes. Public status pages use their own component thresholds.</p>
+    {/if}
   </section>
 
   <section id="job-notifications" class="panel section editor-section" tabindex="-1">

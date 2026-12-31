@@ -142,14 +142,14 @@ export class Monitoring {
       this.db.write('INSERT INTO incidents (id, subject, name, opened) VALUES (?, ?, ?, ?)', crypto.randomUUID(), subject, name, now);
     }
   }
-  /** Whether any transition has been recorded for a subject. */
-  hasTransitions(subject: string) {
-    return !!this.db.one('SELECT 1 FROM monitor_transitions WHERE subject = ? LIMIT 1', subject);
-  }
-  /** Whether the latest recorded transition for a subject is still an unresolved failure. */
-  transitionPending(subject: string) {
-    return this.db.one<{ event: string }>(
-      'SELECT event FROM monitor_transitions WHERE subject = ? ORDER BY sequence DESC LIMIT 1', subject)?.event === 'failure';
+  /** Older or pruned runs fall back to the current generation's persisted failure streak. */
+  jobFailurePending(job: JobRow) {
+    const latest = this.db.one<{ event: string; revision: number | null }>(`
+      SELECT t.event, r.revision FROM monitor_transitions t
+      LEFT JOIN runs r ON r.id = t.batch AND r.job_id = t.subject
+      WHERE t.subject = ? ORDER BY t.sequence DESC LIMIT 1`, job.id);
+    if (latest && latest.event !== 'failure') return false;
+    return latest?.revision != null ? latest.revision === job.execution_revision : job.failures > 0;
   }
   /** Whether an open private incident exists for a subject. */
   hasOpenIncident(subject: string) {
@@ -158,10 +158,12 @@ export class Monitoring {
   incident(subject: string, name: string, failures: number, now: number,
       thresholds: Pick<JobMonitorSettings, 'failureThreshold' | 'recoveryThreshold'>, successes: number) {
     if (failures >= thresholds.failureThreshold) this.openIncident(subject, name, now);
-    else if (failures === 0 && successes >= thresholds.recoveryThreshold &&
+    if (failures === 0 && successes >= thresholds.recoveryThreshold &&
       this.db.one('SELECT 1 FROM incidents WHERE subject = ? AND resolved IS NULL LIMIT 1', subject)) {
       this.closeIncident(subject, now);
+      return true;
     }
+    return false;
   }
   closeIncident(subject: string, now: number) {
     this.db.write('UPDATE incidents SET resolved = ? WHERE subject = ? AND resolved IS NULL', now, subject);
