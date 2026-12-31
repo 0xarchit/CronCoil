@@ -246,6 +246,11 @@ test('T5 · log cursors page without duplicates or gaps and combine with outcome
   assert.equal(firstPage.next, firstPage.rows.at(-1).started + '.' + firstPage.rows.at(-1).id);
   const repeatedPage = (await api('logs?job=' + pagedJob.id)).result;
   assert.deepEqual(repeatedPage.rows.map(row => row.id), firstPage.rows.map(row => row.id));
+  const exact = (await api('logs?' + new URLSearchParams({ job: pagedJob.id, attempt: paged.at(-1) }))).result;
+  assert.deepEqual(exact.rows.map(row => row.id), [paged.at(-1)]);
+  assert.equal(exact.next, null);
+  const wrongJob = (await api('logs?' + new URLSearchParams({ job: filterJob.id, attempt: paged.at(-1) }))).result;
+  assert.deepEqual(wrongJob.rows, []);
 
   const unsuccessfulIds = await collectLogPages(api, 'logs?job=' + unsuccessfulJob.id + '&outcome=unsuccessful');
   assert.deepEqual(unsuccessfulIds, expectedOrder(unsuccessful));

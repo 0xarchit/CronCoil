@@ -50,7 +50,7 @@
     issue = '';
     retryCursor = cursor;
     try {
-      const filters = new URLSearchParams({
+      const filters = initialAttempt ? new URLSearchParams({ attempt: initialAttempt }) : new URLSearchParams({
         q: query.q, outcome: query.outcome, range: query.range || (query.q ? '24h' : ''), method: query.method,
       });
       if (cursor) filters.set('cursor', cursor);
@@ -92,14 +92,20 @@
 </script>
 
 <section class="panel table-panel">
-  <div class="toolbar">
+  {#if initialAttempt}
+    <div class="toolbar">
+      <span class="help">Linked attempt</span>
+      <a class="button" href={job ? '/logs?' + new URLSearchParams({ job }) : '/logs'}>{job ? 'Show job attempts' : 'Show all attempts'}</a>
+    </div>
+  {:else}
+  <div class="toolbar log-filters">
     <label class="search"><Search size={16}/><input aria-label="Search executions" type="search" placeholder="Search executions" bind:value={q}/></label>
     <select aria-label="Filter by outcome" bind:value={outcome}>
       <option value="">All outcomes</option><option value="success">Success</option><option value="failure">Failure</option>
       <option value="interrupted">Interrupted</option><option value="unsuccessful">Failed or interrupted</option><option value="running">Running</option>
     </select>
     <select aria-label="Filter by time" bind:value={range}>
-      <option value="">{q.trim() ? 'Last 24 hours (default)' : 'All retained time (default)'}</option>
+      <option value="">{q.trim() ? 'Last 24h (auto)' : 'All retained time'}</option>
       <option value="24h">Last 24 hours</option><option value="7d">Last 7 days</option>
       {#if q.trim() || range === 'all'}<option value="all">All retained time</option>{/if}
     </select>
@@ -112,6 +118,7 @@
       <span class="toolbar-count toolbar-progress" role="status"><LoaderCircle class="spin" size={14}/> Updating…</span>
     {/if}
   </div>
+  {/if}
   {#if issue}
     <p class={stale ? 'notice stale-notice inset' : 'error inset'} role={stale ? 'status' : 'alert'}>
       {#if stale}Couldn’t refresh. Showing the last loaded history. {/if}{issue}<button disabled={loading} onclick={() => load({ job, q: q.trim(), outcome, range, method }, retryCursor)}>Retry</button>
@@ -119,8 +126,9 @@
   {/if}
   {#if loading && !hasSnapshot}<PageSkeleton title="Execution history" layout="rows"/>
   {:else if hasSnapshot && !data.rows.length}
-    <div class="empty"><span class="empty-icon"><List size={22}/></span><p>No executions match this view.</p>
-      {#if q || outcome || range || method}<button onclick={() => { q = outcome = range = method = ''; }}>Clear filters</button>{/if}
+    <div class="empty"><span class="empty-icon"><List size={22}/></span>
+      <p>{initialAttempt ? 'This attempt is no longer available in retained history.' : 'No executions match this view.'}</p>
+      {#if !initialAttempt && (q || outcome || range || method)}<button onclick={() => { q = outcome = range = method = ''; }}>Clear filters</button>{/if}
     </div>
   {:else if hasSnapshot}
     <!-- svelte-ignore a11y_no_redundant_roles (Preserve table semantics when mobile rows use CSS grid.) -->

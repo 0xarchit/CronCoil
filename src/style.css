@@ -628,6 +628,7 @@ summary { cursor: pointer; font-weight: 650; }
   .search input { width: 100%; }
   .toolbar { padding: .7rem .82rem; }
   .toolbar select { max-width: 48%; }
+  .log-filters select { max-width: 100%; }
   .toolbar-count { margin-left: 0; }
   .job-actions .actions { gap: .35rem; }
   .run-time { max-width: 8.5rem; }

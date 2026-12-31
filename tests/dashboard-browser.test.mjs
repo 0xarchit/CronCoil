@@ -341,12 +341,18 @@ test('a log job name opens the retained history of a deleted job',
     const id = created.result.id;
     assert.equal((await api('jobs/' + id + '/run', 'POST')).status, 202);
     await eventually(async () => (await api('jobs/' + id)).result.last === 'success');
+    const attempt = (await api('logs?job=' + id)).result.rows[0];
     assert.equal((await api('jobs/' + id, 'DELETE')).status, 200);
     const browser = await chromium.launch({ executablePath, headless: true });
     t.after(() => browser.close());
-    const page = await open(browser, (await mf.ready).origin);
+    const origin = (await mf.ready).origin;
+    const page = await open(browser, origin);
 
-    await page.getByRole('link', { name: 'Logs', exact: true }).click();
+    await page.goto(origin + '/logs?' + new URLSearchParams({ job: id, outcome: 'running', attempt: attempt.id }));
+    await page.getByRole('button', { name: 'Hide attempt details for Deleted log source' }).waitFor({ timeout: 3500 });
+    await page.getByText(attempt.run_id, { exact: true }).waitFor();
+    await page.getByRole('link', { name: 'Show job attempts', exact: true }).click();
+    assert.equal(new URL(page.url()).searchParams.get('attempt'), null);
     await page.getByRole('link', { name: 'Deleted log source', exact: true }).click();
     await page.waitForURL('**/jobs/' + id + '/history');
     await page.getByRole('heading', { name: 'Retained history', exact: true }).waitFor();

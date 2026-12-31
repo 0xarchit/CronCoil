@@ -520,6 +520,8 @@ export class Store {
     const [startedText, cursorId] = rawCursor?.split('.', 2) ?? [];
     const cursorStarted = startedText ? Number(startedText) : NaN;
     const job = filters.get('job');
+    const attempt = filters.get('attempt');
+    if (attempt !== null && (!attempt || attempt.length > 64)) return { rows: [], next: null };
     const outcome = filters.get('outcome');
     const method = filters.get('method');
     const range = filters.get('range');
@@ -531,6 +533,7 @@ export class Store {
     const cutoff = now - retention * DAY;
     if (Number.isFinite(retention)) { where.push('a.started >= ?'); values.push(cutoff); }
     if (job) { where.push('a.job_id = ?'); values.push(job); }
+    if (attempt !== null) { where.push('a.id = ?'); values.push(attempt); }
     if (outcome === 'unsuccessful') { /* Handled as one bounded index range per unsuccessful outcome below. */ }
     else if (outcome) { where.push('a.outcome = ?'); values.push(outcome); }
     if (method === 'unknown') where.push('a.method IS NULL');
