@@ -175,10 +175,10 @@ export function readRequest(input: unknown, current: RequestConfig | undefined, 
     delay: integer(value.delay, 'Retry delay', 1000, 3600000), exponential: flag('exponential', 'Exponential retry'),
     idempotency: flag('idempotency', 'Idempotency key'), preview: flag('preview', 'Preview response'), retryWrites };
 }
-export function readNotificationPolicy(input: Record<string, unknown>): NotificationPolicy {
+export function readNotificationPolicy(input: Record<string, unknown>, defaultEvents: NotificationPolicy['events'] = []): NotificationPolicy {
   return {
     notificationIds: [...new Set(list(input.notificationIds ?? [], 8).map(id => string(id, 'Notification ID', 36)))],
-    events: [...new Set(list(input.events ?? [], 3).map(event => choice(event, ['failure', 'repeated', 'recovery'] as const, 'Event')))],
+    events: [...new Set(list(input.events ?? defaultEvents, 3).map(event => choice(event, ['failure', 'repeated', 'recovery'] as const, 'Event')))],
     threshold: integer(input.threshold ?? 3, 'Failure threshold', 2, 50),
   };
 }
@@ -193,7 +193,7 @@ export function readMonitorPolicy(value: unknown): JobMonitorSettings | undefine
   };
 }
 export function readJob(input: Record<string, unknown>, settings: Settings, now: number, old?: Schedule): Omit<JobInput, 'request'> {
-  const policy = readNotificationPolicy(input);
+  const policy = readNotificationPolicy(input, ['failure']);
   if ('enabled' in input && typeof input.enabled !== 'boolean') invalid('Select a valid enabled value');
   const monitor = readMonitorPolicy(input.monitor);
   return {

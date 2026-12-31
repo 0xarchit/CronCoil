@@ -271,7 +271,7 @@ export class Monitoring {
     } catch { /* Tolerate malformed legacy history instead of failing a ping or the alarm. */ }
     return [...entries, ...stored].slice(0, 40);
   }
-  private customPolicy(row: HeartbeatRow): HeartbeatCustomPolicy | null {
+  private customPolicy(row: Pick<HeartbeatRow, 'notification_policy'>): HeartbeatCustomPolicy | null {
     if (!row.notification_policy) return null;
     try {
       const value = JSON.parse(row.notification_policy) as { mode?: unknown; notificationIds?: unknown; events?: unknown } | null;
@@ -309,7 +309,8 @@ export class Monitoring {
     return JSON.stringify({ mode, notificationIds, ...(events ? { events } : {}) });
   }
   /** The alert policy a heartbeat effectively uses, including default-event gaps (M07). */
-  private heartbeatDeliveryPolicy(row: HeartbeatRow, defaults = this.db.notificationDefaults()): NotificationPolicy {
+  private heartbeatDeliveryPolicy(row: Pick<HeartbeatRow, 'notification_policy'>,
+      defaults = this.db.notificationDefaults(), existingTarget?: string): NotificationPolicy {
     const custom = this.customPolicy(row);
     const source = defaults && typeof defaults === 'object' ? defaults : {} as NotificationPolicy;
     const defaultIds = Array.isArray(source.notificationIds) ? source.notificationIds : [];
@@ -319,12 +320,20 @@ export class Monitoring {
     if (custom) {
       const events = (custom.events ?? []).filter((event): event is HeartbeatAlertEvent => event === 'failure' || event === 'recovery');
       return {
-        notificationIds: custom.notificationIds.filter(id => !!this.db.one('SELECT 1 FROM notifications WHERE id = ?', id)),
+        notificationIds: custom.notificationIds.filter(id => existingTarget === undefined
+          ? !!this.db.one('SELECT 1 FROM notifications WHERE id = ?', id) : id === existingTarget),
         events: events.length ? events : ['failure', 'recovery'], threshold };
     }
     return { notificationIds: defaultIds,
       events: defaultEvents.filter((event): event is HeartbeatAlertEvent => event === 'failure' || event === 'recovery'),
       threshold };
+  }
+  heartbeatDeliveryAllowed(id: string, target: string, event: string, defaults: NotificationPolicy) {
+    const row = this.db.one<Pick<HeartbeatRow, 'state' | 'notification_policy'>>(
+      'SELECT state, notification_policy FROM heartbeats WHERE id = ?', id);
+    if (!row || row.state === 'paused' || row.state === 'disabled') return null;
+    const policy = this.heartbeatDeliveryPolicy(row, defaults, target);
+    return policy.notificationIds.includes(target) && policy.events.some(selected => selected === event);
   }
   editHeartbeat(id: string, input: Record<string, unknown>, now: number) {
     const row = this.heartbeat(id);

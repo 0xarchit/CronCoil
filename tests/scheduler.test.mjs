@@ -1144,18 +1144,20 @@ test('jobs use default notifications, override them, or turn delivery off', asyn
     { ...configuration('Default job', at), notificationMode: 'default' },
     { ...configuration('Custom job', at), notificationMode: 'custom', notificationIds: [dedicated], events: ['failure'] },
     { ...configuration('Quiet job', at), notificationMode: 'off', notificationIds: [dedicated], events: ['failure'] },
-    { ...configuration('Old client job', at), notificationIds: [dedicated], events: ['failure'] },
+    { ...configuration('Old client job', at), notificationIds: [dedicated] },
+    { ...configuration('Explicitly silent job', at), notificationMode: 'custom', notificationIds: [dedicated], events: [] },
   ];
   for (const input of jobs) {
     const saved = await api('jobs', 'POST', input);
     assert.equal(saved.status, 201);
     assert.equal(saved.result.notificationMode, input.notificationMode ?? 'custom');
+    if (input.events?.length === 0) assert.deepEqual(saved.result.events, []);
     assert.equal((await api('jobs/' + saved.result.id + '/run', 'POST')).status, 202);
   }
   await eventually(async () => {
     const logs = (await api('logs')).result.rows;
     const outbox = (await api('notifications')).result.deliveries;
-    return logs.length === 4 && logs.every(item => item.finished) && outbox.length === 3 && outbox.every(item => item.finished);
+    return logs.length === jobs.length && logs.every(item => item.finished) && outbox.length === 3 && outbox.every(item => item.finished);
   });
   assert.deepEqual(deliveries.map(item => item.path + ': ' + item.message).sort(), [
     '/dedicated: Custom job failed (HTTP 500)',

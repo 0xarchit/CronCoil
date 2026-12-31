@@ -409,7 +409,8 @@ export class Store {
       missed: config.missed === 'latest' ? 'latest' : 'skip',
       ...(monitor ? { monitor } : {}),
       notificationIds: [...new Set(notificationIds)],
-      events: [...new Set(events.length ? events : ['failure'])] as ('failure' | 'repeated' | 'recovery')[],
+        events: [...new Set(events.length || Array.isArray(config.events) && config.events.length === 0
+          ? events : ['failure'])] as ('failure' | 'repeated' | 'recovery')[],
       threshold: boundedInteger(config.threshold, 1, 50, 3),
       notificationMode: config.notificationMode === 'default' || config.notificationMode === 'custom' || config.notificationMode === 'off'
         ? config.notificationMode : notificationIds.length ? 'custom' : 'default',

@@ -1156,6 +1156,61 @@ test('legacy monitor aliases remain enrolled, editable, and overridable by expli
   assert.ok(open[0].resolved);
 });
 
+test('queued alert retries honor current policy and keep the original webhook event ID', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'alert-policy-retry-'));
+  const seen = new Map();
+  const onFetch = async request => {
+    if (new URL(request.url).pathname !== '/notify') return new Response(null, { status: 503 });
+    const payload = await request.json();
+    const attempts = seen.get(payload.subject) ?? [];
+    attempts.push(payload);
+    seen.set(payload.subject, attempts);
+    return new Response(null, { status: attempts.length === 1 ? 503 : 204 });
+  };
+  let mf = await runtime({ persist, onFetch });
+  t.after(() => mf?.dispose());
+  let api = await login(mf);
+  await configureAlerts(api);
+  const jobInput = { enabled: false, schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 60 } },
+    request: { url: 'https://' + receiver + '/job', retries: 0 } };
+  const job = (await api('jobs', 'POST', { ...jobInput, name: 'Disable job alerts' })).result;
+  const retryJob = (await api('jobs', 'POST', { ...jobInput, name: 'Retry job alerts' })).result;
+  const heartbeat = (await api('heartbeats', 'POST', { name: 'Disable heartbeat alerts', interval: 60, grace: 2 })).result;
+  for (const current of [job, retryJob]) assert.equal((await api('jobs/' + current.id + '/run', 'POST')).status, 202);
+  assert.equal((await mf.dispatchFetch(origin + '/api/v1/heartbeat/' + heartbeat.monitor.id + '/fail', {
+    method: 'POST', headers: { authorization: 'Bearer ' + heartbeat.token },
+  })).status, 204);
+  const queued = await eventually(async () => {
+    const { result } = await api('notifications/deliveries');
+    return result.deliveries.length === 3 && result.deliveries.every(item => item.tries === 1 && !item.finished && item.error) && result.deliveries;
+  });
+  for (const item of queued) assert.ok(item.due - Date.now() > 20_000, 'the first failure defers delivery for 30 seconds');
+  const current = (await api('jobs/' + job.id)).result;
+  assert.equal((await api('jobs/' + job.id, 'PUT', { ...current, request: undefined, notificationMode: 'off' })).status, 200);
+  const state = (await api('heartbeats/' + heartbeat.monitor.id)).result.monitor;
+  assert.equal((await api('heartbeats/' + heartbeat.monitor.id, 'PUT', { ...state, notificationMode: 'off' })).status, 200);
+  await mf.dispose();
+  mf = undefined;
+  const db = await openDatabase(persist);
+  try { db.prepare('UPDATE deliveries SET due = ? WHERE finished IS NULL').run(Date.now() - 1); }
+  finally { db.close(); }
+  mf = await runtime({ persist, onFetch });
+  api = await login(mf);
+  await putSettings(api, (await api('settings')).result);
+  const finished = await eventually(async () => {
+    const { result } = await api('notifications/deliveries');
+    return result.deliveries.length === 3 && result.deliveries.every(item => item.finished) && result.deliveries;
+  });
+  assert.equal(seen.get(job.id).length, 1);
+  assert.equal(seen.get(heartbeat.monitor.id).length, 1);
+  assert.equal(finished.filter(item => item.tries === 1 && /policy changed/.test(item.error)).length, 2);
+  const attempts = seen.get(retryJob.id);
+  assert.equal(attempts.length, 2);
+  assert.ok(attempts[0].eventId);
+  assert.equal(attempts[1].eventId, attempts[0].eventId);
+  assert.equal(finished.filter(item => item.tries === 2 && !item.error).length, 1);
+});
+
 test('queued failure deliveries are suppressed after recovery and destination edits', async t => {
   const persist = await mkdtemp(resolve('.wrangler', 'monitor-delivery-'));
   let jobFails = true;

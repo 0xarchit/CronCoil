@@ -1,4 +1,4 @@
-import { effectiveRetryWrites, writeRequestMethod, type Notification, type QueueBudget, type QueueStatus,
+import { effectiveRetryWrites, writeRequestMethod, type Notification, type NotificationPolicy, type QueueBudget, type QueueStatus,
   type QueueSummary, type RequestConfig, type Settings } from '../src/model';
 import { decrypt } from './crypto';
 import { nextSchedule, retryDelay, scheduleInfo } from './engine';
@@ -201,6 +201,7 @@ export class Queue {
   private claim(now: number, limit: number, jobLimit: number, budget: number, saveWriteMode: boolean): Work[] {
     const work: Work[] = [];
     let maintenance: Set<string> | undefined;
+    let defaultPolicy: NotificationPolicy | undefined;
     const own = this.db.get('hostname', '');
     // Pick both work types by deadline so a busy job queue cannot starve notifications.
     const rows = this.db.rows<{ id: string; kind: 'run' | 'notification'; due: number; attempt: number }>(`
@@ -220,7 +221,9 @@ export class Queue {
           this.db.write('UPDATE deliveries SET finished = ?, error = ? WHERE id = ?', now, reason, item.id);
           this.db.invalidateCleanup(now);
         };
-        // Validate queued deliveries against the current event generation and destination identity (M06).
+        // Validate queued deliveries against the current event generation, destination and policy.
+        let subject = delivery.subject;
+        let heartbeat = delivery.run_state === 'heartbeat';
         if (delivery.event_id) {
           const transition = this.db.one<{ subject: string; kind: string; sequence: number }>(
             'SELECT subject, kind, sequence FROM monitor_transitions WHERE id = ?', delivery.event_id);
@@ -229,16 +232,13 @@ export class Queue {
             suppressed('Alert superseded by a newer monitor event');
             continue;
           }
-          if (transition.kind === 'heartbeat') {
-            const heartbeat = this.db.one<{ state: string }>('SELECT state FROM heartbeats WHERE id = ?', transition.subject);
-            if (!heartbeat || heartbeat.state === 'disabled' || heartbeat.state === 'paused') {
-              suppressed('Heartbeat is not active');
-              continue;
-            }
-          } else if (transition.kind === 'job' && !this.db.job(transition.subject)) {
-            suppressed('Job was removed');
-            continue;
-          }
+          subject = transition.subject;
+          heartbeat = transition.kind === 'heartbeat';
+        }
+        const job = subject && !heartbeat ? this.db.job(subject) : undefined;
+        if (delivery.event_id && !heartbeat && !job) {
+          suppressed('Job was removed');
+          continue;
         }
         const target = this.db.one<{ encrypted: string; revision: number }>(
           'SELECT encrypted, revision FROM notifications WHERE id = ?', delivery.target);
@@ -252,11 +252,23 @@ export class Queue {
         }
         // An alert from an old execution generation is stale: the run that produced it no longer
         // describes the current job configuration, so it must not reach the new destination (M5).
-        if (delivery.subject && delivery.run_revision != null) {
-          const generation = this.db.one<{ execution_revision: number }>(
-            'SELECT execution_revision FROM jobs WHERE id = ? AND deleted = 0', delivery.subject);
-          if (generation && generation.execution_revision !== delivery.run_revision) {
-            suppressed('Alert superseded by a new job configuration');
+        if (job && delivery.run_revision != null && job.execution_revision !== delivery.run_revision) {
+          suppressed('Alert superseded by a new job configuration');
+          continue;
+        }
+        if (subject && heartbeat) {
+          const allowed = this.monitoring.heartbeatDeliveryAllowed(subject, delivery.target, delivery.event,
+            defaultPolicy ??= this.db.notificationDefaults());
+          if (allowed !== true) {
+            suppressed(allowed === null ? 'Heartbeat is not active' : 'Notification policy changed');
+            continue;
+          }
+        } else if (job) {
+          const config = this.db.config(job);
+          const policy = config.notificationMode === 'default' ? defaultPolicy ??= this.db.notificationDefaults() : config;
+          if (config.notificationMode === 'off' || !policy.notificationIds.includes(delivery.target) ||
+              !policy.events.some(event => event === delivery.event)) {
+            suppressed('Notification policy changed');
             continue;
           }
         }
