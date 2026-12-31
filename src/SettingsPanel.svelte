@@ -1,7 +1,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import { Bell, BellRing, Globe2, LoaderCircle, Package, Palette, Pencil, Save, Shield, Trash2 } from '@lucide/svelte';
-  import { api, message, when } from './client';
+  import { api, ApiFailure, message, when } from './client';
   import { clearDraft, mergeTyped, readDraft, saveDraft } from './drafts';
   import NotificationFields from './NotificationFields.svelte';
   import type { Delivery, Notification, NotificationPolicy, ReadinessReport, Settings } from './model';
@@ -20,24 +20,24 @@
   } = $props();
   // Workspace preferences are non-secret, so an unfinished edit survives a session change (Muse M9).
   const draftKey = 'settings-panel';
-  type SettingsDraft = { preferences?: Record<string, unknown>; hosts?: string };
+  type SettingsDraft = { preferences?: Record<string, unknown>; hosts?: string; baseRevision?: number };
+  function editablePreferences(value: Settings) {
+    const { timezone, minInterval, maxJobs, concurrency, dailyAttempts, retention, saveWriteMode } = value;
+    return { timezone, minInterval, maxJobs, concurrency, dailyAttempts, retention, saveWriteMode };
+  }
   const restored = untrack(() => {
     const saved = readDraft<SettingsDraft>(draftKey);
     const base = { draft: { ...settings }, hosts: settings.allowlist.join('\n') };
     if (!saved?.preferences) return { ...base, restored: false };
     const draft = mergeTyped(base.draft, saved.preferences);
-    draft.revision = base.draft.revision;
+    draft.revision = saved.baseRevision;
     draft.allowlist = base.draft.allowlist;
     return { draft, hosts: typeof saved.hosts === 'string' ? saved.hosts : base.hosts, restored: true };
   });
   let { draft, hosts } = $state({ draft: restored.draft, hosts: restored.hosts });
   let draftRestored = $state(restored.restored);
-  function discardDraft() {
-    clearDraft(draftKey);
-    draft = { ...settings };
-    hosts = settings.allowlist.join('\n');
-    draftRestored = false;
-  }
+  let settingsConflict = $state(false);
+  const staleDraft = $derived(settingsConflict || draft.revision !== settings.revision);
   function initialDefaults(): NotificationPolicy {
     return { ...defaults, notificationIds: [...defaults.notificationIds], events: [...defaults.events] };
   }
@@ -55,25 +55,6 @@
   let appliedSettings: Settings | undefined;
   let appliedDefaults: NotificationPolicy | undefined;
 
-  // Persist unsaved preference edits without ever storing destination secrets.
-  $effect(() => {
-    const preferences = {
-      timezone: draft.timezone, minInterval: draft.minInterval, maxJobs: draft.maxJobs,
-      concurrency: draft.concurrency, dailyAttempts: draft.dailyAttempts, retention: draft.retention,
-      saveWriteMode: draft.saveWriteMode,
-    };
-    const currentHosts = hosts;
-    untrack(() => {
-      if (!appliedSettings) return; // Wait for the loaded baseline so pristine values are not stored as a draft.
-      if (JSON.stringify(preferences) === JSON.stringify({
-        timezone: appliedSettings.timezone, minInterval: appliedSettings.minInterval, maxJobs: appliedSettings.maxJobs,
-        concurrency: appliedSettings.concurrency, dailyAttempts: appliedSettings.dailyAttempts,
-        retention: appliedSettings.retention, saveWriteMode: appliedSettings.saveWriteMode,
-      }) && currentHosts === appliedSettings.allowlist.join('\n')) return;
-      saveDraft(draftKey, { preferences, hosts: currentHosts });
-    });
-  });
-
   $effect(() => {
     const current = settings;
     untrack(() => {
@@ -85,6 +66,17 @@
       appliedSettings = current;
     });
   });
+  // Persist the edit's original revision so reopening a draft cannot bypass a concurrent save.
+  $effect(() => {
+    const preferences = editablePreferences(draft);
+    if (!staleDraft && JSON.stringify(preferences) === JSON.stringify(editablePreferences(settings)) &&
+        hosts === settings.allowlist.join('\n')) {
+      clearDraft(draftKey);
+      draftRestored = false;
+    } else {
+      saveDraft(draftKey, { preferences, hosts, baseRevision: draft.revision });
+    }
+  });
   $effect(() => {
     const current = defaults;
     untrack(() => {
@@ -93,24 +85,43 @@
     });
   });
 
-  function clearSettingsDraft() { clearDraft(draftKey); draftRestored = false; }
+  function resetWorkspace(value: Settings) {
+    draft = { ...value };
+    hosts = value.allowlist.join('\n');
+    clearDraft(draftKey);
+    draftRestored = false;
+    settingsConflict = false;
+  }
 
   async function act(action: Action, operation: () => Promise<unknown>, confirmation = '') {
     if (busy) return;
     busy = action; issue = ''; info = '';
     try { await operation(); info = confirmation; }
-    catch (error) { issue = message(error); }
+    catch (error) {
+      if (action === 'settings' && error instanceof ApiFailure && error.status === 409) settingsConflict = true;
+      else issue = message(error);
+    }
     finally { busy = undefined; }
   }
   function save(event: SubmitEvent) {
     event.preventDefault();
+    if (staleDraft) return;
     return act('settings', async () => {
       const value = await api<Settings>('settings', 'PUT', { ...draft, allowlist: hosts.split(/[\s,]+/).filter(Boolean) });
-      draft = { ...value };
-      hosts = value.allowlist.join('\n');
-      clearSettingsDraft();
+      resetWorkspace(value);
       savePreferences(value);
     }, 'Settings saved.');
+  }
+  function discardDraft() {
+    if (!staleDraft) {
+      resetWorkspace(settings);
+      return;
+    }
+    return act('settings', async () => {
+      const value = await api<Settings>('settings');
+      resetWorkspace(value);
+      savePreferences(value);
+    }, 'Latest settings loaded.');
   }
   function submitDefaults(event: SubmitEvent) {
     event.preventDefault();
@@ -197,11 +208,23 @@
       <h2 class="icon-heading" id="settings-workspace"><Globe2 size={18}/> Workspace preferences</h2>
       <p class="help">Scheduling limits, retained history and destination security for this installation.</p>
     </div>
-    {#if draftRestored}<p class="notice" role="status">Restored unsaved changes from this tab. <button type="button" onclick={discardDraft}>Discard draft</button></p>{/if}
+    {#if staleDraft}
+      <div class="notice settings-draft-notice" role="status">
+        <p>This draft is based on older workspace settings. Reload the saved values before editing again.</p>
+        <button type="button" disabled={!!busy} onclick={discardDraft}>Discard draft and reload</button>
+      </div>
+    {:else if draftRestored}
+      <div class="notice settings-draft-notice" role="status">
+        <p>Restored unsaved changes from this tab.</p>
+        <button type="button" disabled={!!busy} onclick={discardDraft}>Discard draft</button>
+      </div>
+    {/if}
+    <fieldset class="settings-fields" aria-label="Workspace settings fields" disabled={busy === 'settings'}>
     <section class="settings-group" aria-labelledby="settings-scheduling">
       <h3 id="settings-scheduling">Scheduling and limits</h3>
       <div class="fields">
-        <label>Default timezone<input bind:value={draft.timezone} required/></label>
+        <label>Default timezone<input bind:value={draft.timezone} required/>
+          <small>Used for new jobs. Existing schedules keep their own timezone.</small></label>
         <label>Minimum interval (minutes)<input type="number" min="1" max="1440" bind:value={draft.minInterval} required/>
           <small>Applies to fixed and random intervals and to the spacing between cron occurrences.</small></label>
         <label>Maximum jobs<input type="number" min="1" max="100" bind:value={draft.maxJobs} required/></label>
@@ -222,9 +245,10 @@
       <label>Approved destination hosts<textarea bind:value={hosts} rows="4" placeholder="api.example.com"></textarea>
         <small>One hostname per line. Approve only hosts and DNS operators you trust.</small></label>
     </section>
+    </fieldset>
     <div class="actions settings-save">
-      <button class="primary" disabled={!!busy}>{#if busy === 'settings'}<LoaderCircle class="spin" size={16}/>{:else}<Save size={16}/>{/if} {busy === 'settings' ? 'Saving…' : 'Save settings'}</button>
-      <button type="button" disabled={!!busy} onclick={discardDraft}>Reset changes</button>
+      <button class="primary" disabled={!!busy || staleDraft}>{#if busy === 'settings' && !staleDraft}<LoaderCircle class="spin" size={16}/>{:else}<Save size={16}/>{/if} {busy === 'settings' && !staleDraft ? 'Saving…' : 'Save settings'}</button>
+      {#if !staleDraft}<button type="button" disabled={!!busy} onclick={discardDraft}>Reset changes</button>{/if}
     </div>
   </form>
 

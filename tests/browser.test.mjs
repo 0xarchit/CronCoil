@@ -272,6 +272,72 @@ test('Jobs stays idle until manually refreshed and history loads on demand', { s
   assert.equal(historyReads, 5);
 });
 
+test('workspace preferences preserve concurrent saves and discard reverted drafts',
+  { skip: !executablePath, timeout: 45_000 }, async t => {
+    await bundleWorker();
+    const mf = await runtime();
+    t.after(() => mf.dispose());
+    const api = sessionClient(mf);
+    assert.equal((await api('login', 'POST', { token: owner })).status, 200);
+    const { result: initial } = await api('settings');
+    const browser = await chromium.launch({ executablePath });
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    const origin = (await mf.ready).origin;
+    await page.goto(origin + '/settings');
+    await page.getByLabel('Owner token', { exact: true }).fill(owner);
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    const settingsLink = page.getByRole('link', { name: 'Settings', exact: true });
+    await settingsLink.click();
+    const form = page.getByRole('form', { name: 'Workspace preferences' });
+    const timezone = form.getByLabel('Default timezone');
+    await timezone.fill('Europe/Paris');
+    await timezone.fill(initial.timezone);
+    await page.getByRole('link', { name: 'Jobs', exact: true }).click();
+    await settingsLink.click();
+    await timezone.waitFor();
+    assert.equal(await timezone.inputValue(), initial.timezone, 'Reverted values are not brought back on navigation');
+
+    await timezone.fill('Europe/Paris');
+    await page.getByRole('link', { name: 'Jobs', exact: true }).click();
+    const updated = await putSettings(api, { ...initial, retention: 14, allowlist: [receiver] });
+    assert.equal(updated.status, 200);
+    await settingsLink.click();
+    await page.reload();
+    await form.getByText(/This draft is based on older workspace settings/).waitFor({ timeout: 2200 });
+    assert.equal(await timezone.inputValue(), 'Europe/Paris');
+    assert.equal(await form.getByRole('button', { name: 'Save settings' }).isDisabled(), true);
+    await form.getByRole('button', { name: 'Discard draft and reload' }).click();
+    await form.getByLabel('Log retention (days)').waitFor();
+    await page.waitForFunction(() => document.querySelector('.settings-preferences textarea')?.value === 'receiver.example.com');
+    assert.equal(await form.getByLabel('Log retention (days)').inputValue(), '14');
+    assert.equal(await timezone.inputValue(), initial.timezone);
+
+    await timezone.fill('Invalid/Timezone');
+    await form.getByRole('button', { name: 'Save settings' }).click();
+    await page.getByRole('alert').filter({ hasText: /timezone/i }).waitFor();
+    assert.equal((await api('settings')).result.revision, updated.result.revision);
+    await timezone.fill('America/New_York');
+    await form.getByLabel('Save Write Mode').uncheck();
+    const beforeSave = await putSettings(api, { ...updated.result, maxJobs: 40 });
+    await form.getByRole('button', { name: 'Save settings' }).click();
+    await form.getByText(/This draft is based on older workspace settings/).waitFor();
+    assert.equal(await timezone.inputValue(), 'America/New_York');
+    assert.deepEqual((await api('settings')).result, beforeSave.result);
+    await form.getByRole('button', { name: 'Discard draft and reload' }).click();
+    await page.waitForFunction(() => [...document.querySelectorAll('.settings-preferences input[type=number]')].some(input => input.value === '40'));
+    await timezone.fill('America/New_York');
+    await form.getByLabel('Save Write Mode').uncheck();
+    await form.getByRole('button', { name: 'Save settings' }).click();
+    await page.getByText('Settings saved.', { exact: true }).waitFor();
+    const { result: saved } = await api('settings');
+    assert.deepEqual(saved, { ...beforeSave.result, timezone: 'America/New_York', saveWriteMode: false, revision: beforeSave.result.revision + 1 });
+    await page.getByLabel('Table density').selectOption('compact');
+    await page.reload();
+    assert.equal(await page.getByLabel('Table density').inputValue(), 'compact');
+    assert.deepEqual((await api('settings')).result, saved);
+  });
+
 test('production dashboard schedules an India-time job that executes with the browser closed',
   { skip: !executablePath && 'Set CRONCOIL_CHROME to run the Chromium smoke test', timeout: 90_000 }, async t => {
     await access(executablePath);
