@@ -109,6 +109,35 @@ test('deep readiness verifies legacy encrypted state and detects wrong keys', as
   const failed = await mf.dispatchFetch(deepUrl);
   assert.equal(failed.status, 503);
   assert.deepEqual(await failed.json(), unavailable);
+  const degradedClient = sessionClient(mf);
+  assert.equal((await degradedClient('login', 'POST', { token: owner })).status, 200);
+  const report = await degradedClient('readiness');
+  assert.equal(report.status, 200);
+  assert.equal(report.result.ready, false);
+  assert.equal(report.result.storageOk, true);
+  assert.equal(report.result.encryptionKeyValid, true);
+  assert.equal(report.result.storedCredentialsReadable, false);
+  assert.doesNotMatch(JSON.stringify(report.result), new RegExp(receiver.replaceAll('.', '\\.'), 'i'));
+});
+
+test('readiness reports a storage failure when a diagnostic table is unavailable', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'readiness-storage-'));
+  let mf = await runtime({ persist });
+  t.after(() => mf.dispose());
+  const client = sessionClient(mf);
+  assert.equal((await client('login', 'POST', { token: owner })).status, 200);
+  await mf.dispose();
+  const db = await openDatabase(persist);
+  try { db.exec('DROP TABLE requests'); } finally { db.close(); }
+  mf = await runtime({ persist });
+  const degradedClient = sessionClient(mf);
+  assert.equal((await degradedClient('login', 'POST', { token: owner })).status, 200);
+  const report = await degradedClient('readiness');
+  assert.equal(report.status, 200);
+  assert.equal(report.result.ready, false);
+  assert.equal(report.result.storageOk, false);
+  assert.equal(report.result.encryptionKeyValid, true);
+  assert.equal(report.result.storedCredentialsReadable, undefined);
 });
 
 async function setup(t, options, preferences = {}) {

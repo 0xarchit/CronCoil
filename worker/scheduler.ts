@@ -114,18 +114,28 @@ export class Scheduler extends DurableObject<Env> {
   async readinessReport(now = Date.now()): Promise<ReadinessReport> {
     let storageOk = false;
     let schemaVersion = 0;
+    let reqRows: { encrypted: string }[] = [];
+    let notifRows: { encrypted: string }[] = [];
+    let workload = { jobsCount: 0, heartbeatsCount: 0, overdueHeartbeats: 0, pendingRuns: 0, pendingDeliveries: 0 };
     try {
-      this.db.one('SELECT 1 FROM jobs LIMIT 1');
       schemaVersion = this.db.one<{ version: number }>('SELECT MAX(version) AS version FROM migrations')?.version ?? 0;
+      reqRows = this.db.rows<{ encrypted: string }>('SELECT encrypted FROM requests LIMIT 5');
+      notifRows = this.db.rows<{ encrypted: string }>('SELECT encrypted FROM notifications LIMIT 5');
+      workload = {
+        jobsCount: this.db.value('SELECT COUNT(*) AS value FROM jobs WHERE deleted = 0'),
+        heartbeatsCount: this.db.value('SELECT COUNT(*) AS value FROM heartbeats'),
+        overdueHeartbeats: this.db.value("SELECT COUNT(*) AS value FROM heartbeats WHERE state = 'overdue'"),
+        pendingRuns: this.db.value('SELECT COUNT(*) AS value FROM runs WHERE finished IS NULL'),
+        pendingDeliveries: this.db.value('SELECT COUNT(*) AS value FROM deliveries WHERE finished IS NULL'),
+      };
       storageOk = true;
     } catch { /* Handled via storageOk: false */ }
     const encryptionKeyValid = await verifyEncryptionKey(this.env.CRONCOIL_ENCRYPTION_KEY);
-    const reqRows = storageOk ? this.db.rows<{ encrypted: string }>('SELECT encrypted FROM requests LIMIT 5') : [];
-    const notifRows = storageOk ? this.db.rows<{ encrypted: string }>('SELECT encrypted FROM notifications LIMIT 5') : [];
     let encryptedRequestsChecked = 0;
     let encryptedNotificationsChecked = 0;
     let decryptOk = encryptionKeyValid;
-    if (decryptOk) {
+    const checkStoredCredentials = storageOk && encryptionKeyValid && reqRows.length + notifRows.length > 0;
+    if (checkStoredCredentials) {
       try {
         for (const row of reqRows) {
           const value = await decrypt<unknown>(row.encrypted, this.env.CRONCOIL_ENCRYPTION_KEY);
@@ -144,15 +154,12 @@ export class Scheduler extends DurableObject<Env> {
     return {
       ready: storageOk && decryptOk,
       encryptionKeyValid,
+      ...(checkStoredCredentials && { storedCredentialsReadable: decryptOk }),
       storageOk,
       schemaVersion,
       encryptedRequestsChecked,
       encryptedNotificationsChecked,
-      jobsCount: storageOk ? this.db.value('SELECT COUNT(*) AS value FROM jobs WHERE deleted = 0') : 0,
-      heartbeatsCount: storageOk ? this.db.value('SELECT COUNT(*) AS value FROM heartbeats') : 0,
-      overdueHeartbeats: storageOk ? this.db.value("SELECT COUNT(*) AS value FROM heartbeats WHERE state = 'overdue'") : 0,
-      pendingRuns: storageOk ? this.db.value('SELECT COUNT(*) AS value FROM runs WHERE finished IS NULL') : 0,
-      pendingDeliveries: storageOk ? this.db.value('SELECT COUNT(*) AS value FROM deliveries WHERE finished IS NULL') : 0,
+      ...workload,
       checkedAt: now,
     };
   }

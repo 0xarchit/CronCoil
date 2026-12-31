@@ -50,6 +50,7 @@
   type Action = 'settings' | 'defaults' | 'target' | 'test' | 'remove' | 'revoke' | 'readiness' | 'export' | 'import';
   let busy = $state<Action>();
   let readiness = $state<ReadinessReport>();
+  let readinessIssue = $state('');
   let importText = $state('');
   let importResult = $state<{ importedJobs: number; skippedJobs: number; importedHeartbeats: number; skippedHeartbeats: number; errors: string[] }>();
   let appliedSettings: Settings | undefined;
@@ -166,7 +167,12 @@
   }
   function checkReadiness() {
     return act('readiness', async () => {
-      readiness = await api<ReadinessReport>('readiness');
+      try {
+        readiness = await api<ReadinessReport>('readiness');
+        readinessIssue = '';
+      } catch (error) {
+        readinessIssue = message(error);
+      }
     });
   }
   function exportWorkspace() {
@@ -352,19 +358,39 @@
     <section class="panel section" aria-labelledby="settings-readiness">
       <div class="settings-head">
         <h2 class="icon-heading" id="settings-readiness"><Shield size={18}/> System readiness</h2>
-        <p class="help">Verify SQLite storage, schema version and encrypted credentials without exposing secrets.</p>
+        <p class="help">Check scheduler storage and a sample of saved credentials.</p>
       </div>
       <div class="actions">
-        <button type="button" disabled={!!busy} onclick={checkReadiness}>{busy === 'readiness' ? 'Checking…' : 'Run readiness check'}</button>
+        <button type="button" disabled={!!busy} onclick={checkReadiness}>
+          {#if busy === 'readiness'}<LoaderCircle class="spin" size={16}/> Checking…
+          {:else}{readinessIssue ? 'Retry readiness check' : 'Run readiness check'}{/if}
+        </button>
       </div>
+      {#if readinessIssue}<p class="error" role="alert">{readinessIssue}</p>{/if}
       {#if readiness}
+        {@const previous = !!readinessIssue || busy === 'readiness'}
+        <p class="help" role="status">{previous ? 'Showing the last completed check' : 'Checked'} ·
+          <time datetime={new Date(readiness.checkedAt).toISOString()}>{when(readiness.checkedAt, settings.timezone)}</time>
+        </p>
         <dl class="details">
-          <div><dt>Status</dt><dd><span class="badge" class:active={readiness.ready} class:failure={!readiness.ready}>{readiness.ready ? 'Ready' : 'Degraded'}</span></dd></div>
-          <div><dt>Schema version</dt><dd>{readiness.schemaVersion}</dd></div>
-          <div><dt>Encryption key</dt><dd>{readiness.encryptionKeyValid ? 'Valid' : 'Invalid'}</dd></div>
-          <div><dt>Checked secrets</dt><dd>{readiness.encryptedRequestsChecked} requests · {readiness.encryptedNotificationsChecked} notifications</dd></div>
-          <div><dt>Active workload</dt><dd>{readiness.jobsCount} jobs · {readiness.heartbeatsCount} heartbeats ({readiness.overdueHeartbeats} overdue)</dd></div>
-          <div><dt>Pending queue</dt><dd>{readiness.pendingRuns} runs · {readiness.pendingDeliveries} deliveries</dd></div>
+          <div><dt>Status</dt><dd><span class="badge" class:active={!previous && readiness.ready} class:failure={!previous && !readiness.ready}>
+            {previous ? (readiness.ready ? 'Previously ready' : 'Previously degraded') : (readiness.ready ? 'Ready' : 'Degraded')}
+          </span></dd></div>
+          <div><dt>Scheduler storage</dt><dd>{readiness.storageOk ? 'Available' : 'Unavailable'}
+            {#if readiness.storageOk}<small>Schema version {readiness.schemaVersion}</small>{/if}
+          </dd></div>
+          <div><dt>Configured encryption key</dt><dd>{readiness.encryptionKeyValid ? 'Valid' : 'Invalid'}</dd></div>
+          {#if readiness.storageOk}
+            <div><dt>Saved credentials</dt><dd>
+              {#if readiness.storedCredentialsReadable === false}Could not decrypt a saved record
+              {:else if readiness.storedCredentialsReadable === true}Sample readable
+              {:else if readiness.ready && readiness.encryptedRequestsChecked + readiness.encryptedNotificationsChecked === 0}No saved credentials sampled
+              {:else}No sample result{/if}
+              <small>Read {readiness.encryptedRequestsChecked} request and {readiness.encryptedNotificationsChecked} notification records</small>
+            </dd></div>
+            <div><dt>Workspace</dt><dd>{readiness.jobsCount} jobs · {readiness.heartbeatsCount} heartbeats ({readiness.overdueHeartbeats} overdue)</dd></div>
+            <div><dt>Pending queue</dt><dd>{readiness.pendingRuns} runs · {readiness.pendingDeliveries} deliveries</dd></div>
+          {/if}
         </dl>
       {/if}
     </section>

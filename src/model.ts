@@ -163,6 +163,7 @@ export interface SchedulerUsage {
 export interface ReadinessReport {
   ready: boolean;
   encryptionKeyValid: boolean;
+  storedCredentialsReadable?: boolean;
   storageOk: boolean;
   schemaVersion: number;
   encryptedRequestsChecked: number;

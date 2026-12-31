@@ -338,6 +338,38 @@ test('workspace preferences preserve concurrent saves and discard reverted draft
     assert.deepEqual((await api('settings')).result, saved);
   });
 
+test('settings reports the installed release and distinguishes a stale readiness report from a live check',
+  { skip: !executablePath, timeout: 40_000 }, async t => {
+    await bundleWorker();
+    const mf = await runtime({ bindings: { CRONCOIL_INSTALL_ID: 'fixture-install', CRONCOIL_RELEASE: '0.3.8' } });
+    t.after(() => mf.dispose());
+    const browser = await chromium.launch({ executablePath });
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.goto((await mf.ready).origin + '/settings');
+    await page.getByLabel('Owner token', { exact: true }).fill(owner);
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    await page.getByRole('link', { name: 'Settings', exact: true }).click();
+    const installation = page.getByRole('region', { name: 'Installation' });
+    await installation.getByText('v0.3.8', { exact: true }).waitFor();
+    assert.equal(await installation.getByRole('link', { name: 'Release notes' }).getAttribute('href'),
+      'https://github.com/0xarchit/CronCoil/releases/tag/v0.3.8');
+    const readiness = page.getByRole('region', { name: 'System readiness' });
+    const check = readiness.getByRole('button', { name: /readiness check/ });
+    await check.click();
+    await readiness.getByText('Ready', { exact: true }).waitFor();
+    await page.route('**/api/v1/readiness', route => route.fulfill({
+      status: 503, json: { message: 'Scheduler is temporarily unavailable' },
+    }), { times: 1 });
+    await check.click();
+    await readiness.getByRole('alert').filter({ hasText: /Scheduler is temporarily unavailable/ }).waitFor({ timeout: 2500 });
+    await readiness.getByText(/Showing the last completed check/).waitFor();
+    assert.equal(await readiness.getByText('Ready', { exact: true }).count(), 0);
+    await readiness.getByRole('button', { name: 'Retry readiness check' }).click();
+    await readiness.getByText('Ready', { exact: true }).waitFor();
+    assert.equal(await readiness.getByRole('alert').count(), 0);
+  });
+
 test('production dashboard schedules an India-time job that executes with the browser closed',
   { skip: !executablePath && 'Set CRONCOIL_CHROME to run the Chromium smoke test', timeout: 90_000 }, async t => {
     await access(executablePath);
