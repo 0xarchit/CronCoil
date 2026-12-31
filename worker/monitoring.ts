@@ -215,20 +215,18 @@ export class Monitoring {
     return { id, name, subjects, starts, ends } satisfies MaintenanceWindow;
   }
   cancelMaintenance(id: string, now = Date.now()) {
-    const row = this.db.one<{ subjects: string }>('SELECT subjects FROM maintenance WHERE id = ?', id);
+    const row = this.db.one<Pick<WindowRow, 'subjects' | 'starts' | 'ends'>>(
+      'SELECT subjects, starts, ends FROM maintenance WHERE id = ?', id);
     this.db.write('DELETE FROM maintenance WHERE id = ?', id);
-    if (row) {
-      try {
-        const subjects = JSON.parse(row.subjects) as unknown;
-        if (Array.isArray(subjects)) {
-          for (const subject of subjects) {
-            if (typeof subject !== 'string' || this.inMaintenance(subject, now)) continue;
-            // Cancelling a window drops alerts it suppressed instead of replaying stale failures.
-            this.db.write('UPDATE heartbeats SET pending_failure_id = NULL WHERE id = ?', subject);
-            this.db.write('UPDATE jobs SET pending_failure_id = NULL WHERE id = ?', subject);
-          }
-        }
-      } catch { /* Ignore malformed legacy window subjects. */ }
+    if (row && row.starts <= now && row.ends > now) {
+      const stillCovered = this.activeMaintenanceSubjects(now);
+      for (const subject of this.windowSubjects(row.subjects)) {
+        if (stillCovered.has(subject)) continue;
+        // Only cancelling active coverage drops its suppressed alerts. An expired window is
+        // still eligible for normal reassessment, and a future window never suppressed anything.
+        this.db.write('UPDATE heartbeats SET pending_failure_id = NULL WHERE id = ?', subject);
+        this.db.write('UPDATE jobs SET pending_failure_id = NULL WHERE id = ?', subject);
+      }
     }
     this.db.invalidateCleanup();
   }

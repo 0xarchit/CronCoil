@@ -42,6 +42,7 @@
   let active = true;
   let controller: AbortController | undefined;
   let choices = $derived([...jobs, ...(workspace?.heartbeats ?? [])]);
+  let subjectNames = $derived(new Map(choices.map(choice => [choice.id, choice.name])));
   let rows = $derived(incidentView === 'open' ? openIncidents : resolvedIncidents);
   let nextCursor = $derived(incidentView === 'open' ? openNext : resolvedNext);
   let monitoredJobs = $derived(jobs.filter(job => job.monitor?.enabled));
@@ -60,6 +61,15 @@
   const monitorSources: Record<string, string> = {
     explicit: 'explicit', tag: 'monitor tag', legacy: 'legacy record', none: 'not configured',
   };
+  $effect(() => {
+    const boundaries = (workspace?.maintenance ?? []).flatMap(window => [window.starts, window.ends])
+      .filter(boundary => boundary > clock);
+    if (!boundaries.length) return;
+    // Update the visible state at the next boundary without refreshing the workspace.
+    const delay = Math.max(0, Math.min(...boundaries) - Date.now());
+    const timer = setTimeout(() => { clock = Date.now(); }, Math.min(delay, 2_147_483_647));
+    return () => clearTimeout(timer);
+  });
 
   async function loadIncidents(state: 'open' | 'resolved', append: boolean, signal = controller?.signal) {
     if (signal?.aborted) return;
@@ -213,7 +223,7 @@
         <li><div><strong>{monitor.name}</strong><small>{monitor.interval} min interval · {monitor.grace} min grace · {monitor.notificationMode === 'custom' ? 'custom destinations' : monitor.notificationMode === 'off' ? 'notifications off' : 'workspace defaults'}</small>
           <small>Alert events: {monitor.effectiveEvents?.length ? monitor.effectiveEvents.join(', ') : 'none'}</small>
           {#if monitor.notificationWarning}<small class="field-error">{monitor.notificationWarning}</small>{/if}
-          {#if monitor.pendingRecovery}<small>Failure alert pending until maintenance ends</small>{/if}</div>
+          {#if monitor.pendingRecovery}<small>{monitor.state === 'paused' ? 'Failure alert on hold while paused' : 'Failure alert pending after maintenance'}</small>{/if}</div>
           <StatusBadge label={monitor.state} tone={monitor.state === 'healthy' ? 'success' : monitor.state === 'overdue' ? 'failure' : 'paused'}/></li>
       {/each}</ul>{:else}<p class="help">No heartbeat monitors configured.</p>{/if}
     </Panel>
@@ -221,14 +231,21 @@
     <Panel title="Maintenance" description="Checks keep running during a window. CronCoil suppresses alerts for the selected monitors and reassesses failures when the window ends.">
       {@render issue('maintenance')}
       {#if workspace.maintenance.length}<ul class="plain-list operations-list">{#each workspace.maintenance as window (window.id)}
-        <li><div><strong>{window.name}</strong><small>{when(window.starts, timezone)} to {when(window.ends, timezone)} · {window.subjects.length} selected</small></div>
-          <div class="actions"><StatusBadge label={window.starts <= clock && window.ends > clock ? 'Active' : 'Scheduled'} tone="paused"/>
+        {@const windowState = window.ends <= clock ? 'Ended' : window.starts <= clock ? 'Active' : 'Scheduled'}
+        <li><div><strong>{window.name}</strong><small>{when(window.starts, timezone)} to {when(window.ends, timezone)}</small>
+          <small>{window.subjects.map(id => subjectNames.get(id) ?? 'Unavailable monitor').join(' · ')}</small></div>
+          <div class="actions"><StatusBadge label={windowState} tone={windowState === 'Ended' ? undefined : 'paused'}/>
+            {#if windowState !== 'Ended'}
             <button type="button" disabled={!!pending} onclick={event => confirmation?.show({
               title: 'Cancel ' + window.name + '?', label: 'Cancel window',
-              description: 'This window will stop suppressing alerts for its selected monitors.',
+              description: windowState === 'Active'
+                ? 'Alerts suppressed by this window are discarded for monitors without another active window.'
+                : 'Remove this scheduled window before it starts.',
               trigger: event.currentTarget,
               run: () => void change('maintenance', 'Maintenance cancelled.', () => api('maintenance/' + window.id, 'DELETE')),
-            })}>Cancel window</button></div></li>
+            })}>Cancel window</button>
+            {/if}
+          </div></li>
       {/each}</ul>{:else}<EmptyState text="No maintenance scheduled."/>{/if}
       <details class="operation-form"><summary>Schedule maintenance</summary>
         <form onsubmit={saveMaintenance} class="stack" aria-label="Schedule maintenance">

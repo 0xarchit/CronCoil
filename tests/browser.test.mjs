@@ -808,6 +808,58 @@ test('status page edits omit incident history and incident forms accept second-p
     await form.getByRole('button', { name: 'Cancel' }).click();
   });
 
+test('maintenance uses workspace time and updates window status without a network refresh',
+  { skip: !executablePath, timeout: 45_000 }, async t => {
+    await bundleWorker();
+    const mf = await runtime();
+    t.after(() => mf.dispose());
+    const api = sessionClient(mf);
+    assert.equal((await api('login', 'POST', { token: owner })).status, 200);
+    assert.equal((await putSettings(api, { ...(await api('settings')).result, timezone: 'Asia/Kolkata' })).status, 200);
+    const heartbeat = await api('heartbeats', 'POST', { name: 'Backup heartbeat', interval: 15, grace: 3 });
+    assert.equal(heartbeat.status, 201);
+    const browser = await chromium.launch({ executablePath });
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    let monitoringReads = 0;
+    page.on('request', request => {
+      if (request.method() === 'GET' && new URL(request.url()).pathname === '/api/v1/monitoring') monitoringReads++;
+    });
+    await page.clock.install();
+    await page.goto((await mf.ready).origin);
+    await page.getByLabel('Owner token', { exact: true }).fill(owner);
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    await page.getByRole('link', { name: 'Operations', exact: true }).click();
+    await page.getByText('Schedule maintenance', { exact: true }).click();
+    const form = page.getByRole('form', { name: 'Schedule maintenance' });
+    const start = Math.ceil(Date.now() / 60_000) * 60_000 + 120_000;
+    const end = start + 180_000;
+    const kolkata = instant => new Date(instant + 330 * 60_000).toISOString().slice(0, 16);
+    await form.getByLabel('Window name').fill('Backup rollout');
+    await form.getByLabel('Starts (Asia/Kolkata)').fill(kolkata(start));
+    await form.getByLabel('Ends (Asia/Kolkata)').fill(kolkata(start));
+    await form.getByLabel('Backup heartbeat').check();
+    await form.getByRole('button', { name: 'Save window' }).click();
+    await page.getByRole('alert').filter({ hasText: 'End must be after the start and in the future' }).waitFor();
+    assert.equal(await form.getByLabel('Window name').inputValue(), 'Backup rollout');
+    await form.getByLabel('Ends (Asia/Kolkata)').fill(kolkata(end));
+    await form.getByRole('button', { name: 'Save window' }).click();
+    const row = page.getByRole('listitem').filter({ hasText: 'Backup rollout' });
+    await row.getByText('Scheduled', { exact: true }).waitFor();
+    await row.getByText('Backup heartbeat', { exact: true }).waitFor();
+    const { result } = await api('monitoring');
+    const window = result.maintenance.find(item => item.name === 'Backup rollout');
+    assert.deepEqual({ starts: window.starts, ends: window.ends, subjects: window.subjects },
+      { starts: start, ends: end, subjects: [heartbeat.result.monitor.id] });
+    const readsBeforeBoundaries = monitoringReads;
+    await page.clock.fastForward(start - Date.now() + 2500);
+    await row.getByText('Active', { exact: true }).waitFor({ timeout: 3000 });
+    await page.clock.fastForward(end - start);
+    await row.getByText('Ended', { exact: true }).waitFor();
+    assert.equal(await row.getByRole('button', { name: 'Cancel window' }).count(), 0);
+    assert.equal(monitoringReads, readsBeforeBoundaries);
+  });
+
 test('Operations retries the same incident page and acknowledges older incidents in place',
   { skip: !executablePath, timeout: 45_000 }, async t => {
     await bundleWorker();

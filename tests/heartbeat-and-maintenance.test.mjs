@@ -198,6 +198,54 @@ test('R12 · pause keeps the incident and pending failure, and resume does not c
   assert.equal((await api('monitoring')).result.openCount, 0);
 });
 
+test('cancelling another maintenance window preserves the alert from an expired window', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'maintenance-cancel-overlap-'));
+  const alerts = [];
+  const onFetch = async request => {
+    if (new URL(request.url).pathname === '/notify') alerts.push(await request.json());
+    return new Response(null, { status: 204 });
+  };
+  let mf = await runtime({ persist, onFetch });
+  t.after(() => mf?.dispose());
+  let api = await login(mf);
+  await configureAlerts(api, ['failure']);
+  const created = await api('heartbeats', 'POST', { name: 'Overlapping maintenance heartbeat', interval: 10, grace: 0 });
+  assert.equal(created.status, 201);
+  const id = created.result.monitor.id;
+  const now = Date.now();
+  const schedule = async (name, starts, ends) => {
+    const response = await api('maintenance', 'POST', { name, starts, ends, subjects: [id] });
+    assert.equal(response.status, 201);
+    return response.result.id;
+  };
+  const first = await schedule('First active window', now - 1000, now + 600_000);
+  const overlap = await schedule('Second active window', now - 1000, now + 900_000);
+  const future = await schedule('Unrelated future window', now + 1_800_000, now + 2_400_000);
+  assert.equal((await ping(mf, created.result, '/fail')).status, 204);
+  assert.equal((await api('maintenance/' + first, 'DELETE')).status, 200);
+  const pending = async () => (await api('heartbeats/' + id)).result.monitor.pendingRecovery;
+  assert.equal(await pending(), true, 'the remaining active window retains the alert');
+  assert.equal((await api('heartbeats/' + id + '/pause', 'POST')).status, 200);
+  assert.equal(alerts.length, 0);
+  await mf.dispose();
+  mf = undefined;
+  const database = await openDatabase(persist);
+  try { database.prepare('UPDATE maintenance SET ends = ? WHERE id = ?').run(Date.now() - 1, overlap); }
+  finally { database.close(); }
+  mf = await runtime({ persist, onFetch });
+  api = await login(mf);
+  assert.equal((await api('maintenance/' + future, 'DELETE')).status, 200);
+  assert.equal(await pending(), true, 'cancelling a window that never started does not lose the earlier alert');
+  assert.equal((await api('maintenance/' + overlap, 'DELETE')).status, 200);
+  assert.equal(await pending(), true, 'removing an expired window does not lose the earlier alert');
+  assert.equal((await api('heartbeats/' + id + '/resume', 'POST')).status, 200);
+  await eventually(() => alerts.length === 1);
+  assert.match(alerts[0].message, /Overlapping maintenance heartbeat/);
+  assert.equal(await pending(), undefined);
+  await putSettings(api, (await api('settings')).result);
+  assert.equal((await api('notifications')).result.deliveries.filter(item => item.event === 'failure').length, 1);
+});
+
 test('R1 · malformed persisted heartbeat history and maintenance subjects never throw from the alarm', async t => {
   const persist = await mkdtemp(resolve('.wrangler', 'malformed-monitor-'));
   const alerts = [];
