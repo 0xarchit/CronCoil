@@ -86,7 +86,8 @@
       }
     }, creating ? 'Heartbeat monitor created.' : 'Heartbeat monitor saved.');
   }
-  function act(monitor: HeartbeatMonitor, command: 'pause' | 'resume' | 'rotate' | 'delete', trigger: HTMLElement) {
+  function act(monitor: HeartbeatMonitor, command: 'pause' | 'resume' | 'rotate' | 'revoke' | 'delete', trigger: HTMLElement) {
+    const generating = command === 'rotate' && monitor.state === 'disabled';
     const run = () => void change(async () => {
       if (command === 'delete') {
         await api(resource(monitor.id), 'DELETE');
@@ -96,14 +97,19 @@
       if (command === 'rotate') {
         const { token } = await api<{ token: string }>(resource(monitor.id) + '/rotate', 'POST');
         issued = { id: monitor.id, token };
+      } else if (command === 'revoke') {
+        await api(resource(monitor.id) + '/revoke', 'POST');
+        issued = undefined;
       } else item = await api<HeartbeatMonitor>(resource(monitor.id) + '/' + command, 'POST');
       await load();
-    }, 'Heartbeat monitor updated.');
+    }, command === 'revoke' ? 'Heartbeat token revoked.' : 'Heartbeat monitor updated.');
     if (command === 'resume') run();
     else confirmation?.show({
-      title: ({ pause: 'Pause', rotate: 'Rotate token for', delete: 'Delete' }[command]) + ' ' + monitor.name + '?',
-      label: ({ pause: 'Pause monitor', rotate: 'Rotate token', delete: 'Delete monitor' }[command]),
-      description: command === 'rotate' ? 'Update the sender with the new token. The previous token stops working immediately.' :
+      title: (generating ? 'Generate token for' : { pause: 'Pause', rotate: 'Rotate token for', revoke: 'Revoke token for', delete: 'Delete' }[command]) + ' ' + monitor.name + '?',
+      label: generating ? 'Generate token' : { pause: 'Pause monitor', rotate: 'Rotate token', revoke: 'Revoke token', delete: 'Delete monitor' }[command],
+      description: generating ? 'Save the new token and update the sender to start receiving check-ins again.' :
+        command === 'rotate' ? 'Update the sender with the new token. The previous token stops working immediately.' :
+        command === 'revoke' ? 'The current token stops working immediately. Deadline checks stop until you generate a new token.' :
         command === 'delete' ? 'Its public components will show that this source is unavailable.' : 'Deadline checks and alerts pause until you resume the monitor.',
       trigger, run
     });
@@ -176,22 +182,27 @@
       <button class="primary" disabled={pending}>{creating ? 'Create heartbeat' : 'Save monitor'}</button>
     </form></section>
   {:else if item && !creating && !editing}
+    {@const state = item.state}
     <Panel title="Health">
-      <StatusBadge label={labels[item.state]} tone={tone(item.state)}/>
-      <dl><dt>Expected interval</dt><dd>{item.interval} minutes</dd><dt>Grace period</dt><dd>{item.grace} minutes</dd>
-        <dt>Last heartbeat</dt><dd>{when(item.lastPing, timezone)}</dd>
-        {#if item.lastStart}<dt>Last start signal</dt><dd>{when(item.lastStart, timezone)}</dd>{/if}
-        <dt>Next expected</dt><dd>{when(item.deadline === null ? null : item.deadline - item.grace * 60_000, timezone)}</dd>
-        <dt>Deadline</dt><dd>{when(item.deadline, timezone)}</dd>
-        <dt>Notifications</dt><dd>{item.notificationMode === 'custom' ? 'Selected destinations' : item.notificationMode === 'off' ? 'Off' : 'Workspace defaults'}</dd>
-        <dt>Alert events</dt><dd>{item.effectiveEvents?.length ? item.effectiveEvents.join(', ') : 'None'}</dd></dl>
+      {#snippet actions()}<StatusBadge label={labels[state]} tone={tone(state)}/>{/snippet}
+      <dl class="details heartbeat-details">
+        <div><dt>Expected interval</dt><dd>{item.interval} minutes</dd></div>
+        <div><dt>Grace period</dt><dd>{item.grace} minutes</dd></div>
+        <div><dt>Last heartbeat</dt><dd>{when(item.lastPing, timezone)}</dd></div>
+        {#if item.lastStart}<div><dt>Last start signal</dt><dd>{when(item.lastStart, timezone)}</dd></div>{/if}
+        <div><dt>Next expected</dt><dd>{when(item.deadline === null ? null : item.deadline - item.grace * 60_000, timezone)}</dd></div>
+        <div><dt>Deadline</dt><dd>{when(item.deadline, timezone)}</dd></div>
+        <div><dt>Notifications</dt><dd>{item.notificationMode === 'custom' ? 'Selected destinations' : item.notificationMode === 'off' ? 'Off' : 'Workspace defaults'}</dd></div>
+        <div><dt>Alert events</dt><dd>{item.effectiveEvents?.length ? item.effectiveEvents.join(', ') : 'None'}</dd></div>
+      </dl>
       {#if item.notificationWarning}<p class="field-error" role="alert">{item.notificationWarning}</p>{/if}
       {#if item.pendingRecovery}<p class="help" role="status">A failure alert is waiting for the active maintenance window to end.</p>{/if}
       <label>Heartbeat URL<input readonly value={heartbeatUrl(item.id)}/></label>
-      <p class="help">POST to the URL for success, or append <code>/start</code>, <code>/success</code>, or <code>/fail</code>.</p>
+      <p class="help">POST to the URL for success, or append <code>/start</code>, <code>/success</code>, or <code>/fail</code>. A start records activity and leaves the deadline unchanged.</p>
       <div class="actions"><button type="button" onclick={() => item && copy(heartbeatUrl(item.id))}>Copy URL</button>
         {#if item.state !== 'disabled'}<button type="button" disabled={pending} onclick={event => item && act(item, item.state === 'paused' ? 'resume' : 'pause', event.currentTarget)}>{item.state === 'paused' ? 'Resume' : 'Pause'}</button>{/if}
         <button type="button" disabled={pending} onclick={event => item && act(item, 'rotate', event.currentTarget)}>{item.state === 'disabled' ? 'Generate token' : 'Rotate token'}</button>
+        {#if item.state !== 'disabled'}<button class="danger" type="button" disabled={pending} onclick={event => item && act(item, 'revoke', event.currentTarget)}>Revoke token</button>{/if}
         <button type="button" disabled={pending} onclick={event => item && act(item, 'delete', event.currentTarget)}>Delete</button></div>
     </Panel>
     <Panel title="Heartbeat history">
@@ -202,6 +213,5 @@
   {/if}
 {/if}
 <style>
-  dl { display: grid; grid-template-columns: max-content 1fr; gap: .25rem .8rem; }
-  dd { margin: 0; }
+  .heartbeat-details { grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr)); }
 </style>

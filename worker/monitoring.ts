@@ -442,7 +442,8 @@ export class Monitoring {
     if (row.last_ping === null || now - row.last_ping >= row.interval * minute / 2) return false;
     if (row.state !== 'healthy' || this.hasOpenIncident(row.id)) return false;
     const [last] = this.history(row);
-    if (!last || last.event === 'failed' || last.event === 'missed') return false;
+    // A start marks a fresh execution, so accept its first completion even within the debounce window.
+    if (last?.event !== 'received' && last?.event !== 'recovered') return false;
     // Rotating a token, editing timing or any monitor save bumps the revision, so the next ping is fresh.
     // Entries written before revisions were recorded are not proof of a duplicate.
     const revision = (last as StoredHeartbeatEvent).revision;

@@ -82,6 +82,24 @@ test('dashboard operations, row actions and retained ranges work on desktop and 
     await pause.waitFor({ state: 'hidden' });
     await page.getByRole('button', { name: 'Resume', exact: true }).click();
     await page.getByRole('button', { name: 'Pause', exact: true }).waitFor();
+    const heartbeatPing = async value => (await page.request.post(url, { headers: { authorization: 'Bearer ' + value } })).status();
+    await page.getByRole('button', { name: 'Rotate token', exact: true }).click();
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Rotate token', exact: true }).click();
+    const rotated = await credential.getByLabel('Heartbeat token').inputValue();
+    assert.equal(await heartbeatPing(token), 401);
+    assert.equal(await heartbeatPing(rotated), 204);
+    await credential.getByRole('button', { name: 'Done' }).click();
+    await page.getByRole('button', { name: 'Revoke token', exact: true }).click({ timeout: 3000 });
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Cancel' }).click();
+    assert.equal(await heartbeatPing(rotated), 204);
+    await page.getByRole('button', { name: 'Revoke token', exact: true }).click();
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Revoke token', exact: true }).click();
+    await page.getByText('Token revoked', { exact: true }).waitFor();
+    assert.equal(await heartbeatPing(rotated), 401);
+    await page.getByRole('button', { name: 'Generate token', exact: true }).click();
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Generate token', exact: true }).click();
+    assert.equal(await heartbeatPing(await credential.getByLabel('Heartbeat token').inputValue()), 204);
+    await credential.getByRole('button', { name: 'Done' }).click();
     for (const width of [390, 768, 1024, 1440]) {
       await page.setViewportSize({ width, height: 900 });
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);

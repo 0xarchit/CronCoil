@@ -82,6 +82,26 @@ test('M4 · a success right after /fail, a token rotate or an interval edit is n
     'the first ping after a timing edit is accepted');
 });
 
+test('the first success after an explicit start advances the heartbeat deadline', async t => {
+  const mf = await runtime();
+  t.after(() => mf.dispose());
+  const api = await login(mf);
+  const response = await api('heartbeats', 'POST', { name: 'Completion signals', interval: 5, grace: 1 });
+  assert.equal(response.status, 201);
+  const created = response.result;
+  const detail = async () => (await api('heartbeats/' + created.monitor.id)).result;
+  assert.equal((await ping(mf, created, '/success')).status, 204);
+  const previous = (await detail()).monitor.deadline;
+  assert.equal((await ping(mf, created, '/start')).status, 204);
+  assert.equal((await detail()).monitor.deadline, previous, 'a start is not a completion');
+  assert.equal((await ping(mf, created, '/success')).status, 204);
+  const completed = await detail();
+  assert.deepEqual(completed.history.map(entry => entry.event), ['received', 'started', 'received']);
+  assert.ok(completed.monitor.deadline > previous);
+  assert.equal((await ping(mf, created, '/success')).status, 204);
+  assert.deepEqual(await detail(), completed, 'resending the completion is still a no-op');
+});
+
 test('R4 · a late success before the alarm records the miss without a zero-length incident or failure alert', async t => {
   const persist = await mkdtemp(resolve('.wrangler', 'late-success-'));
   const alerts = [];
