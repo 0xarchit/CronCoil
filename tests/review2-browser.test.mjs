@@ -123,6 +123,44 @@ test('jobs show one accessible select-all at desktop and mobile widths',
     await page.getByText('1 selected', { exact: true }).waitFor();
   });
 
+test('bulk deletion uses a dashboard confirmation and preserves selection on cancel',
+  { skip, timeout: 60_000 }, async t => {
+    await access(executablePath);
+    await bundleWorker();
+    const mf = await runtime();
+    t.after(() => mf.dispose());
+    const api = sessionClient(mf);
+    await api('login', 'POST', { token: owner });
+    await api('settings', 'PUT', { ...(await api('settings')).result, allowlist: [receiver] });
+    for (const name of ['Bulk example A', 'Bulk example B']) assert.equal((await fixture(api, name)).status, 201);
+    const browser = await chromium.launch({ executablePath, headless: true });
+    t.after(() => browser.close());
+    const origin = (await mf.ready).origin;
+    const page = await open(browser, origin, { width: 390, height: 844 });
+    const nativeDialogs = [];
+    page.on('dialog', async dialog => { nativeDialogs.push(dialog.type()); await dialog.dismiss(); });
+    await page.goto(origin + '/jobs');
+    await page.getByRole('checkbox', { name: 'Select all visible jobs' }).check();
+    const bulk = page.getByRole('region', { name: 'Bulk job actions' });
+    const button = bulk.getByRole('button', { name: 'Delete', exact: true });
+    const dialog = page.getByRole('alertdialog', { name: 'Delete 2 selected jobs?' });
+    await button.click();
+    assert.deepEqual(nativeDialogs, []);
+    await dialog.waitFor();
+    const cancel = dialog.getByRole('button', { name: 'Cancel', exact: true });
+    await eventually(() => cancel.evaluate(element => element === document.activeElement));
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'hidden' });
+    await eventually(() => button.evaluate(element => element === document.activeElement));
+    await bulk.getByText('2 selected', { exact: true }).waitFor();
+    assert.equal((await api('jobs')).result.length, 2);
+    await button.click();
+    await dialog.getByRole('button', { name: 'Delete jobs' }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    await page.getByRole('heading', { name: 'No jobs yet' }).waitFor();
+    assert.equal((await api('jobs')).result.length, 0);
+  });
+
 test('workspace export starts a real download', { skip, timeout: 60_000 }, async t => {
   await access(executablePath);
   await bundleWorker();

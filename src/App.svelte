@@ -522,21 +522,36 @@
       ? selectedJobIds.filter(item => item !== id)
       : [...selectedJobIds, id];
   }
-  async function runBulk(command: 'pause' | 'resume' | 'run' | 'delete') {
+  function confirmBulkDelete(trigger: HTMLElement) {
     if (bulkBusy || !selectedJobIds.length) return;
-    if (command === 'delete' && !confirm(`Delete ${selectedJobIds.length} selected job${selectedJobIds.length === 1 ? '' : 's'}?`)) return;
+    const ids = [...selectedJobIds];
+    confirmation?.show({
+      title: `Delete ${ids.length} selected ${ids.length === 1 ? 'job' : 'jobs'}?`,
+      description: 'The selected jobs will stop running. Existing run history is kept until your retention period ends.',
+      label: ids.length === 1 ? 'Delete job' : 'Delete jobs',
+      trigger,
+      run: () => void runBulk('delete', ids),
+    });
+  }
+  async function runBulk(command: 'pause' | 'resume' | 'run' | 'delete', ids = selectedJobIds) {
+    if (bulkBusy || !ids.length) return;
+    const page = route;
+    const generation = sessionGeneration;
     bulkBusy = true;
     issue = '';
     info = '';
     try {
-      const res = await api<{ updated: number; skipped: number }>('jobs/bulk', 'POST', { ids: selectedJobIds, action: command });
-      selectedJobIds = [];
+      const res = await api<{ updated: number; skipped: number }>('jobs/bulk', 'POST', { ids, action: command });
+      if (generation !== sessionGeneration) return;
+      selectedJobIds = selectedJobIds.filter(id => !ids.includes(id));
       await refresh();
-      info = `Bulk ${command}: ${res.updated} updated${res.skipped ? `, ${res.skipped} skipped` : ''}.`;
+      if (generation === sessionGeneration && page === route) {
+        info = `Bulk ${command}: ${res.updated} updated${res.skipped ? `, ${res.skipped} skipped` : ''}.`;
+      }
     } catch (error) {
-      issue = message(error);
+      if (generation === sessionGeneration && page === route) issue = message(error);
     } finally {
-      bulkBusy = false;
+      if (generation === sessionGeneration) bulkBusy = false;
     }
   }
   async function generateTrigger(job: Job) {
@@ -656,7 +671,7 @@
               <button type="button" disabled={bulkBusy} onclick={() => runBulk('resume')}>Resume</button>
               <button type="button" disabled={bulkBusy} onclick={() => runBulk('pause')}>Pause</button>
               <button type="button" disabled={bulkBusy} onclick={() => runBulk('run')}>Run now</button>
-              <button type="button" class="danger" disabled={bulkBusy} onclick={() => runBulk('delete')}>Delete</button>
+              <button type="button" class="danger" disabled={bulkBusy} onclick={(event) => confirmBulkDelete(event.currentTarget)}>Delete</button>
               <button type="button" disabled={bulkBusy} onclick={() => selectedJobIds = []}>Clear</button>
             </div>
           {/if}
