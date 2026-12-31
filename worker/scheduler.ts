@@ -1184,8 +1184,13 @@ export class Scheduler extends DurableObject<Env> {
       const previous = job ? this.db.config(job).schedule : undefined;
       const schedule = readSchedule(input, now, this.db.settings().minInterval, previous);
       const info = scheduleInfo(schedule, now, 5);
-      if (schedule.kind.type === 'random' && job?.next != null && JSON.stringify(schedule) === JSON.stringify(previous)) {
-        info.next = [job.next];
+      if (schedule.kind.type === 'random') {
+        if (job?.next != null && JSON.stringify(schedule) === JSON.stringify(previous)) {
+          info.next = [job.next];
+        } else if (!scheduleInfo(schedule, now, 1, undefined, 0).next.length) {
+          // Test the shortest delay without sampling or storing a slot for the draft.
+          return json({ ...info, randomWindowClosed: true });
+        }
       }
       return json(schedule.kind.type === 'interval' ? { ...info, anchor: schedule.kind.anchor } : info);
     }

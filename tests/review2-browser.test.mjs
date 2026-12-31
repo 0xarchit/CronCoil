@@ -50,12 +50,25 @@ test('the editor draft restores the interval unit instead of turning hours into 
     const interval = page.getByRole('spinbutton', { name: 'Interval', exact: true });
     await interval.fill('2');
     await page.getByLabel('Unit').selectOption('60');
+    assert.equal(await interval.getAttribute('max'), '8760');
+    await page.getByLabel('Unit').selectOption('1440');
+    assert.equal(await interval.getAttribute('max'), '365');
+    await page.getByLabel('Unit').selectOption('60');
     await page.waitForFunction(() => Object.keys(sessionStorage).some(key => key.startsWith('croncoil-draft:job-editor:')));
 
     await page.reload();
     await page.getByText('Restored unsaved changes from this tab.').waitFor();
     assert.equal(await interval.inputValue(), '2');
     assert.equal(await page.getByLabel('Unit').inputValue(), '60');
+    await page.getByLabel('Schedule type').selectOption('random');
+    await page.getByLabel('Timezone').fill('UTC');
+    const expires = page.getByLabel('Expires (UTC)', { exact: true });
+    await expires.fill(new Date(Date.now() + 60_000).toISOString().slice(0, 19));
+    const closedWindow = page.getByText('No random run fits before expiry.', { exact: false });
+    await closedWindow.waitFor();
+    await expires.fill(new Date(Date.now() + 20 * 60_000).toISOString().slice(0, 19));
+    await closedWindow.waitFor({ state: 'detached' });
+    await page.getByText('CronCoil picks and saves the next delay after each scheduled run.').waitFor();
   });
 
 test('a test result clears on request edits and a collapsed required field is revealed and focused',

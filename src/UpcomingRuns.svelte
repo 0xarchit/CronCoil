@@ -7,7 +7,7 @@
   let open = $state(false);
   let loading = $state(false);
   let issue = $state('');
-  let preview = $state<{ next: number[]; revision: number; nextAt: number | null }>();
+  let preview = $state<{ next: number[]; randomWindowClosed?: boolean; revision: number; nextAt: number | null }>();
   let request: AbortController | undefined;
   let hasPreview = $derived(preview?.revision === job.revision && preview.nextAt === job.next);
   onDestroy(() => request?.abort());
@@ -20,8 +20,8 @@
     loading = true;
     issue = '';
     try {
-      const { next } = await api<{ next: number[] }>('preview', 'POST', { ...schedule, job: id }, signal);
-      if (!signal.aborted) preview = { next, revision, nextAt };
+      const { next, randomWindowClosed } = await api<{ next: number[]; randomWindowClosed?: boolean }>('preview', 'POST', { ...schedule, job: id }, signal);
+      if (!signal.aborted) preview = { next, randomWindowClosed, revision, nextAt };
     } catch (error) {
       if (!signal.aborted) issue = message(error);
     } finally {
@@ -47,8 +47,9 @@
       {:else if !hasPreview}<button type="button" onclick={load}>Refresh upcoming runs</button>
       {:else if preview?.next.length}
         <ol>{#each preview.next as time (time)}<li><time datetime={new Date(time).toISOString()}>{when(time, job.schedule.timezone)}</time></li>{/each}</ol>
+      {:else if preview?.randomWindowClosed}<p class="help">No random run fits before expiry.</p>
       {:else}<p class="help">No upcoming occurrences in this schedule.</p>{/if}
-      {#if job.schedule.kind.type === 'random'}<p class="help">CronCoil chooses the following run after the current check completes.</p>{/if}
+      {#if job.schedule.kind.type === 'random' && !(hasPreview && preview?.randomWindowClosed)}<p class="help">CronCoil chooses the following run after the current check completes.</p>{/if}
     </div>
   </div>
 {/if}

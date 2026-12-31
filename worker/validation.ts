@@ -1,4 +1,4 @@
-import { acceptsBody, defaultRequest, defaultSettings, effectiveRetryWrites, methods, requestBodyLimit, wakeDefaults, type Assertion, type JobInput, type JobMonitorSettings, type NotificationPolicy, type RequestConfig, type Schedule, type Settings } from '../src/model';
+import { acceptsBody, defaultRequest, defaultSettings, effectiveRetryWrites, maxScheduleIntervalMinutes, methods, requestBodyLimit, wakeDefaults, type Assertion, type JobInput, type JobMonitorSettings, type NotificationPolicy, type RequestConfig, type Schedule, type Settings } from '../src/model';
 import { meetsMinimumInterval } from './cadence';
 import { MAX_ALLOWLIST_HOSTS } from './limits';
 import { scheduleInfo } from './engine';
@@ -49,12 +49,12 @@ export function readSchedule(value: unknown, now: number, min = 1, old?: Schedul
     (kind.anchor as number) > 0 && (kind.anchor as number) < 4102444800000 ? kind.anchor as number : undefined;
   const schedule: Schedule = {
     kind: type === 'interval' ? {
-      type, minutes: integer(kind.minutes, 'Interval in minutes', min, 525600),
+      type, minutes: integer(kind.minutes, 'Interval in minutes', min, maxScheduleIntervalMinutes),
       anchor: start ?? (old?.kind.type === 'interval' && old.kind.minutes === kind.minutes && old.start === start
         ? old.kind.anchor : requestedAnchor ?? now + Number(kind.minutes) * 60000),
     } : type === 'random' ? {
-      type, minMinutes: integer(kind.minMinutes, 'Minimum delay (minutes)', min, 525600),
-      maxMinutes: integer(kind.maxMinutes, 'Maximum delay (minutes)', Number(kind.minMinutes), 525600),
+      type, minMinutes: integer(kind.minMinutes, 'Minimum delay (minutes)', min, maxScheduleIntervalMinutes),
+      maxMinutes: integer(kind.maxMinutes, 'Maximum delay (minutes)', Number(kind.minMinutes), maxScheduleIntervalMinutes),
     } : type === 'cron' ? { type, expression: string(kind.expression, 'Cron', 120, 1).trim() }
       : { type, at: date(kind.at) ?? invalid('Set the one-time execution date') },
     timezone, start, end: date(input.end),

@@ -1014,6 +1014,17 @@ test('random intervals persist each sampled slot and draw again after a schedule
   await putSettings(api, { ...(await api('settings')).result, saveWriteMode: false, allowlist: [receiver] });
   const schedule = { timezone: zone, start: null, end: null, kind: { type: 'random', minMinutes: 7, maxMinutes: 10 } };
   assert.equal((await api('preview', 'POST', { ...schedule, kind: { ...schedule.kind, maxMinutes: 6 } })).status, 400);
+  const shortWindow = { ...schedule, end: Date.now() + 60_000 };
+  const tooShort = await api('preview', 'POST', shortWindow);
+  assert.equal(tooShort.status, 200);
+  assert.deepEqual(tooShort.result.next, []);
+  assert.equal((await api('jobs', 'POST', { name: 'Too short', schedule: shortWindow,
+    request: { url: 'https://' + receiver } })).status, 409);
+  assert.equal(tooShort.result.randomWindowClosed, true);
+  const openWindow = await api('preview', 'POST', { ...schedule, end: Date.now() + 8 * 60_000 });
+  assert.equal(openWindow.status, 200);
+  assert.deepEqual(openWindow.result.next, [], 'Do not sample a random slot for a draft');
+  assert.equal(openWindow.result.randomWindowClosed, undefined);
   const start = Date.now();
   const created = await api('jobs', 'POST', { name: 'Random check', schedule, request: {
     url: 'https://' + receiver, wake: { readyText: 'App is ready' },

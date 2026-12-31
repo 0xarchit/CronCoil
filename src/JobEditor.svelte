@@ -8,7 +8,7 @@
   import DestinationApproval from './DestinationApproval.svelte';
   import NotificationFields from './NotificationFields.svelte';
   import RequestBodyEditor from './RequestBodyEditor.svelte';
-  import { acceptsBody, defaultRequest, methods, requestBodyLimit, wakeDefaults, writeRequestMethod, type Assertion, type Job, type JobInput, type Notification, type NotificationPolicy, type RequestConfig, type Schedule, type Settings } from './model';
+  import { acceptsBody, defaultRequest, maxScheduleIntervalMinutes, methods, requestBodyLimit, wakeDefaults, writeRequestMethod, type Assertion, type Job, type JobInput, type Notification, type NotificationPolicy, type RequestConfig, type Schedule, type Settings } from './model';
 
   let { job, settings, targets, defaults, saved, approveHost, back }: {
     job?: Job; settings: Settings; targets: Notification[]; saved: (job: Job) => void; back: string;
@@ -137,7 +137,7 @@
   let previewIssue = $state('');
   let authDetails = $state<HTMLDetailsElement>();
   let timingDetails = $state<HTMLDetailsElement>();
-  type SchedulePreview = { next: number[]; description: string; anchor?: number };
+  type SchedulePreview = { next: number[]; description: string; anchor?: number; randomWindowClosed?: boolean };
   let preview = $state<(SchedulePreview & { zone: string; random: boolean })>();
   let minDelayFloor = $derived(draftJob?.schedule.kind.type === 'random' && form.minMinutes === draftJob.schedule.kind.minMinutes
     ? 1 : settings.minInterval);
@@ -622,11 +622,11 @@
       <label>Timezone<input bind:value={form.zone} list="timezones" required/></label>
       <datalist id="timezones">{#each [...new Set(['Asia/Kolkata', 'UTC', ...Intl.supportedValuesOf('timeZone')])] as zone}<option value={zone}></option>{/each}</datalist>
       {#if form.kind === 'interval'}
-        <label>Interval<input type="number" min={intervalFloor} max="525600" bind:value={form.interval} required/></label>
+        <label>Interval<input type="number" min={intervalFloor} max={Math.floor(maxScheduleIntervalMinutes / unit)} bind:value={form.interval} required/></label>
         <label>Unit<select bind:value={unit}><option value={1}>Minutes</option><option value={60}>Hours</option><option value={1440}>Days</option></select></label>
       {:else if form.kind === 'random'}
-        <label>Minimum delay (minutes)<input type="number" min={minDelayFloor} max="525600" bind:value={form.minMinutes} required/></label>
-        <label>Maximum delay (minutes)<input type="number" min={form.minMinutes} max="525600" bind:value={form.maxMinutes} required/></label>
+        <label>Minimum delay (minutes)<input type="number" min={minDelayFloor} max={maxScheduleIntervalMinutes} bind:value={form.minMinutes} required/></label>
+        <label>Maximum delay (minutes)<input type="number" min={form.minMinutes} max={maxScheduleIntervalMinutes} bind:value={form.maxMinutes} required/></label>
       {:else if form.kind === 'cron'}
         <label class="wide">Cron expression<input class="mono" bind:value={form.cron} maxlength="120" required/><small>Minute, hour, day of month, month, day of week</small></label>
       {:else}
@@ -643,7 +643,8 @@
       {:else if preview}
         <p>{preview.description}</p>
         {#if preview.next.length}<ol>{#each preview.next as time}<li>{when(time, preview.zone)}</li>{/each}</ol>{/if}
-        {#if preview.random}<p>CronCoil picks and saves the next delay after each scheduled run.</p>
+        {#if preview.randomWindowClosed}<p>No random run fits before expiry. Extend the expiry or shorten the minimum delay.</p>
+        {:else if preview.random}<p>CronCoil picks and saves the next delay after each scheduled run.</p>
         {:else if !preview.next.length}<p>No upcoming occurrences.</p>{/if}
         {#if previewing}<small class="inline-progress"><LoaderCircle size={14} class="spin"/> Updating preview…</small>{/if}
       {/if}

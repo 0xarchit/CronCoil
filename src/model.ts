@@ -15,6 +15,7 @@ export const methods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTION
 export const historyRanges = ['24h', '7d', '30d'] as const;
 export type HistoryRange = typeof historyRanges[number];
 export const requestBodyLimit = 24_000;
+export const maxScheduleIntervalMinutes = 525_600;
 export function acceptsBody(method: typeof methods[number]) { return method !== 'GET' && method !== 'HEAD'; }
 export interface RequestConfig {
   wake?: { readyText: string | null } | null;
