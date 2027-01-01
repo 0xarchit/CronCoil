@@ -4,12 +4,13 @@
   import { api, message, when } from './client';
   import { methods, type Attempt } from './model';
   import PageSkeleton from './PageSkeleton.svelte';
+  import LogArchive from './LogArchive.svelte';
 
   type Filters = { job?: string; q: string; outcome: string; range: string; method: string };
   let { timezone, job, initialOutcome = '', initialAttempt, standalone = false, revision }: {
     timezone: string; job?: string; initialOutcome?: string; initialAttempt?: string; standalone?: boolean; revision: number;
   } = $props();
-  let data = $state<{ rows: Attempt[]; next: string | null }>({ rows: [], next: null });
+  let data = $state<{ rows: Attempt[]; next: string | null; archiveAvailable?: boolean }>({ rows: [], next: null });
   let q = $state('');
   let outcome = $state(untrack(() => ['success', 'failure', 'interrupted', 'running', 'unsuccessful'].includes(initialOutcome) ? initialOutcome : ''));
   let range = $state('');
@@ -57,7 +58,7 @@
       if (query.job) filters.set('job', query.job);
       const incoming = await api<typeof data>('logs?' + filters.toString(), 'GET', undefined, controller.signal);
       if (controller.signal.aborted) return;
-      data = { next: incoming.next, rows: cursor ? [...data.rows, ...incoming.rows] : incoming.rows };
+      data = { ...incoming, rows: cursor ? [...data.rows, ...incoming.rows] : incoming.rows };
       hasSnapshot = true;
       stale = false;
       issue = '';
@@ -180,3 +181,4 @@
     {#if data.next !== null}<div class="inset"><button disabled={loading || !!issue} onclick={() => load({ job, q: q.trim(), outcome, range, method }, data.next)}>{#if loadingMore}<LoaderCircle class="spin" size={15}/> Loading more…{:else}<ArrowDown size={15}/> Load more{/if}</button></div>{/if}
   {/if}
 </section>
+{#if data.archiveAvailable && !job && !initialAttempt}<LogArchive {timezone}/>{/if}

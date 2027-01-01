@@ -9,4 +9,5 @@ export interface Env {
   CRONCOIL_RELEASE?: string;
   CRONCOIL_PROXY_RELAY_URL?: string;
   CRONCOIL_PROXY_RELAY_TOKEN?: string;
+  CRONCOIL_LOG_ARCHIVE?: KVNamespace;
 }

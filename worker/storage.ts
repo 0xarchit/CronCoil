@@ -184,6 +184,13 @@ const migrations: Migration[] = [
       if (!columns.has(column)) db.write(`ALTER TABLE daily_attempts ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
     }
   },
+  `CREATE TABLE IF NOT EXISTS log_archive_batches (
+     id TEXT PRIMARY KEY, created INTEGER NOT NULL, expires INTEGER NOT NULL,
+     first_started INTEGER NOT NULL, last_started INTEGER NOT NULL, entries INTEGER NOT NULL);
+   CREATE INDEX IF NOT EXISTS log_archive_created ON log_archive_batches(created DESC, id DESC);
+   CREATE INDEX IF NOT EXISTS log_archive_expiry ON log_archive_batches(expires);
+   CREATE INDEX IF NOT EXISTS deliveries_unsent_target ON deliveries(target, event)
+     WHERE finished IS NULL AND lease IS NULL AND tries = 0 AND event_id IS NOT NULL;`,
 ];
 export type JobRow = {
   id: string; name: string; config: string; method: string; origin: string; has_auth: number;
@@ -298,7 +305,7 @@ function storedSchedule(value: unknown): Schedule | null {
 export class Store {
   private cleanupDeadlines = new Map<'all' | 'logs', { retention: number; deadline: number }>();
   private rollupsChecked: { today: number; first: number } | undefined;
-  constructor(readonly storage: DurableObjectStorage) {}
+  constructor(readonly storage: DurableObjectStorage, private readonly preserveArchivedAttempts = false) {}
   rows<T>(sql: string, ...values: SqlStorageValue[]): T[] {
     const cursor = this.storage.sql.exec(sql, ...values);
     const rows = cursor.toArray();
@@ -516,7 +523,7 @@ export class Store {
     const cached = this.cleanupDeadlines.get(scope);
     if (cached?.retention === retention) return cached.deadline;
     // Completed attempts: one indexed lookup on attempts_finished instead of aggregating every row.
-    const attempt = this.one<{ finished: number }>(`SELECT a.finished FROM attempts a
+    const attempt = this.preserveArchivedAttempts ? null : this.one<{ finished: number }>(`SELECT a.finished FROM attempts a
       WHERE a.finished IS NOT NULL
         AND EXISTS (SELECT 1 FROM runs r WHERE r.id = a.run_id AND r.finished IS NOT NULL)
       ORDER BY a.finished LIMIT 1`)?.finished;
@@ -564,7 +571,7 @@ export class Store {
       error = COALESCE(error, 'Interrupted: the run finished before this attempt was finalized')
       WHERE id IN (SELECT a.id FROM attempts a JOIN runs r ON r.id = a.run_id
         WHERE a.finished IS NULL AND r.finished IS NOT NULL ORDER BY a.started LIMIT 100)`);
-    removed += this.write(`DELETE FROM attempts WHERE id IN (SELECT a.id FROM attempts a
+    if (!this.preserveArchivedAttempts) removed += this.write(`DELETE FROM attempts WHERE id IN (SELECT a.id FROM attempts a
       JOIN runs r ON r.id = a.run_id WHERE a.finished <= ? AND r.finished IS NOT NULL ORDER BY a.finished LIMIT 100)`, cutoff);
     removed += this.write('DELETE FROM deliveries WHERE id IN (SELECT id FROM deliveries WHERE finished <= ? ORDER BY finished LIMIT 100)', cutoff);
     // Orphan queue rows for the same run batch would otherwise trip the pending -> runs foreign key.

@@ -64,6 +64,7 @@ The default public link uses the Worker hostname. On a domain you control, attac
 - **Notifications** can go to a webhook, Discord, or Telegram. Use **Send test** in **Settings** to validate a destination before enabling alerts.
 - **Save Write Mode** keeps detailed failure logs and run counts with fewer storage writes. It is enabled by default and is recommended for Workers Free. Turn it off in **Settings** to keep detailed logs for successful runs too.
 - **Daily dispatch budgets** reserve up to 80,000 estimated writes per UTC day for job attempts and alert deliveries. Retries and alert delivery attempts each have a separate 500-per-day cap. Work held by a budget becomes eligible after the UTC reset. Check Cloudflare account usage for billed rows.
+- **Optional attempt archive** is available after you add a Workers KV binding named `CRONCOIL_LOG_ARCHIVE` under your Worker’s **Bindings** and deploy the binding change. CronCoil copies expired attempt details in small batches and removes the hot rows after KV accepts the copy. Download each batch under **Logs → Archived attempts** for 30 days after archiving. If KV is unavailable, CronCoil keeps the source rows for a later pass. Scheduling and current history continue using SQLite.
 - **HTTP proxy support** lets jobs use a proxy through a relay you control. [Set up a proxy relay](.github/CLI-RELEASE.md#http-proxy-relay)
 
 ## Update your installation

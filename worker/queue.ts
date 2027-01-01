@@ -6,6 +6,7 @@ import type { Env } from './env';
 import { executeHttp, failed, notify, type Result } from './http';
 import { DAILY_DELIVERY_LIMIT, DAILY_RETRY_LIMIT, DELIVERY_WRITE_COST, DISPATCH_WRITE_BUDGET,
   FULL_MODE_RUN_WRITE_COST, SAVE_MODE_RUN_WRITE_COST } from './limits';
+import type { LogArchive } from './log-archive';
 import { Monitoring } from './monitoring';
 import { DAY, Store, utcDay, type DeliveryRow, type JobRow, type RunRow } from './storage';
 import { meetsMinimumInterval } from './validation';
@@ -32,7 +33,7 @@ type Work = { type: 'run'; run: RunRow; lease: string; payload: string; started:
 export class Queue {
   private wake?: () => void;
 
-  constructor(private db: Store, private env: Env, private monitoring: Monitoring) {}
+  constructor(private db: Store, private env: Env, private monitoring: Monitoring, private archive?: LogArchive) {}
 
   budget(now: number): QueueBudget {
     const settings = this.db.settings();
@@ -128,7 +129,8 @@ export class Queue {
       SELECT MIN(lease_until) AS at FROM pending WHERE lease IS NOT NULL
       UNION ALL SELECT MIN(lease_until) FROM deliveries WHERE finished IS NULL AND lease IS NOT NULL
     )`)?.at ?? null;
-    const at = Math.min(this.dueAt(this.db.settings(), now), lease ?? Infinity);
+    const settings = this.db.settings();
+    const at = Math.min(this.dueAt(settings, now), lease ?? Infinity, this.archive?.due(settings.retention) ?? Infinity);
     const alarm = await this.db.storage.getAlarm();
     if (!Number.isFinite(at)) {
       if (alarm !== null) await this.db.storage.deleteAlarm();

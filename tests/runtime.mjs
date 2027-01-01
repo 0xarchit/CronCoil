@@ -58,7 +58,7 @@ export async function bundleWorker() {
 }
 
 export async function runtime({ persist, token = owner, encryptionKey = key, onFetch, onDns, onOutbound, onAlarm,
-  bundle = workerBundle, bindings } = {}) {
+  bundle = workerBundle, bindings, kvNamespaces } = {}) {
   const js = resolve(bundle, 'index.js');
   const modules = [{ type: 'ESModule', path: js }];
   if (onAlarm) modules.unshift({
@@ -82,6 +82,7 @@ export async function runtime({ persist, token = owner, encryptionKey = key, onF
     modules,
     compatibilityDate: compatibility_date,
     durableObjects: { SCHEDULER: { className: 'Scheduler', useSQLite: true } },
+    ...(kvNamespaces && { kvNamespaces }),
     bindings: {
       ...bindings,
       ...(token === null ? {} : { CRONCOIL_OWNER_TOKEN: token }),

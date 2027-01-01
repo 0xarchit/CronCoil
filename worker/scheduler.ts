@@ -6,6 +6,7 @@ import { nextSchedule, scheduleInfo } from './engine';
 import type { Env } from './env';
 import { executeHttp, notify } from './http';
 import { BACKUP_LIMIT, MAX_ALLOWLIST_HOSTS, MAX_ENCRYPTED_FIELD, MAX_HEARTBEATS, MAX_NOTIFICATIONS, MAX_STATUS_PAGES } from './limits';
+import { LogArchive } from './log-archive';
 import { Monitoring, objectId } from './monitoring';
 import { publicSlug, StatusPages } from './status-pages';
 import { boundedBody, destination } from './outbound';
@@ -76,6 +77,7 @@ async function body(req: Request, limit = 128 * 1024) {
 export class Scheduler extends DurableObject<Env> {
   private db: Store;
   private queue: Queue;
+  private archive?: LogArchive;
   private auth: Auth;
   private monitoring: Monitoring;
   private statusPages: StatusPages;
@@ -86,10 +88,11 @@ export class Scheduler extends DurableObject<Env> {
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    this.db = new Store(ctx.storage);
+    this.db = new Store(ctx.storage, !!env.CRONCOIL_LOG_ARCHIVE);
+    if (env.CRONCOIL_LOG_ARCHIVE) this.archive = new LogArchive(this.db, env.CRONCOIL_LOG_ARCHIVE, ctx.id.toString());
     this.monitoring = new Monitoring(this.db);
     this.statusPages = new StatusPages(this.db, this.monitoring);
-    this.queue = new Queue(this.db, env, this.monitoring);
+    this.queue = new Queue(this.db, env, this.monitoring, this.archive);
     this.auth = new Auth(this.db, env);
     ctx.blockConcurrencyWhile(async () => {
       this.db.migrate();
@@ -110,7 +113,21 @@ export class Scheduler extends DurableObject<Env> {
       }
     });
   }
-  alarm() { return this.queue.alarm(); }
+  async alarm() {
+    await this.queue.alarm();
+    const archive = this.archive;
+    if (!archive) return;
+    const now = Date.now();
+    if (archive.due(this.db.settings().retention) > now) return;
+    const rows = await this.queue.change(() => archive.reserve(now, this.db.settings().retention), false);
+    if (!rows.length) return;
+    try {
+      const batch = await archive.put(rows, now);
+      await this.queue.change(() => archive.finish(batch, Date.now() - this.db.settings().retention * DAY), false);
+    } catch {
+      console.warn('CronCoil log archive did not finish. The retained attempts can be retried on the next archive pass.');
+    }
+  }
   async readinessReport(now = Date.now()): Promise<ReadinessReport> {
     let storageOk = false;
     let schemaVersion = 0;
@@ -1251,11 +1268,20 @@ export class Scheduler extends DurableObject<Env> {
       }
       methodNotAllowed('GET, PUT');
     }
+    if (resource === 'log-archive' && !action) {
+      const archive = this.archive ?? notFound();
+      if (method !== 'GET') methodNotAllowed('GET');
+      if (!id) return json(archive.batches(now, url.searchParams.get('cursor')));
+      const body = await archive.download(id, now);
+      if (body === null) notFound();
+      return new Response(body, { headers: { 'content-type': 'application/json', 'cache-control': 'no-store',
+        'content-disposition': `attachment; filename="croncoil-attempts-${id}.json"` } });
+    }
     if (resource === 'logs' && !id) {
       if (method !== 'GET') methodNotAllowed('GET');
       const retention = this.db.settings().retention;
       this.db.storage.transactionSync(() => this.db.cleanup(now, retention, 'logs'));
-      return json(this.db.logs(url.searchParams, now, retention));
+      return json({ ...this.db.logs(url.searchParams, now, retention), ...(this.archive ? { archiveAvailable: true } : {}) });
     }
     if (resource === 'analytics' && !id) {
       if (method !== 'GET') methodNotAllowed('GET');

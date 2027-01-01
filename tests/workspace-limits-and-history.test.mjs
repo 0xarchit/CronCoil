@@ -75,6 +75,59 @@ test('closed-day rollups match raw dashboard and public history and expire on le
   assert.match(await publicMarkup(), /0\.00%/);
 });
 
+test('optional KV archive keeps expired attempts on failure and downloads an acknowledged batch', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'log-archive-'));
+  let mf = await runtime({ persist, onFetch: () => new Response(null, { status: 204 }) });
+  t.after(() => mf?.dispose());
+  let api = await login(mf);
+  assert.equal((await api('log-archive')).status, 404);
+  assert.equal((await putSettings(api, { ...(await api('settings')).result, retention: 1, allowlist: [receiver] })).status, 200);
+  const { result: job } = await api('jobs', 'POST', { name: 'Archive fixture', enabled: false,
+    request: { url: 'https://' + receiver }, schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 60 } } });
+  await mf.dispose();
+  mf = undefined;
+  const at = Date.now() - 2 * DAY;
+  const run = crypto.randomUUID();
+  const attempt = crypto.randomUUID();
+  await editDatabase(persist, db => {
+    db.prepare(`INSERT INTO runs (id, job_id, job_name, revision, source, scheduled, state, finished)
+      VALUES (?, ?, ?, 1, 'manual', ?, 'failure', ?)`).run(run, job.id, job.name, at, at);
+    db.prepare(`INSERT INTO attempts (id, run_id, job_id, job_name, source, scheduled, started, finished, drift,
+      duration, attempt, status, outcome, error) VALUES (?, ?, ?, ?, 'manual', ?, ?, ?, 0, 10, 1, 503, 'failure', 'Fixture error')`)
+      .run(attempt, run, job.id, job.name, at, at, at);
+  });
+  const alarmCount = { value: 0 };
+  const options = { persist, onAlarm: starting => { if (!starting) alarmCount.value++; }, onFetch: () => new Response(null, { status: 204 }) };
+  mf = await runtime({ ...options, bindings: { CRONCOIL_LOG_ARCHIVE: {} } });
+  api = await login(mf);
+  await api('session');
+  await eventually(() => alarmCount.value > 0);
+  assert.equal((await api('log-archive')).result.rows.length, 0);
+  assert.equal((await api('logs')).result.archiveAvailable, true);
+  await mf.dispose();
+  mf = undefined;
+  await editDatabase(persist, db => {
+    assert.ok(db.prepare('SELECT 1 FROM attempts WHERE id = ?').get(attempt));
+    db.prepare("DELETE FROM settings WHERE key = 'logArchiveNext'").run();
+  });
+  mf = await runtime({ ...options, kvNamespaces: { CRONCOIL_LOG_ARCHIVE: 'test-log-archive' } });
+  api = await login(mf);
+  await api('session');
+  const batches = await eventually(async () => {
+    const page = await api('log-archive');
+    return page.result.rows[0];
+  });
+  assert.equal(batches.entries, 1);
+  const downloaded = await api('log-archive/' + batches.id);
+  assert.equal(downloaded.status, 200);
+  assert.equal(downloaded.result[0].id, attempt);
+  assert.equal(downloaded.result[0].error, 'Fixture error');
+  assert.equal((await sessionClient(mf)('log-archive/' + batches.id)).status, 401);
+  await mf.dispose();
+  mf = undefined;
+  await editDatabase(persist, db => assert.equal(db.prepare('SELECT 1 FROM attempts WHERE id = ?').get(attempt), undefined));
+});
+
 function pad(index) { return String(index).padStart(2, '0'); }
 
 function expectedOrder(specs) {
