@@ -45,7 +45,9 @@ export async function openDatabase(persist) {
   const directory = resolve(persist, 'do', '-Scheduler');
   const sqlite = (await readdir(directory)).find(file => /[\da-f]{64}\.sqlite$/.test(file));
   if (!sqlite) throw new Error('Scheduler SQLite file not found');
-  return new DatabaseSync(resolve(directory, sqlite));
+  const db = new DatabaseSync(resolve(directory, sqlite));
+  db.exec('PRAGMA busy_timeout = 5000;');
+  return db;
 }
 
 export async function bundleWorker() {
@@ -114,10 +116,18 @@ export async function runtime({ persist, token = owner, encryptionKey = key, onF
       return new Response('Unexpected outbound request', { status: 500 });
     },
   });
-  const port = await safePort();
-  const mf = new Miniflare({ ...options, port, ...(persist ? { resourcePersistencePath: persist } : {}) });
-  await mf.ready;
-  return mf;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const port = await safePort();
+    const mf = new Miniflare({ ...options, port, ...(persist ? { resourcePersistencePath: persist } : {}) });
+    try {
+      await mf.ready;
+      return mf;
+    } catch (error) {
+      await mf.dispose().catch(() => {});
+      if (attempt < 2 && /EADDRINUSE|address already in use/i.test(String(error?.message ?? error))) continue;
+      throw error;
+    }
+  }
 }
 
 export async function putSettings(api, input) {
