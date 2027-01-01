@@ -117,7 +117,7 @@ test('deep readiness verifies legacy encrypted state and detects wrong keys', as
   assert.equal(report.result.storageOk, true);
   assert.equal(report.result.encryptionKeyValid, true);
   assert.equal(report.result.storedCredentialsReadable, false);
-  assert.doesNotMatch(JSON.stringify(report.result), new RegExp(receiver.replaceAll('.', '\\.'), 'i'));
+  assert.equal(JSON.stringify(report.result).toLowerCase().includes(receiver), false);
 });
 
 test('readiness reports a storage failure when a diagnostic table is unavailable', async t => {

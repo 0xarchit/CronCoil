@@ -867,7 +867,7 @@ test('request mode defaults, destination confirmation, and stale cached editors 
   await page.getByLabel('Request URL').fill('https://' + nextHost + '/kept');
   await page.getByRole('button', { name: 'Approve ' + nextHost, exact: true }).click();
   await page.getByText(`${nextHost} is approved.`, { exact: true }).waitFor();
-  assert.ok((await api('settings')).result.allowlist.includes(nextHost));
+  assert.ok((await api('settings')).result.allowlist.some(host => host === nextHost));
   const consentForDifferentHost = await carry.isChecked();
   await carry.check();
   await page.getByRole('button', { name: 'Save job' }).click();
