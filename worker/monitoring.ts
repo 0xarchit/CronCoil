@@ -680,10 +680,27 @@ export class Monitoring {
   }
   deliver(run: string, policy: NotificationPolicy, event: NotificationPolicy['events'][number], message: string, now: number,
       eventId?: string | null) {
+    const transition = event === 'failure' && eventId
+      ? this.db.one<{ subject: string; sequence: number }>('SELECT subject, sequence FROM monitor_transitions WHERE id = ?', eventId)
+      : undefined;
     for (const target of policy.notificationIds) {
       if (eventId && this.db.one('SELECT 1 FROM deliveries WHERE target = ? AND event_id = ? AND event = ? LIMIT 1',
           target, eventId, event)) continue;
       const revision = this.db.one<{ revision: number }>('SELECT revision FROM notifications WHERE id = ?', target)?.revision ?? 1;
+      if (transition) {
+        // The dispatcher already suppresses these older, unsent events. Reuse their pending row
+        // when a quota hold lets a monitor record several failures before it can send an alert.
+        const earlier = this.db.one<{ id: string }>(`SELECT d.id FROM deliveries d
+          JOIN monitor_transitions t ON t.id = d.event_id
+          WHERE d.target = ? AND d.event = ? AND d.finished IS NULL AND d.lease IS NULL AND d.tries = 0
+            AND d.event_id IS NOT NULL AND t.subject = ? AND t.sequence < ?
+          ORDER BY t.sequence DESC LIMIT 1`, target, event, transition.subject, transition.sequence);
+        if (earlier) {
+          this.db.write('UPDATE deliveries SET run_id = ?, message = ?, due = ?, event_id = ?, target_revision = ? WHERE id = ?',
+            run, message, now, eventId!, revision, earlier.id);
+          continue;
+        }
+      }
       this.db.write('INSERT OR IGNORE INTO deliveries (id, run_id, target, event, message, due, event_id, target_revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
         run + ':' + target + ':' + event, run, target, event, message, now, eventId ?? null, revision);
     }

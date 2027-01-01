@@ -113,10 +113,12 @@ export interface QueueBudget {
   attemptsToday: number;
   remaining: number;
   resetsAt: number;
+  reservedWrites?: number;
+  writeLimit?: number;
 }
 export interface QueueStatus {
   state: 'idle' | 'queued' | 'running' | 'retry_wait' | 'budget_wait';
-  deferReason: 'daily_attempts' | 'retry_backoff' | null;
+  deferReason: 'daily_attempts' | 'daily_retries' | 'daily_writes' | 'retry_backoff' | null;
   nextEligibleAt: number | null;
   budget: QueueBudget;
 }

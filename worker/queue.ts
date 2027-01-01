@@ -4,6 +4,8 @@ import { decrypt } from './crypto';
 import { nextSchedule, retryDelay, scheduleInfo } from './engine';
 import type { Env } from './env';
 import { executeHttp, failed, notify, type Result } from './http';
+import { DAILY_DELIVERY_LIMIT, DAILY_RETRY_LIMIT, DELIVERY_WRITE_COST, DISPATCH_WRITE_BUDGET,
+  FULL_MODE_RUN_WRITE_COST, SAVE_MODE_RUN_WRITE_COST } from './limits';
 import { Monitoring } from './monitoring';
 import { DAY, Store, utcDay, type DeliveryRow, type JobRow, type RunRow } from './storage';
 import { meetsMinimumInterval } from './validation';
@@ -34,22 +36,33 @@ export class Queue {
 
   budget(now: number): QueueBudget {
     const settings = this.db.settings();
-    const attemptsToday = this.db.attemptsToday(now).attempts;
+    return this.allowance(settings, now).budget;
+  }
+  private allowance(settings: Settings, now: number) {
+    const usage = this.db.attemptsToday(now);
+    const runCost = settings.saveWriteMode ? SAVE_MODE_RUN_WRITE_COST : FULL_MODE_RUN_WRITE_COST;
+    const reserved = Math.max(usage.reserved, usage.attempts * runCost);
+    const writes = Math.max(0, DISPATCH_WRITE_BUDGET - reserved);
     return {
-      dailyAttempts: settings.dailyAttempts, attemptsToday,
-      remaining: Math.max(0, settings.dailyAttempts - attemptsToday), resetsAt: utcDay(now) + DAY,
+      runCost, writes, retries: Math.max(0, DAILY_RETRY_LIMIT - usage.retries),
+      deliveries: Math.max(0, DAILY_DELIVERY_LIMIT - usage.deliveries),
+      budget: { dailyAttempts: settings.dailyAttempts, attemptsToday: usage.attempts,
+        remaining: Math.max(0, Math.min(settings.dailyAttempts - usage.attempts, Math.floor(writes / runCost))),
+        resetsAt: utcDay(now) + DAY, reservedWrites: reserved, writeLimit: DISPATCH_WRITE_BUDGET },
     };
   }
   status(job: Pick<JobRow, 'id' | 'next'>, now: number): QueueStatus {
-    const budget = this.budget(now);
+    const { budget, retries } = this.allowance(this.db.settings(), now);
     const pending = this.db.one<{ due: number; attempt: number; lease: string | null }>(
       `SELECT p.due, p.attempt, p.lease FROM pending p JOIN runs r ON r.id = p.run_id
         WHERE r.job_id = ? AND r.finished IS NULL ORDER BY p.due LIMIT 1`, job.id);
     if (!pending) return { state: 'idle', deferReason: null, nextEligibleAt: job.next, budget };
     if (pending.lease) return { state: 'running', deferReason: null, nextEligibleAt: pending.due, budget };
     const due = Math.max(pending.due, now);
-    if (budget.remaining === 0) {
-      return { state: 'budget_wait', deferReason: 'daily_attempts', nextEligibleAt: Math.max(pending.due, budget.resetsAt), budget };
+    if (budget.remaining === 0 || (pending.attempt > 1 && !retries)) {
+      const deferReason = budget.attemptsToday >= budget.dailyAttempts ? 'daily_attempts' :
+        budget.remaining === 0 ? 'daily_writes' : 'daily_retries';
+      return { state: 'budget_wait', deferReason, nextEligibleAt: Math.max(pending.due, budget.resetsAt), budget };
     }
     if (pending.due > now) {
       return { state: pending.attempt > 1 ? 'retry_wait' : 'queued',
@@ -58,7 +71,7 @@ export class Queue {
     return { state: 'queued', deferReason: null, nextEligibleAt: due, budget };
   }
   summary(now: number): QueueSummary {
-    const budget = this.budget(now);
+    const { budget, retries } = this.allowance(this.db.settings(), now);
     const pending = this.db.rows<{ due: number; attempt: number; lease: string | null; lease_until: number | null }>(
       `SELECT p.due, p.attempt, p.lease, p.lease_until FROM pending p JOIN runs r ON r.id = p.run_id
         WHERE r.finished IS NULL ORDER BY p.due LIMIT 200`);
@@ -67,15 +80,12 @@ export class Queue {
     const include = (at: number) => { nextEligibleAt = nextEligibleAt === null ? at : Math.min(nextEligibleAt, at); };
     for (const item of pending) {
       if (item.lease) { include(Math.max(now, item.lease_until ?? now)); continue; }
-      const at = budget.remaining === 0 ? Math.max(item.due, budget.resetsAt) : Math.max(item.due, item.attempt > 1 ? item.due : now);
+      const at = budget.remaining === 0 || (item.attempt > 1 && !retries)
+        ? Math.max(item.due, budget.resetsAt) : Math.max(item.due, item.attempt > 1 ? item.due : now);
       if (at > now) deferred++;
       include(at);
     }
     return { budget, queued: pending.length, deferred, nextEligibleAt };
-  }
-  private remaining(settings: Settings, now: number) {
-    const attempts = this.db.attemptsToday(now);
-    return Math.max(0, settings.dailyAttempts - attempts.attempts);
   }
   async change<T>(commit: () => T, wake = true): Promise<T> {
     let attempted = false;
@@ -95,15 +105,21 @@ export class Queue {
     }
   }
   private dueAt(settings: Settings, now: number, includeRuns = true) {
+    const { budget, retries, deliveries, writes } = this.allowance(settings, now);
     const next = includeRuns ? this.db.one<{ at: number | null }>(`SELECT MIN(at) AS at FROM (
       SELECT MIN(j.next) AS at FROM jobs j WHERE ${eligibleJobs}
-      UNION ALL SELECT MIN(due) FROM pending WHERE lease IS NULL
-    )`)?.at ?? null : null;
+      UNION ALL SELECT MIN(due) FROM pending WHERE lease IS NULL AND (? OR attempt = 1)
+    )`, Number(retries > 0))?.at ?? null : null;
+    const retry = includeRuns && retries === 0 ? this.db.one<{ at: number | null }>(
+      'SELECT MIN(due) AS at FROM pending WHERE lease IS NULL AND attempt > 1')?.at ?? null : null;
     const notification = this.db.one<{ at: number | null }>(
       'SELECT MIN(due) AS at FROM deliveries WHERE finished IS NULL AND lease IS NULL')?.at ?? null;
     const expiration = this.db.one<{ at: number | null }>(`SELECT MIN(${scheduleEnd}) AS at ${expiringRuns}`)?.at;
-    const executable = next === null ? Infinity : this.remaining(settings, now) > 0 ? next : Math.max(next, utcDay(now) + DAY);
-    return Math.min(executable, notification ?? Infinity, expiration ?? Infinity, this.db.cleanupDue(settings.retention),
+    const executable = next === null ? Infinity : budget.remaining > 0 ? next : Math.max(next, budget.resetsAt);
+    const retryAt = retry === null ? Infinity : Math.max(retry, budget.resetsAt);
+    const deliveryAt = notification === null ? Infinity : deliveries && writes >= DELIVERY_WRITE_COST
+      ? notification : Math.max(notification, budget.resetsAt);
+    return Math.min(executable, retryAt, deliveryAt, expiration ?? Infinity, this.db.cleanupDue(settings.retention),
       this.monitoring.heartbeatDue(), this.monitoring.maintenanceDue(now));
   }
   async rearm() {
@@ -152,11 +168,11 @@ export class Queue {
     if (cancelled) this.db.invalidateCleanup();
     this.db.write('DELETE FROM pending WHERE run_id IN (SELECT id FROM runs WHERE job_id = ? AND finished IS NOT NULL)', id);
   }
-  private stageDue(now: number, capacity: number, settings: Settings) {
+  private stageDue(now: number, capacity: number, settings: Settings, allowRetry: boolean) {
     if (capacity === 0) return;
     const queued = this.db.value(`SELECT COUNT(*) AS value FROM (
-      SELECT 1 FROM pending WHERE lease IS NULL AND due <= ? LIMIT ?
-    )`, now, capacity);
+      SELECT 1 FROM pending WHERE lease IS NULL AND due <= ? AND (? OR attempt = 1) LIMIT ?
+    )`, now, Number(allowRetry), capacity);
     let available = capacity - queued;
     if (available <= 0) return;
     const due = this.db.rows<JobRow>(`SELECT j.* FROM jobs j WHERE ${eligibleJobs} AND j.next <= ? ORDER BY j.next LIMIT 25`, now);
@@ -198,23 +214,26 @@ export class Queue {
       if (available <= 0) break;
     }
   }
-  private claim(now: number, limit: number, jobLimit: number, budget: number, saveWriteMode: boolean): Work[] {
+  private claim(now: number, limit: number, jobLimit: number, budget: number, saveWriteMode: boolean,
+      allowance: ReturnType<Queue['allowance']>): Work[] {
     const work: Work[] = [];
+    let { retries, deliveries, writes } = allowance;
     let maintenance: Set<string> | undefined;
     let defaultPolicy: NotificationPolicy | undefined;
     const own = this.db.get('hostname', '');
     // Pick both work types by deadline so a busy job queue cannot starve notifications.
     const rows = this.db.rows<{ id: string; kind: 'run' | 'notification'; due: number; attempt: number }>(`
       SELECT run_id AS id, 'run' AS kind, due, attempt FROM (
-        SELECT run_id, due, attempt FROM pending WHERE lease IS NULL AND due <= ? ORDER BY due LIMIT ?
+        SELECT run_id, due, attempt FROM pending WHERE lease IS NULL AND due <= ? AND (? OR attempt = 1) ORDER BY due LIMIT ?
       )
-      UNION ALL SELECT id, 'notification', due, 0 FROM deliveries WHERE finished IS NULL AND lease IS NULL AND due <= ?
-      ORDER BY due, kind LIMIT ?`, now, jobLimit, now, limit);
+      UNION ALL SELECT id, 'notification', due, 0 FROM deliveries WHERE finished IS NULL AND lease IS NULL AND due <= ? AND ?
+      ORDER BY due, kind LIMIT ?`, now, Number(retries > 0), jobLimit, now, Number(deliveries > 0 && writes >= DELIVERY_WRITE_COST), limit);
     for (const item of rows) {
       const cost = item.kind === 'run' ? RUN_COST : DELIVERY_COST;
       if (cost > budget) continue;
       const lease = crypto.randomUUID();
       if (item.kind === 'notification') {
+        if (!deliveries || writes < DELIVERY_WRITE_COST) continue;
         const delivery = this.db.one<QueuedDelivery & { subject: string | null; event: string }>(
           'SELECT d.*, r.job_id AS subject, r.job_name AS subject_name, r.state AS run_state, r.revision AS run_revision FROM deliveries d LEFT JOIN runs r ON r.id = d.run_id WHERE d.id = ?', item.id)!;
         const suppressed = (reason: string) => {
@@ -291,9 +310,12 @@ export class Queue {
         }
         this.db.write('UPDATE deliveries SET lease = ?, lease_until = ?, tries = tries + 1 WHERE id = ?', lease, now + LEASE_MS, item.id);
         work.push({ type: item.kind, delivery, lease, payload: target.encrypted, own });
+        deliveries--;
+        writes -= DELIVERY_WRITE_COST;
         budget -= cost;
         continue;
       }
+      if (writes < allowance.runCost || (item.attempt > 1 && !retries)) continue;
       const row = this.db.one<Omit<RunRow, 'attempt' | 'due' | 'lease' | 'lease_until'>>('SELECT * FROM runs WHERE id = ?', item.id)!;
       const run = { ...row, attempt: item.attempt, due: item.due, lease: null, lease_until: null };
       const job = this.db.job(run.job_id);
@@ -314,9 +336,12 @@ export class Queue {
           run.scheduled, now, now - run.scheduled, run.attempt, job.method);
       }
       work.push({ type: item.kind, run, lease, payload, started: now, recorded: !saveWriteMode, own });
+      if (item.attempt > 1) retries--;
+      writes -= allowance.runCost;
       budget -= cost;
     }
-    this.db.addAttempts(now, work.filter(item => item.type === 'run').length);
+    this.db.reserveDispatch(now, work.filter(item => item.type === 'run').length,
+      allowance.retries - retries, allowance.deliveries - deliveries, allowance.runCost, DELIVERY_WRITE_COST);
     return work;
   }
   private finishExpired(run: RunRow, now: number) {
@@ -528,9 +553,10 @@ export class Queue {
           }
           this.db.cleanup(now, settings.retention);
           const slots = Math.max(0, settings.concurrency - active.size);
-          const jobLimit = Math.min(this.remaining(settings, now), slots, Math.floor(budget / RUN_COST));
-          this.stageDue(now, jobLimit, settings);
-          return { work: this.claim(now, slots, jobLimit, budget, settings.saveWriteMode), settings };
+          const allowance = this.allowance(settings, now);
+          const jobLimit = Math.min(allowance.budget.remaining, slots, Math.floor(budget / RUN_COST));
+          this.stageDue(now, jobLimit, settings, allowance.retries > 0);
+          return { work: this.claim(now, slots, jobLimit, budget, settings.saveWriteMode, allowance), settings };
         }, false);
         for (const item of work) {
           budget -= item.type === 'run' ? RUN_COST : DELIVERY_COST;

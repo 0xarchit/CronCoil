@@ -63,6 +63,7 @@ The default public link uses the Worker hostname. On a domain you control, attac
 - **HTTP checks** let you choose expected status codes, timeouts, and retries. **Wake & Verify** checks whether a service is ready after giving it time to start.
 - **Notifications** can go to a webhook, Discord, or Telegram. Use **Send test** in **Settings** to validate a destination before enabling alerts.
 - **Save Write Mode** keeps detailed failure logs and run counts with fewer storage writes. It is enabled by default and is recommended for Workers Free. Turn it off in **Settings** to keep detailed logs for successful runs too.
+- **Daily dispatch budgets** reserve up to 80,000 estimated writes per UTC day for job attempts and alert deliveries. Retries and alert delivery attempts each have a separate 500-per-day cap. Work held by a budget becomes eligible after the UTC reset. Check Cloudflare account usage for billed rows.
 - **HTTP proxy support** lets jobs use a proxy through a relay you control. [Set up a proxy relay](.github/CLI-RELEASE.md#http-proxy-relay)
 
 ## Update your installation

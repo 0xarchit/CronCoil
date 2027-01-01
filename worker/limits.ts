@@ -6,6 +6,14 @@ export const MAX_NOTIFICATIONS = 20;
 export const MAX_STATUS_PAGES = 20;
 export const MAX_STATUS_COMPONENTS = 30;
 export const MAX_ALLOWLIST_HOSTS = 100;
+// Estimated lifecycle reservations, calibrated against the local write-budget fixtures.
+// Leave room below the account's daily row cap for housekeeping and other Worker activity.
+export const DISPATCH_WRITE_BUDGET = 80_000;
+export const DAILY_RETRY_LIMIT = 500;
+export const DAILY_DELIVERY_LIMIT = 500;
+export const SAVE_MODE_RUN_WRITE_COST = 30;
+export const FULL_MODE_RUN_WRITE_COST = 40;
+export const DELIVERY_WRITE_COST = 18;
 // One bound shared by workspace backup export and import, so an exported backup is restorable.
 // It bounds the whole payload; individual encrypted fields are capped separately by
 // MAX_ENCRYPTED_FIELD below. 32 MiB is a quarter of the 128 MiB Durable Object memory limit,

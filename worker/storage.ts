@@ -178,6 +178,12 @@ const migrations: Migration[] = [
        DELETE FROM run_day_rollups WHERE day = (OLD.finished / ${DAY}) * ${DAY};
      END;`);
   },
+  db => {
+    const columns = new Set(db.rows<{ name: string }>('PRAGMA table_info(daily_attempts)').map(row => row.name));
+    for (const column of ['retries', 'deliveries', 'reserved']) {
+      if (!columns.has(column)) db.write(`ALTER TABLE daily_attempts ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
+    }
+  },
 ];
 export type JobRow = {
   id: string; name: string; config: string; method: string; origin: string; has_auth: number;
@@ -432,13 +438,17 @@ export class Store {
     return this.one<{ encrypted: string }>('SELECT encrypted FROM requests WHERE job_id = ?', id)?.encrypted;
   }
   attemptsToday(now: number) {
-    const row = this.one<{ attempts: number }>('SELECT attempts FROM daily_attempts WHERE day = ?', utcDay(now));
-    return row ?? { attempts: 0 };
+    const row = this.one<{ attempts: number; retries: number; deliveries: number; reserved: number }>(
+      'SELECT attempts, retries, deliveries, reserved FROM daily_attempts WHERE day = ?', utcDay(now));
+    return row ?? { attempts: 0, retries: 0, deliveries: 0, reserved: 0 };
   }
-  addAttempts(now: number, attempts: number) {
-    if (attempts <= 0) return;
-    this.write(`INSERT INTO daily_attempts (day, attempts) VALUES (?, ?)
-      ON CONFLICT(day) DO UPDATE SET attempts = attempts + excluded.attempts`, utcDay(now), attempts);
+  reserveDispatch(now: number, attempts: number, retries: number, deliveries: number, runCost: number, deliveryCost: number) {
+    if (!attempts && !deliveries) return;
+    this.write(`INSERT INTO daily_attempts (day, attempts, retries, deliveries, reserved) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(day) DO UPDATE SET attempts = attempts + excluded.attempts, retries = retries + excluded.retries,
+        deliveries = deliveries + excluded.deliveries,
+        reserved = MAX(reserved, attempts * ?) + excluded.reserved`,
+      utcDay(now), attempts, retries, deliveries, attempts * runCost + deliveries * deliveryCost, runCost);
   }
 
   /** The open UTC day and the partial retention boundary always come from raw runs. */

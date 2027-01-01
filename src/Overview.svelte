@@ -176,6 +176,9 @@
         <div><dt>Heartbeats</dt><dd>{count(usage.heartbeats)} of {count(usage.maxHeartbeats)}</dd></div>
         <div><dt>Status pages</dt><dd>{count(usage.statusPages)} of {count(usage.maxStatusPages)}</dd></div>
         <div><dt>Daily attempts</dt><dd>{count(usage.budget.attemptsToday)} of {count(usage.budget.dailyAttempts)}</dd></div>
+        {#if usage.budget.reservedWrites !== undefined && usage.budget.writeLimit !== undefined}
+          <div><dt>Estimated dispatch writes reserved</dt><dd>{count(usage.budget.reservedWrites)} of {count(usage.budget.writeLimit)}</dd></div>
+        {/if}
         <div><dt>Retained runs</dt><dd>{count(usage.retainedRuns)} runs · {count(usage.retainedAttempts)} attempts · {count(usage.retainedDeliveries)} deliveries</dd></div>
       </dl>
       {/if}

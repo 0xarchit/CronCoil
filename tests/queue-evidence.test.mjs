@@ -44,6 +44,7 @@ test('Q06 run now reports an exhausted attempt budget and recovers after UTC rol
   assert.ok(deferred.nextEligibleAt > Date.now());
   assert.deepEqual(deferred.budget, {
     dailyAttempts: 1, attemptsToday: 1, remaining: 0, resetsAt: deferred.budget.resetsAt,
+    reservedWrites: 40, writeLimit: 80_000,
   });
   const detail = (await api('jobs/' + second.id)).result;
   assert.equal(detail.queue.deferReason, 'daily_attempts');
@@ -75,6 +76,95 @@ test('Q06 run now reports an exhausted attempt budget and recovers after UTC rol
   }, 5000);
   assert.equal(done.queue.state, 'idle');
   assert.equal(done.queue.budget.attemptsToday, 1);
+});
+
+test('write and retry reservations keep pending work durable and release it after UTC rollover', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'dispatch-reservations-'));
+  const calls = [];
+  const onFetch = req => {
+    const path = new URL(req.url).pathname;
+    calls.push(path);
+    return new Response(null, { status: path === '/retry' && calls.filter(value => value === path).length === 1 ? 503 : 204 });
+  };
+  let mf = await runtime({ persist, onFetch });
+  t.after(() => mf?.dispose());
+  let { api } = await configure(mf);
+  const at = Date.now() + 120_000;
+  const retry = (await api('jobs', 'POST', { ...once('Retry', at, { retries: 1, delay: 1000 }), enabled: false })).result;
+  const next = (await api('jobs', 'POST', { ...once('First attempt', at), enabled: false })).result;
+  async function setBudget(retries, reserved, rollDay = false) {
+    await mf.dispose();
+    mf = undefined;
+    const db = await openDatabase(persist);
+    try {
+      const today = Math.floor(Date.now() / DAY) * DAY;
+      if (rollDay) db.prepare('UPDATE daily_attempts SET day = ? WHERE day = ?').run(today - DAY, today);
+      else db.prepare(`INSERT INTO daily_attempts(day, retries, reserved) VALUES (?, ?, ?)
+        ON CONFLICT(day) DO UPDATE SET retries=excluded.retries, reserved=excluded.reserved`).run(today, retries, reserved);
+    } finally { db.close(); }
+    mf = await runtime({ persist, onFetch });
+    ({ api } = await configure(mf));
+  }
+  await setBudget(500, 0);
+  assert.equal((await api('jobs/' + retry.id + '/run', 'POST')).status, 202);
+  await eventually(async () => (await api('jobs/' + retry.id)).result.queue.deferReason === 'daily_retries');
+  assert.equal((await api('jobs/' + next.id + '/run', 'POST')).status, 202);
+  await eventually(async () => (await api('jobs/' + next.id)).result.last === 'success');
+  assert.deepEqual(calls, ['/retry', '/first-attempt']);
+  await setBudget(500, 79_999);
+  const held = (await api('jobs/' + next.id + '/run', 'POST')).result.queue;
+  assert.equal(held.deferReason, 'daily_writes');
+  assert.equal(held.nextEligibleAt, held.budget.resetsAt);
+  await setBudget(0, 0, true);
+  await eventually(async () => (await api('jobs/' + retry.id)).result.last === 'success');
+  await eventually(() => calls.length === 4);
+  assert.equal(calls.filter(path => path === '/retry').length, 2);
+  assert.equal(calls.filter(path => path === '/first-attempt').length, 2);
+});
+
+test('the alert quota coalesces unsent failures and releases one delivery after UTC rollover', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'notification-reservations-'));
+  const sent = [];
+  const onFetch = async req => {
+    if (new URL(req.url).pathname === '/webhook') {
+      sent.push(await req.json());
+      return new Response(null, { status: 204 });
+    }
+    return new Response(null, { status: 503 });
+  };
+  let mf = await runtime({ persist, onFetch });
+  t.after(() => mf?.dispose());
+  let { api } = await configure(mf);
+  const target = (await api('notifications', 'POST', { type: 'webhook', name: 'Outage alert', url: 'https://' + receiver + '/webhook' })).result;
+  const job = (await api('jobs', 'POST', {
+    ...once('Outage', Date.now() + 120_000), enabled: false,
+    notificationMode: 'custom', notificationIds: [target.id], events: ['failure'],
+  })).result;
+  async function resetDay(rollover) {
+    await mf.dispose();
+    mf = undefined;
+    const db = await openDatabase(persist);
+    try {
+      const today = Math.floor(Date.now() / DAY) * DAY;
+      if (rollover) db.prepare('UPDATE daily_attempts SET day = ? WHERE day = ?').run(today - DAY, today);
+      else db.prepare('INSERT INTO daily_attempts(day, deliveries, reserved) VALUES (?, 500, 9000)').run(today);
+    } finally { db.close(); }
+    mf = await runtime({ persist, onFetch });
+    ({ api } = await configure(mf));
+  }
+  await resetDay(false);
+  for (const failures of [1, 2]) {
+    assert.equal((await api('jobs/' + job.id + '/run', 'POST')).status, 202);
+    await eventually(async () => (await api('jobs/' + job.id)).result.failures === failures);
+  }
+  assert.deepEqual(sent, []);
+  const held = (await api('notifications/deliveries')).result.deliveries;
+  assert.equal(held.length, 1);
+  assert.equal(held[0].finished, null);
+  await resetDay(true);
+  await eventually(() => sent.length === 1);
+  await eventually(async () => (await api('notifications/deliveries')).result.deliveries[0].finished !== null);
+  assert.equal(sent[0].eventId, held[0].eventId);
 });
 
 test('Q06 retry backoff and budget deferral are distinguished while accounting attempts', async t => {

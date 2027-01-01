@@ -29,6 +29,7 @@
   const scheduleStates: Record<Job['state'] | 'missed', string> = {
     active: 'Active', paused: 'Paused', completed: 'Completed', missed: 'Missed', expired: 'Expired', blocked: 'Blocked',
   };
+  const queueBudgetLabels = { daily_attempts: 'daily attempt limit', daily_retries: 'daily retry limit', daily_writes: 'daily write budget' } as const;
   const isMonitor = (job: Job) => job.monitor?.enabled ?? job.tags.some(tag => tag.toLowerCase() === 'monitor');
   const monitorSources: Record<string, string> = {
     explicit: 'Configured explicitly', tag: 'Inherited from the monitor tag', legacy: 'Inherited from a legacy monitor record', none: 'Not configured',
@@ -486,8 +487,8 @@
         invalidateJob(job);
         if (page === route) {
           const queue = result.queue;
-          info = queue?.deferReason === 'daily_attempts'
-            ? 'Run queued until the daily attempt limit resets (' + when(queue.nextEligibleAt, timezone) + ').'
+          info = queue?.deferReason && queue.deferReason !== 'retry_backoff'
+            ? 'Run queued until the ' + queueBudgetLabels[queue.deferReason] + ' resets (' + when(queue.nextEligibleAt, timezone) + ').'
             : queue?.deferReason === 'retry_backoff'
               ? 'Run queued for retry (' + when(queue.nextEligibleAt, timezone) + ').'
               : 'Run queued.';
@@ -739,7 +740,7 @@
                   <td class="job-state" role="cell"><StatusBadge tone={job.scheduleOutcome ?? job.state} title={job.state === 'blocked' ? 'Blocked by the minimum interval setting' : undefined} label={scheduleStates[job.scheduleOutcome ?? job.state]}/>
                     {#if completedWithFailedRun(job)}<StatusBadge tone={job.last === 'interrupted' ? 'interrupted' : 'failure'} label={job.last === 'failure' ? 'Failed' : job.last === 'interrupted' ? 'Interrupted' : job.last ?? ''} title="The one-time schedule is complete, but its last execution did not succeed. It will not run again automatically."/>{/if}
                     {#if job.queue && job.queue.deferReason}
-                      <small class="queue-note">{job.queue.deferReason === 'daily_attempts' ? 'Deferred: daily attempt limit' : 'Waiting to retry'}
+                      <small class="queue-note">{job.queue.deferReason === 'retry_backoff' ? 'Waiting to retry' : 'Deferred by ' + queueBudgetLabels[job.queue.deferReason]}
                         · eligible {when(job.queue.nextEligibleAt, timezone)}</small>
                     {:else if job.queue?.state === 'running'}<small class="queue-note">Running now</small>{/if}
                   </td>
@@ -793,8 +794,8 @@
             {#if details.queue}
               <div><dt>Queue</dt><dd>
                 {#if details.queue.state === 'running'}Running now
-                {:else if details.queue.deferReason === 'daily_attempts'}Deferred by daily attempt limit · eligible {when(details.queue.nextEligibleAt, timezone)}
                 {:else if details.queue.deferReason === 'retry_backoff'}Waiting to retry · eligible {when(details.queue.nextEligibleAt, timezone)}
+                {:else if details.queue.deferReason}Deferred by {queueBudgetLabels[details.queue.deferReason]} · eligible {when(details.queue.nextEligibleAt, timezone)}
                 {:else if details.queue.state === 'queued'}Queued · eligible {when(details.queue.nextEligibleAt, timezone)}
                 {:else}Idle{/if}
                 <small>Daily attempts used: {details.queue.budget.attemptsToday} of {details.queue.budget.dailyAttempts}</small></dd></div>
