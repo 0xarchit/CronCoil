@@ -76,4 +76,6 @@ test('retry backoff keeps fixed delays and clamps exponential delays', () => {
   assert.equal(backoff(30_000, 3, true), 120_000);
   assert.equal(backoff(30_000, 3, false), 30_000);
   assert.equal(backoff(30_000, 20, true), 3_600_000);
+  assert.equal(backoff(Number.NaN, 1, false), 30_000);
+  assert.equal(backoff(500, 1, false), 30_000);
 });

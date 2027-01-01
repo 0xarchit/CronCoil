@@ -191,6 +191,11 @@ const migrations: Migration[] = [
    CREATE INDEX IF NOT EXISTS log_archive_expiry ON log_archive_batches(expires);
    CREATE INDEX IF NOT EXISTS deliveries_unsent_target ON deliveries(target, event)
      WHERE finished IS NULL AND lease IS NULL AND tries = 0 AND event_id IS NOT NULL;`,
+  db => {
+    if (!db.rows<{ name: string }>('PRAGMA table_info(pending)').some(column => column.name === 'lease_started')) {
+      db.write('ALTER TABLE pending ADD COLUMN lease_started INTEGER');
+    }
+  },
 ];
 export type JobRow = {
   id: string; name: string; config: string; method: string; origin: string; has_auth: number;

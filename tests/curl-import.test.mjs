@@ -24,8 +24,9 @@ test('cURL timeout import preserves supported values and reports adjustments at 
   assert.equal(command(30).timeout, 30_000);
   assert.equal(command(0.05).timeout, 100);
   expectWarning(command(0.05), /timeout.*100 ms/i);
-  assert.equal(command(31).timeout, 30_000);
-  expectWarning(command(31), /timeout.*30000 ms/i);
+  assert.equal(command(90).timeout, 90_000);
+  assert.equal(command(181).timeout, 180_000);
+  expectWarning(command(181), /timeout.*180000 ms/i);
 });
 
 test('Authorization headers map to auth controls instead of reserved headers', () => {

@@ -1,7 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import { historyRanges, effectiveRetryWrites, type Analytics, type AnalyticsHistory, type DeliveryPage, type HistoryRange, type Job, type Notification, type ReadinessReport, type RequestConfig } from '../src/model';
 import { Auth, cookie, sameOrigin } from './auth';
-import { decrypt, encrypt, hash, randomToken, validToken, verifyEncryptionKey } from './crypto';
+import { decrypt, decryptRequest, encrypt, encryptRequest, hash, randomToken, validToken, verifyEncryptionKey } from './crypto';
 import { nextSchedule, scheduleInfo } from './engine';
 import type { Env } from './env';
 import { executeHttp, notify } from './http';
@@ -235,15 +235,15 @@ export class Scheduler extends DurableObject<Env> {
   }
   private required(id: string) { return this.db.job(id) ?? notFound(); }
   private savedRequest(id: string) {
-    return decrypt<RequestConfig>(this.db.encrypted(id) ?? notFound(), this.env.CRONCOIL_ENCRYPTION_KEY);
+    return decryptRequest(this.db.encrypted(id) ?? notFound(), this.env.CRONCOIL_ENCRYPTION_KEY);
   }
   private async detail(id: string, now: number) {
     const job = this.view(this.required(id), now);
     const saved = await this.savedRequest(id);
-    const { timeout, follow, expected, retries, delay, exponential, idempotency, preview, wake, } = saved;
+    const { timeout, follow, waitForBody, expected, retries, delay, exponential, idempotency, preview, wake } = saved;
     const settings = this.db.settings();
     return { ...job, usage: this.db.jobUsage(id, now, settings.retention), request: { ...job.request, timeout, follow, expected, retries, delay, exponential, idempotency, preview,
-      retryWrites: effectiveRetryWrites(saved), proxy: saved.proxy,
+      retryWrites: effectiveRetryWrites(saved), proxy: saved.proxy, ...(waitForBody === true ? { waitForBody } : {}),
       wakeCheck: wake ? (wake.readyText === null ? 'status' : 'text') : undefined } };
   }
   private capacity() {
@@ -271,14 +271,14 @@ export class Scheduler extends DurableObject<Env> {
     if (old && input.revision !== old.revision) conflict('Job changed. Reload before saving.');
     const currentPayload = old && this.db.encrypted(old.id);
     const saved = input.request !== undefined && currentPayload
-      ? await decrypt<RequestConfig>(currentPayload, this.env.CRONCOIL_ENCRYPTION_KEY) : undefined;
+      ? await decryptRequest(currentPayload, this.env.CRONCOIL_ENCRYPTION_KEY) : undefined;
     const request = input.request !== undefined ? readRequest(input.request, saved, settings.allowlist, own) : undefined;
     if (request?.proxy && (!this.env.CRONCOIL_PROXY_RELAY_URL || !this.env.CRONCOIL_PROXY_RELAY_TOKEN)) {
       invalid('Configure the HTTP proxy relay on this Worker before using a proxy');
     }
     if (!request && !old) invalid('Enter a request configuration');
     const requestChanged = request !== undefined && JSON.stringify(request) !== JSON.stringify(saved);
-    const payload = requestChanged ? await encrypt(request, this.env.CRONCOIL_ENCRYPTION_KEY) : undefined;
+    const payload = requestChanged ? await encryptRequest(request, this.env.CRONCOIL_ENCRYPTION_KEY) : undefined;
     const id = old?.id ?? crypto.randomUUID();
     await this.queue.change(() => {
       this.verifyDestinations(config.notificationIds);

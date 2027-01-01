@@ -15,7 +15,12 @@ export const methods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTION
 export const historyRanges = ['24h', '7d', '30d'] as const;
 export type HistoryRange = typeof historyRanges[number];
 export const requestBodyLimit = 24_000;
-export const requestTimeoutBounds = { min: 100, max: 30_000 } as const;
+export const requestTimeoutBounds = { min: 100, max: 180_000 } as const;
+export const requestRetryCountBounds = { min: 0, max: 3 } as const;
+export const requestRetryDelayBounds = { min: 1_000, max: 3_600_000 } as const;
+export function requestTimingInRange(value: unknown, { min, max }: { min: number; max: number }): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max;
+}
 export const maxScheduleIntervalMinutes = 525_600;
 export function acceptsBody(method: typeof methods[number]) { return method !== 'GET' && method !== 'HEAD'; }
 export interface RequestConfig {
@@ -29,6 +34,7 @@ export interface RequestConfig {
   auth: { type: 'none' | 'bearer' | 'basic'; token: string; username: string; password: string };
   timeout: number;
   follow: boolean;
+  waitForBody?: boolean;
   expected: string;
   assertions: Assertion[];
   retries: number;

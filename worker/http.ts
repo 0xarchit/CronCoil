@@ -1,4 +1,4 @@
-import { effectiveRetryWrites, writeRequestMethod, type Notification, type RequestConfig, type WebhookEventPayload } from '../src/model';
+import { defaultRequest, effectiveRetryWrites, requestTimeoutBounds, requestTimingInRange, writeRequestMethod, type Notification, type RequestConfig, type WebhookEventPayload } from '../src/model';
 import { assertions } from './engine';
 import { approvedFetch, boundedBody, DestinationError, DnsUnavailable } from './outbound';
 import { statusRanges } from './validation';
@@ -33,6 +33,9 @@ function retryAfterMs(response: Response): number | null {
 }
 export function failed(error: string, retryable: boolean, outcome: Result['outcome'] = 'failure'): Result {
   return { status: null, outcome, error, preview: null, retryable };
+}
+export function httpTimeout(config: Pick<RequestConfig, 'timeout'>) {
+  return requestTimingInRange(config.timeout, requestTimeoutBounds) ? config.timeout : defaultRequest.timeout;
 }
 
 function addSecret(found: Set<string>, value: string | null | undefined) {
@@ -100,7 +103,7 @@ function redactPreview(body: string, url: URL, config: RequestConfig) {
 export async function executeHttp(config: RequestConfig, run: string, hosts: string[], own: string,
   relay?: { endpoint: string; token: string }): Promise<Result> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), config.timeout);
+  const timer = setTimeout(() => controller.abort(), httpTimeout(config));
   const write = writeRequestMethod(config.method);
   const writeRetry = effectiveRetryWrites(config);
   const allowed = (retryable: boolean) => retryable && (!write || writeRetry);
@@ -129,11 +132,13 @@ export async function executeHttp(config: RequestConfig, run: string, hosts: str
     const previewEnabled = config.preview && credentialFree && !redirected;
     const marker = config.wake?.readyText;
     const needsBody = accepted && (!!marker || config.assertions.length > 0);
+    const drain = accepted && config.waitForBody === true;
     let preview: string | null = null;
-    if (needsBody || previewEnabled) {
+    if (needsBody || previewEnabled || drain) {
       // A diagnostic preview is best effort once the HTTP status is known.
-      const body = await boundedBody(response, needsBody ? 64 * 1024 : PREVIEW_READ_LIMIT).catch(error => {
-        if (needsBody) throw error;
+      const limit = needsBody ? 64 * 1024 : previewEnabled ? PREVIEW_READ_LIMIT : 0;
+      const body = await boundedBody(response, limit, { drain, signal: controller.signal }).catch(error => {
+        if (needsBody || drain) throw error;
         return null;
       });
       if (body && !error && marker && assertions(body.text, [{ type: 'contains', text: marker }])) {
@@ -167,7 +172,7 @@ export async function executeHttp(config: RequestConfig, run: string, hosts: str
     const blocked = error instanceof DestinationError;
     const retryable = allowed(!blocked);
     return { ...failed(blocked || error instanceof DnsUnavailable ? error.message :
-      controller.signal.aborted ? 'Request timed out' : 'HTTP request failed', retryable),
+      controller.signal.aborted ? (status !== null && config.waitForBody ? 'Response body timed out' : 'Request timed out') : 'HTTP request failed', retryable),
       status };
   } finally { clearTimeout(timer); }
 }

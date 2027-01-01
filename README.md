@@ -61,6 +61,7 @@ The default public link uses the Worker hostname. On a domain you control, attac
 
 - **Schedules** support fixed intervals, randomized intervals, cron expressions, and one-time runs. The default timezone is Asia/Kolkata. You can change it in **Settings** or for an individual job.
 - **HTTP checks** let you choose expected status codes, timeouts, and retries. **Wake & Verify** checks whether a service is ready after giving it time to start.
+- For slow direct endpoints, set **Timeout (ms)** up to `180000` (3 minutes). Enable **Wait for the complete response** if the endpoint sends headers before it finishes streaming. CronCoil discards the streamed data beyond the preview and assertion limits. **Follow redirects on the same origin** follows up to two redirects within the approved origin. HTTP proxies have separate relay limits.
 - **Notifications** can go to a webhook, Discord, or Telegram. Use **Send test** in **Settings** to validate a destination before enabling alerts.
 - **Save Write Mode** keeps detailed failure logs and run counts with fewer storage writes. It is enabled by default and is recommended for Workers Free. Turn it off in **Settings** to keep detailed logs for successful runs too.
 - **Daily dispatch budgets** reserve up to 80,000 estimated writes per UTC day for job attempts and alert deliveries. Retries and alert delivery attempts each have a separate 500-per-day cap. Work held by a budget becomes eligible after the UTC reset. Check Cloudflare account usage for billed rows.

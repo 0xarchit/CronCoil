@@ -1,6 +1,6 @@
 import { Cron } from 'croner';
 import cronstrue from 'cronstrue';
-import type { Assertion, Schedule } from '../src/model';
+import { defaultRequest, requestRetryDelayBounds, requestTimingInRange, type Assertion, type Schedule } from '../src/model.ts';
 
 const MINUTE = 60_000;
 const MAX_DATE = Date.UTC(2100, 0, 1);
@@ -177,7 +177,8 @@ export function assertions(body: string, rules: Assertion[]) {
 
 export function backoff(delay: number, attempt: number, exponential: boolean) {
   const factor = exponential ? 2 ** Math.min(10, Math.max(0, attempt - 1)) : 1;
-  return Math.min(3_600_000, delay * factor);
+  const base = requestTimingInRange(delay, requestRetryDelayBounds) ? delay : defaultRequest.delay;
+  return Math.min(requestRetryDelayBounds.max, base * factor);
 }
 
 /**
@@ -188,6 +189,6 @@ export function backoff(delay: number, attempt: number, exponential: boolean) {
 export function retryDelay(delay: number, attempt: number, exponential: boolean,
     retryAfter?: number | null, random: () => number = Math.random) {
   const base = typeof retryAfter === 'number' && Number.isFinite(retryAfter) && retryAfter >= 0
-    ? Math.min(retryAfter, 3_600_000) : backoff(delay, attempt, exponential);
-  return Math.min(3_600_000, Math.round(base * (1 + random() * 0.1)));
+    ? Math.min(retryAfter, requestRetryDelayBounds.max) : backoff(delay, attempt, exponential);
+  return Math.min(requestRetryDelayBounds.max, Math.round(base * (1 + random() * 0.1)));
 }

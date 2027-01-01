@@ -8,7 +8,7 @@
   import DestinationApproval from './DestinationApproval.svelte';
   import NotificationFields from './NotificationFields.svelte';
   import RequestBodyEditor from './RequestBodyEditor.svelte';
-  import { acceptsBody, defaultRequest, maxScheduleIntervalMinutes, methods, requestBodyLimit, requestTimeoutBounds, wakeDefaults, writeRequestMethod, type Assertion, type Job, type JobInput, type Notification, type NotificationPolicy, type RequestConfig, type Schedule, type Settings } from './model';
+  import { acceptsBody, defaultRequest, maxScheduleIntervalMinutes, methods, requestBodyLimit, requestRetryCountBounds, requestRetryDelayBounds, requestTimeoutBounds, requestTimingInRange, wakeDefaults, writeRequestMethod, type Assertion, type Job, type JobInput, type Notification, type NotificationPolicy, type RequestConfig, type Schedule, type Settings } from './model';
 
   let { job, settings, targets, defaults, saved, approveHost, back }: {
     job?: Job; settings: Settings; targets: Notification[]; saved: (job: Job) => void; back: string;
@@ -92,8 +92,8 @@
   }
   function initialRequestFor(source: Job | undefined): RequestConfig {
     if (!source) return structuredClone(defaultRequest);
-    const { method, timeout, follow, expected, retries, delay, exponential, idempotency, preview, retryWrites } = source.request;
-    return { ...structuredClone(defaultRequest), method, timeout: timeout ?? 10000, follow: follow ?? false,
+    const { method, timeout, follow, waitForBody, expected, retries, delay, exponential, idempotency, preview, retryWrites } = source.request;
+    return { ...structuredClone(defaultRequest), method, timeout: timeout ?? 10000, follow: follow ?? false, waitForBody: waitForBody ?? false,
       expected: expected ?? defaultRequest.expected, retries: retries ?? 0, delay: delay ?? 30000,
       exponential: exponential ?? true, idempotency: idempotency ?? false, preview: preview ?? false,
       retryWrites: retryWrites ?? false };
@@ -177,9 +177,13 @@
     }
     return '';
   });
-  function inRange(value: unknown, min: number, max: number) {
-    return typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max;
-  }
+  const timingFieldsConfig = {
+    timeout: { id: 'request-timeout', label: 'Timeout (ms)', bounds: requestTimeoutBounds },
+    retries: { id: 'request-retries', label: 'Retry count', bounds: requestRetryCountBounds },
+    delay: { id: 'request-delay', label: 'Retry delay (ms)', bounds: requestRetryDelayBounds },
+  };
+  const wholeNumber = new Intl.NumberFormat('en-US');
+  function openTimingDetails() { if (timingDetails) timingDetails.open = true; }
   async function focusInvalid(details: HTMLDetailsElement | undefined, id: string) {
     if (details) details.open = true;
     await tick();
@@ -190,9 +194,10 @@
   async function validateRequestFields() {
     if (draftJob && !editingRequest) return true;
     if (!wakeCheck && !request.expected.trim()) return focusInvalid(timingDetails, 'request-expected');
-    if (!inRange(request.timeout, requestTimeoutBounds.min, requestTimeoutBounds.max)) return focusInvalid(timingDetails, 'request-timeout');
-    if (!inRange(request.retries, 0, 3)) return focusInvalid(timingDetails, 'request-retries');
-    if (!inRange(request.delay, 1000, 3600000)) return focusInvalid(timingDetails, 'request-delay');
+    for (const key of ['timeout', 'retries', 'delay'] as const) {
+      const { bounds, id } = timingFieldsConfig[key];
+      if (!requestTimingInRange(request[key], bounds)) return focusInvalid(timingDetails, id);
+    }
     if (!draftJob || replaceAuth) {
       if (request.auth.type === 'bearer' && !request.auth.token.trim()) return focusInvalid(authDetails, 'auth-bearer-token');
       if (request.auth.type === 'basic' && !request.auth.username.trim()) return focusInvalid(authDetails, 'auth-username');
@@ -344,9 +349,9 @@
     finally { loadingReadyText = false; }
   }
   function buildRequestPayload(): Partial<RequestConfig> {
-    const { method, timeout, follow, expected, retries, delay, exponential, idempotency, preview, retryWrites } = request;
+    const { method, timeout, follow, waitForBody, expected, retries, delay, exponential, idempotency, preview, retryWrites } = request;
     const req: Partial<RequestConfig> = {
-      method, timeout, follow, expected, retries, delay, exponential, idempotency, preview,
+      method, timeout, follow, waitForBody: waitForBody ?? false, expected, retries, delay, exponential, idempotency, preview,
       retryWrites: retryWrites ?? false,
     };
     const proxyName = proxy.trim();
@@ -421,8 +426,10 @@
     testingRequest = true;
     testResult = undefined;
     issue = '';
-    const snapshot = stateSnapshot();
+    let snapshot: string | undefined;
     try {
+      if (!(await validateRequestFields())) return;
+      snapshot = stateSnapshot();
       const payload = !draftJob || editingRequest ? buildRequestPayload() : {};
       const endpoint = draftJob ? `jobs/${draftJob.id}/test` : 'jobs/test';
       const result = await api<RequestTestResult>(endpoint, 'POST', { request: payload });
@@ -431,7 +438,7 @@
         testResult = result;
       }
     } catch (err) {
-      if (stateSnapshot() === snapshot) issue = message(err);
+      if (snapshot === undefined || stateSnapshot() === snapshot) issue = message(err);
     } finally {
       testingRequest = false;
     }
@@ -464,6 +471,18 @@
     finally { waiting = false; }
   }
 </script>
+
+{#snippet requestTimingField(key: keyof typeof timingFieldsConfig)}
+  {@const { id, label, bounds } = timingFieldsConfig[key]}
+  {@const invalid = !requestTimingInRange(request[key], bounds)}
+  <label>{label}
+    <input {id} aria-label={label} aria-describedby={id + '-range'} aria-invalid={invalid} type="number"
+      min={bounds.min} max={bounds.max} step="1" required bind:value={request[key]} oninvalid={openTimingDetails}/>
+    <small id={id + '-range'} class:timing-invalid={invalid}>
+      {invalid ? 'Enter a whole number from ' : 'Range '}{wholeNumber.format(bounds.min)}{invalid ? ' to ' : '–'}{wholeNumber.format(bounds.max)}.
+    </small>
+  </label>
+{/snippet}
 
 <a class="back" href={back}><ChevronLeft size={16}/> {draftJob ? 'Job details' : 'Jobs'}</a>
 <header class="page-head"><h1>{draftJob ? 'Edit job' : 'Create job'}</h1></header>
@@ -591,16 +610,19 @@
           </div>
         {/if}
       </details>
+      <label class="check"><input type="checkbox" bind:checked={request.follow}/> Follow redirects on the same origin</label>
+      <label class="check"><input type="checkbox" bind:checked={request.waitForBody}/> Wait for the complete response</label>
+      <p class="help">Enable this for endpoints that start streaming before they finish waking up. The response is streamed and only bounded previews or assertion data are kept.</p>
       <details open={!!wakeCheck} bind:this={timingDetails}>
         <summary>{wakeCheck ? 'Timeout and cold-start retries' : 'Timeout, retries and assertions'}</summary>
         <div class="fields">
-          <label>Timeout (ms)<input id="request-timeout" type="number" min={requestTimeoutBounds.min} max={requestTimeoutBounds.max} bind:value={request.timeout}/></label>
+          {@render requestTimingField('timeout')}
           {#if !wakeCheck}<label>Expected statuses<input id="request-expected" bind:value={request.expected} placeholder="200-299, 404"/></label>{/if}
-          <label>Retry count<input id="request-retries" type="number" min="0" max="3" bind:value={request.retries}/></label>
-          <label>Retry delay (ms)<input id="request-delay" type="number" min="1000" max="3600000" bind:value={request.delay}/></label>
+          {@render requestTimingField('retries')}
+          {@render requestTimingField('delay')}
         </div>
+        <small>For slow direct requests, try 150000 ms (150 seconds). The timeout covers redirects and any response body the job reads.{#if proxy.trim()} The proxy relay has its own time and response size limits.{/if}</small>
         <label class="check"><input type="checkbox" bind:checked={request.exponential}/> Exponential backoff</label>
-        <label class="check"><input type="checkbox" bind:checked={request.follow}/> Follow same-origin redirects</label>
         <label class="check"><input type="checkbox" bind:checked={request.idempotency}/> Send Idempotency-Key</label>
         <label class="check"><input type="checkbox" bind:checked={request.preview}/> Store a redacted response preview for credential-free requests</label>
         {#if !wakeCheck && writeRequestMethod(request.method)}
@@ -687,3 +709,7 @@
   </section>
   <div class="form-actions"><a class="button" href={back}>Cancel</a><button class="primary" disabled={waiting || approvingHost}>{#if waiting}<LoaderCircle size={16} class="spin"/>{:else}<Save size={16}/>{/if} {waiting ? 'Saving…' : 'Save job'}</button></div>
 </form>
+
+<style>
+  .timing-invalid { color: var(--negative); }
+</style>

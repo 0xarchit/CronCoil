@@ -1,9 +1,9 @@
-import { effectiveRetryWrites, writeRequestMethod, type Notification, type NotificationPolicy, type QueueBudget, type QueueStatus,
+import { effectiveRetryWrites, requestRetryCountBounds, requestTimeoutBounds, requestTimingInRange, writeRequestMethod, type Notification, type NotificationPolicy, type QueueBudget, type QueueStatus,
   type QueueSummary, type RequestConfig, type Settings } from '../src/model';
-import { decrypt } from './crypto';
+import { decrypt, decryptRequest } from './crypto';
 import { nextSchedule, retryDelay, scheduleInfo } from './engine';
 import type { Env } from './env';
-import { executeHttp, failed, notify, type Result } from './http';
+import { executeHttp, failed, httpTimeout, notify, type Result } from './http';
 import { DAILY_DELIVERY_LIMIT, DAILY_RETRY_LIMIT, DELIVERY_WRITE_COST, DISPATCH_WRITE_BUDGET,
   FULL_MODE_RUN_WRITE_COST, SAVE_MODE_RUN_WRITE_COST } from './limits';
 import type { LogArchive } from './log-archive';
@@ -12,6 +12,9 @@ import { DAY, Store, utcDay, type DeliveryRow, type JobRow, type RunRow } from '
 import { meetsMinimumInterval } from './validation';
 
 const LEASE_MS = 45000;
+const LEASE_PADDING_MS = 15_000;
+// Leave time for the longest admitted attempt and 60 seconds for bookkeeping before Cloudflare ends the alarm.
+const ALARM_DISPATCH_MS = 15 * 60_000 - requestTimeoutBounds.max - 60_000;
 const GRACE_MS = 60000;
 const EXTERNAL_BUDGET = 45;
 const RUN_COST = 9; // Two DNS requests and one fetch per hop, up to three hops.
@@ -331,7 +334,7 @@ export class Queue {
         this.finishExpired(run, now);
         continue;
       }
-      this.db.write('UPDATE pending SET lease = ?, lease_until = ? WHERE run_id = ?', lease, now + LEASE_MS, run.id);
+      this.db.write('UPDATE pending SET lease = ?, lease_until = ?, lease_started = NULL WHERE run_id = ?', lease, now + LEASE_MS, run.id);
       if (!saveWriteMode) {
         this.db.write(`INSERT INTO attempts (id, run_id, job_id, job_name, source, scheduled, started, drift, attempt, method, outcome)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running')`, crypto.randomUUID(), run.id, run.job_id, run.job_name, run.source,
@@ -376,7 +379,7 @@ export class Queue {
     // because receivers may ignore it (H1).
     const mayRetry = result.retryable && !!config &&
       (!writeRequestMethod(config.method) || effectiveRetryWrites(config));
-    if (current && jobConfig && config && mayRetry && run.attempt <= config.retries) {
+    if (current && jobConfig && config && mayRetry && requestTimingInRange(config.retries, requestRetryCountBounds) && run.attempt <= config.retries) {
       const due = now + retryDelay(config.delay, run.attempt, config.exponential, result.retryAfter ?? null);
       if (run.source === 'manual' || jobConfig.schedule.end == null || due < jobConfig.schedule.end) {
         this.db.write('UPDATE pending SET due = ?, attempt = attempt + 1, lease = NULL, lease_until = NULL WHERE run_id = ?', due, run.id);
@@ -465,12 +468,13 @@ export class Queue {
   }
   private finishAttempt(run: RunRow, lease: string, result: Result, now: number, config?: RequestConfig,
     claimed?: { started: number; recorded: boolean }) {
-    const pending = this.db.one<{ lease: string; lease_until: number }>('SELECT lease, lease_until FROM pending WHERE run_id = ?', run.id);
+    const pending = this.db.one<{ lease: string; lease_until: number; lease_started: number | null }>(
+      'SELECT lease, lease_until, lease_started FROM pending WHERE run_id = ?', run.id);
     if (pending?.lease !== lease) return;
     const stored = claimed ? undefined : this.db.one<{ started: number }>(
       'SELECT started FROM attempts WHERE run_id = ? AND attempt = ?', run.id, run.attempt);
     const saved = claimed?.recorded ?? !!stored;
-    const started = claimed?.started ?? stored?.started ?? pending.lease_until - LEASE_MS;
+    const started = claimed?.started ?? stored?.started ?? pending.lease_started ?? pending.lease_until - LEASE_MS;
     const retrying = this.finishRun(run, result, now, config,
       result.status === null ? null : Math.max(0, now - started), run.attempt);
     const readiness = !config?.wake ? null : result.outcome === 'success' ? 'ready' : retrying ? 'retrying' : 'not_ready';
@@ -504,7 +508,7 @@ export class Queue {
       WHERE p.lease IS NOT NULL AND p.lease_until <= ? LIMIT 15`, now);
     for (const run of expired) {
       const payload = this.db.encrypted(run.job_id);
-      const config = payload ? await decrypt<RequestConfig>(payload, this.env.CRONCOIL_ENCRYPTION_KEY).catch(() => undefined) : undefined;
+      const config = payload ? await decryptRequest(payload, this.env.CRONCOIL_ENCRYPTION_KEY).catch(() => undefined) : undefined;
       await this.change(() => this.finishAttempt(run, run.lease!, failed('Execution interrupted. Delivery is unknown.', true, 'interrupted'),
         now, config));
     }
@@ -516,7 +520,14 @@ export class Queue {
   }
   private async perform(work: Work, settings: Settings) {
     if (work.type === 'run') {
-      const config = await decrypt<RequestConfig>(work.payload, this.env.CRONCOIL_ENCRYPTION_KEY).catch(() => undefined);
+      const config = await decryptRequest(work.payload, this.env.CRONCOIL_ENCRYPTION_KEY).catch(() => undefined);
+      const leaseMs = config ? httpTimeout(config) + LEASE_PADDING_MS : LEASE_MS;
+      if (leaseMs > LEASE_MS) {
+        const extended = await this.change(() => this.db.write(
+          'UPDATE pending SET lease_until = ?, lease_started = ? WHERE run_id = ? AND lease = ?',
+          Date.now() + leaseMs, work.started, work.run.id, work.lease), false);
+        if (!extended) return;
+      }
       const endpoint = this.env.CRONCOIL_PROXY_RELAY_URL;
       const token = this.env.CRONCOIL_PROXY_RELAY_TOKEN;
       const result = config ? await executeHttp(config, work.run.id, settings.allowlist, work.own,
@@ -537,6 +548,7 @@ export class Queue {
     }
   }
   async alarm() {
+    const dispatchUntil = Date.now() + ALARM_DISPATCH_MS;
     await this.recover(Date.now());
     this.db.storage.transactionSync(() => this.db.refreshRunRollup(Date.now(), this.db.settings().retention));
     const active = new Set<Promise<void>>();
@@ -554,7 +566,7 @@ export class Queue {
             this.finishExpired(run, now);
           }
           this.db.cleanup(now, settings.retention);
-          const slots = Math.max(0, settings.concurrency - active.size);
+          const slots = now < dispatchUntil ? Math.max(0, settings.concurrency - active.size) : 0;
           const allowance = this.allowance(settings, now);
           const jobLimit = Math.min(allowance.budget.remaining, slots, Math.floor(budget / RUN_COST));
           this.stageDue(now, jobLimit, settings, allowance.retries > 0);
@@ -568,13 +580,14 @@ export class Queue {
           });
           active.add(task);
         }
-        if (failed || budget < DELIVERY_COST) {
+        if (failed || budget < DELIVERY_COST || Date.now() >= dispatchUntil) {
           await Promise.all(active);
           break;
         }
         if (!active.size) break;
         const now = Date.now();
-        const next = active.size < settings.concurrency ? this.dueAt(settings, now, budget >= RUN_COST) : Infinity;
+        const next = Math.min(dispatchUntil,
+          active.size < settings.concurrency ? this.dueAt(settings, now, budget >= RUN_COST) : Infinity);
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
           if (Number.isFinite(next)) {

@@ -653,6 +653,73 @@ test('production dashboard schedules an India-time job that executes with the br
     } finally { await browser.close(); }
   });
 
+test('job timing fields reject out-of-range values before testing or saving', { skip: !executablePath, timeout: 60_000 }, async t => {
+  await bundleWorker();
+  let outbound = 0;
+  const mf = await runtime({ onFetch: () => { outbound++; return new Response(null, { status: 204 }); } });
+  t.after(() => mf.dispose());
+  const api = sessionClient(mf);
+  await api('login', 'POST', { token: owner });
+  assert.equal((await putSettings(api, { ...(await api('settings')).result, allowlist: [receiver] })).status, 200);
+  const browser = await chromium.launch({ executablePath });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const submissions = [];
+  page.on('request', req => {
+    if (req.method() === 'POST' && /\/api\/v1\/jobs(?:\/test)?$/.test(req.url())) submissions.push(req.url());
+  });
+  await page.goto((await mf.ready).origin);
+  await page.getByLabel('Owner token', { exact: true }).fill(owner);
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await page.getByRole('link', { name: 'New job', exact: true }).click();
+  await page.getByLabel('Name', { exact: true }).fill('Bounded request');
+  await page.getByLabel('Request URL').fill('https://' + receiver + '/bounded');
+  const section = page.getByText('Timeout, retries and assertions', { exact: true });
+  await section.click();
+  const timeout = page.locator('#request-timeout');
+  const retries = page.locator('#request-retries');
+  const delay = page.locator('#request-delay');
+  const testRequest = page.getByRole('button', { name: 'Test request', exact: true });
+  const save = page.getByRole('button', { name: 'Save job', exact: true });
+  await timeout.fill('100000000000000');
+  await section.click();
+  await testRequest.click();
+  assert.equal(await timeout.isVisible(), true, 'invalid timing section opens on test');
+  assert.equal(await timeout.evaluate(el => el === document.activeElement), true);
+  assert.equal(await timeout.getAttribute('aria-invalid'), 'true');
+  await timeout.fill('90000');
+  await retries.fill('1.5');
+  await testRequest.click();
+  assert.equal(await retries.getAttribute('aria-invalid'), 'true');
+  await retries.fill('3');
+  await delay.fill('999');
+  await section.click();
+  await save.click();
+  assert.equal(await delay.isVisible(), true, 'invalid timing section opens on native form validation');
+  assert.equal(await delay.getAttribute('aria-invalid'), 'true');
+  assert.deepEqual(submissions, []);
+  assert.equal(outbound, 0);
+  await delay.fill('3600000');
+  const completed = page.waitForResponse(response => response.url().endsWith('/api/v1/jobs/test'));
+  await testRequest.click();
+  assert.equal((await completed).status(), 200);
+  assert.equal(outbound, 1);
+  await save.click();
+  await page.getByRole('heading', { name: 'Bounded request', exact: true }).waitFor();
+  const [job] = (await api('jobs')).result;
+  const { request } = (await api('jobs/' + job.id)).result;
+  assert.deepEqual([request.timeout, request.retries, request.delay], [90000, 3, 3600000]);
+  const path = 'jobs/' + job.id;
+  const saved = await api(path, 'PUT', { ...job, request: { timeout: 10000 } });
+  assert.equal(saved.status, 200);
+  const rejected = await api(path, 'PUT', { ...saved.result, request: { timeout: 180001 } });
+  assert.equal(rejected.status, 400);
+  assert.match(rejected.result.message, /timeout/i);
+  const current = (await api(path)).result;
+  assert.equal(current.request.timeout, 10000, 'a rejected edit preserves the saved timeout');
+  assert.equal(current.revision, saved.result.revision);
+});
+
 test('request mode defaults, destination confirmation, and stale cached editors behave safely', { skip: !executablePath, timeout: 60_000 }, async t => {
   await bundleWorker();
   const other = 'other.example.com';

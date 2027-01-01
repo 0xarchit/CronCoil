@@ -27,6 +27,82 @@ async function preferences(api, changes = {}) {
   return response.result;
 }
 
+test('request tests follow approved redirects and wait for large streamed responses within the deadline', async t => {
+  const paths = [];
+  let finished = false;
+  const chunk = new Uint8Array(32 * 1024).fill(97);
+  const mf = await runtime({ onFetch: request => {
+    const { pathname } = new URL(request.url);
+    paths.push(pathname);
+    if (pathname === '/redirect') return new Response(null, { status: 302, headers: { location: '/large' } });
+    if (pathname === '/cross-origin') return new Response(null, { status: 302, headers: { location: 'https://other.example.com/large' } });
+    if (pathname === '/stall') {
+      return new Response(new ReadableStream({ start(controller) { controller.enqueue(chunk); } }));
+    }
+    let remaining = 80;
+    return new Response(new ReadableStream({
+      pull(controller) {
+        if (remaining-- > 0) controller.enqueue(chunk);
+        else { finished = true; controller.close(); }
+      },
+    }));
+  } });
+  t.after(() => mf.dispose());
+  const api = await login(mf);
+  await preferences(api, { allowlist: [receiver, 'other.example.com'] });
+  const check = (path, options) => api('jobs/test', 'POST', { request: { url: 'https://' + receiver + path, ...options } });
+
+  const manual = await check('/redirect', { expected: '302' });
+  assert.equal(manual.result.status, 302);
+  assert.deepEqual(paths, ['/redirect']);
+  const complete = await check('/redirect', { follow: true, waitForBody: true, timeout: 150_000, preview: true });
+  assert.equal(complete.result.ok, true);
+  assert.equal(complete.result.status, 200);
+  assert.equal(complete.result.preview, null);
+  assert.equal(finished, true);
+  assert.deepEqual(paths, ['/redirect', '/redirect', '/large']);
+  const blocked = await check('/cross-origin', { follow: true });
+  assert.match(blocked.result.error, /Cross-origin redirects/);
+  assert.equal(paths.length, 4);
+  const timedOut = await check('/stall', { timeout: 700, waitForBody: true });
+  assert.equal(timedOut.result.status, 200);
+  assert.equal(timedOut.result.ok, false);
+  assert.equal(timedOut.result.error, 'Response body timed out');
+  const headersOnly = await check('/stall', { timeout: 700 });
+  assert.equal(headersOnly.result.ok, true);
+});
+
+test('scheduled jobs extend the queue lease before dispatching a slow request', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'slow-request-'));
+  const received = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const mf = await runtime({ persist, onFetch: async () => {
+    received.resolve();
+    await finish.promise;
+    return new Response(null, { status: 204 });
+  } });
+  t.after(() => { finish.resolve(); return mf.dispose(); });
+  const api = await login(mf);
+  await preferences(api, { allowlist: [receiver] });
+  const job = await api('jobs', 'POST', { name: 'Slow request', enabled: false, schedule,
+    request: { url: 'https://' + receiver + '/slow', timeout: 150_000, waitForBody: true } });
+  assert.equal(job.status, 201);
+  assert.equal((await api('jobs/' + job.result.id + '/run', 'POST')).status, 202);
+  try {
+    await Promise.race([received.promise, new Promise((_, reject) => {
+      const timer = setTimeout(() => reject(new Error('Slow request was never dispatched')), 5000);
+      timer.unref();
+    })]);
+    const db = await openDatabase(persist);
+    try {
+      const lease = db.prepare('SELECT lease_until, lease_started FROM pending WHERE lease IS NOT NULL').get();
+      assert.ok(lease.lease_until - lease.lease_started >= 165_000);
+      assert.ok(lease.lease_started <= Date.now());
+    } finally { db.close(); }
+  } finally { finish.resolve(); }
+  await eventually(async () => (await api('jobs/' + job.result.id)).result.last === 'success');
+});
+
 test('L1 · removing a notification bumps job revisions and keeps unknown config keys', async t => {
   const persist = await mkdtemp(resolve('.wrangler', 'review2-routes-l1-'));
   let mf = await runtime({ persist, onFetch: () => new Response(null, { status: 204 }) });

@@ -1,4 +1,7 @@
+import { requestTimeoutBounds, requestTimingInRange, type RequestConfig } from '../src/model';
+
 const encoder = new TextEncoder();
+const LEGACY_REQUEST_TIMEOUT = 30_000;
 export function base64(bytes: Uint8Array) {
   let raw = '';
   for (const value of bytes) raw += String.fromCharCode(value);
@@ -40,6 +43,18 @@ export async function decrypt<T>(payload: string, secret: string): Promise<T> {
   const plaintext = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unbase64(iv) },
     await encryptionKey(secret), unbase64(cipher));
   return JSON.parse(new TextDecoder().decode(plaintext));
+}
+export function encryptRequest(config: RequestConfig, secret: string) {
+  // Previous Workers can still validate and run the request during a rollback.
+  return encrypt(config.timeout > LEGACY_REQUEST_TIMEOUT
+    ? { ...config, timeout: LEGACY_REQUEST_TIMEOUT, extendedTimeout: config.timeout }
+    : config, secret);
+}
+export async function decryptRequest(payload: string, secret: string): Promise<RequestConfig> {
+  const { extendedTimeout, ...config } = await decrypt<RequestConfig & { extendedTimeout?: number }>(payload, secret);
+  if (config.timeout === LEGACY_REQUEST_TIMEOUT && requestTimingInRange(extendedTimeout, requestTimeoutBounds) &&
+      extendedTimeout > LEGACY_REQUEST_TIMEOUT) config.timeout = extendedTimeout;
+  return config;
 }
 export async function verifyEncryptionKey(secret: string) {
   try {

@@ -1,4 +1,4 @@
-import { acceptsBody, defaultRequest, defaultSettings, effectiveRetryWrites, maxScheduleIntervalMinutes, methods, requestBodyLimit, requestTimeoutBounds, wakeDefaults, type Assertion, type JobInput, type JobMonitorSettings, type NotificationPolicy, type RequestConfig, type Schedule, type Settings } from '../src/model';
+import { acceptsBody, defaultRequest, defaultSettings, effectiveRetryWrites, maxScheduleIntervalMinutes, methods, requestBodyLimit, requestRetryCountBounds, requestRetryDelayBounds, requestTimeoutBounds, wakeDefaults, type Assertion, type JobInput, type JobMonitorSettings, type NotificationPolicy, type RequestConfig, type Schedule, type Settings } from '../src/model';
 import { meetsMinimumInterval } from './cadence';
 import { MAX_ALLOWLIST_HOSTS } from './limits';
 import { scheduleInfo } from './engine';
@@ -162,7 +162,7 @@ export function readRequest(input: unknown, current: RequestConfig | undefined, 
     return { type, pointer, value: rule.value };
   });
   // Flags are strict on input; carried legacy values are coerced to booleans.
-  const flag = (name: 'follow' | 'exponential' | 'idempotency' | 'preview', label: string) => {
+  const flag = (name: 'follow' | 'waitForBody' | 'exponential' | 'idempotency' | 'preview', label: string) => {
     if (name in fields) {
       if (typeof fields[name] !== 'boolean') invalid(label + ' must be true or false');
       return fields[name] as boolean;
@@ -171,8 +171,9 @@ export function readRequest(input: unknown, current: RequestConfig | undefined, 
   };
   return { method, url, headers, query, body, auth, expected, assertions: rules, wake, ...(proxy ? { proxy } : {}),
     timeout: integer(value.timeout, 'Timeout in milliseconds', requestTimeoutBounds.min, requestTimeoutBounds.max),
-    follow: flag('follow', 'Follow redirects'), retries: integer(value.retries, 'Retry count', 0, 3),
-    delay: integer(value.delay, 'Retry delay', 1000, 3600000), exponential: flag('exponential', 'Exponential retry'),
+    follow: flag('follow', 'Follow redirects'), ...(flag('waitForBody', 'Wait for complete response') ? { waitForBody: true } : {}),
+    retries: integer(value.retries, 'Retry count', requestRetryCountBounds.min, requestRetryCountBounds.max),
+    delay: integer(value.delay, 'Retry delay', requestRetryDelayBounds.min, requestRetryDelayBounds.max), exponential: flag('exponential', 'Exponential retry'),
     idempotency: flag('idempotency', 'Idempotency key'), preview: flag('preview', 'Preview response'), retryWrites };
 }
 export function readNotificationPolicy(input: Record<string, unknown>, defaultEvents: NotificationPolicy['events'] = []): NotificationPolicy {

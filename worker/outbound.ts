@@ -48,24 +48,34 @@ export function destination(input: string | URL, allowlist: string[], own: strin
   }
   return url;
 }
-export async function boundedBody(response: Response | Request, limit: number) {
+export async function boundedBody(response: Response | Request, limit: number,
+    { drain = false, signal }: { drain?: boolean; signal?: AbortSignal } = {}) {
+  signal?.throwIfAborted();
   const reader = response.body?.getReader();
   if (!reader) return { text: '', truncated: false };
   const buffer = new Uint8Array(limit);
   let size = 0;
+  let truncated = false;
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal?.addEventListener('abort', cancel, { once: true });
   try {
     for (;;) {
       const chunk = await reader.read();
-      if (chunk.done) return { text: new TextDecoder().decode(buffer.subarray(0, size)), truncated: false };
+      signal?.throwIfAborted();
+      if (chunk.done) break;
       const remaining = limit - size;
       buffer.set(chunk.value.subarray(0, remaining), size);
+      size += Math.min(chunk.value.length, remaining);
       if (chunk.value.length > remaining) {
-        await reader.cancel().catch(() => {});
-        return { text: new TextDecoder().decode(buffer), truncated: true };
+        truncated = true;
+        if (!drain) { cancel(); break; }
       }
-      size += chunk.value.length;
     }
-  } finally { reader.releaseLock(); }
+    return { text: new TextDecoder().decode(buffer.subarray(0, size)), truncated };
+  } finally {
+    signal?.removeEventListener('abort', cancel);
+    reader.releaseLock();
+  }
 }
 
 export function publicAddress(address: string): boolean {

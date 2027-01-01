@@ -895,7 +895,8 @@ test('migrates an expired claim with encrypted credentials, resumes its retry an
     db.prepare(`INSERT INTO attempts (id, run_id, job_id, job_name, source, scheduled, started, finished, drift, attempt, outcome)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?)`).run('old-attempt', 'old-run', job.id, job.name, 'manual', old, old, old, 'success');
     db.prepare('INSERT INTO runs (id, job_id, job_name, revision, source, scheduled, state, finished) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)').run('stale-run', job.id, job.name, job.revision, 'manual', recent, 'queued');
-    db.prepare('INSERT INTO pending VALUES (?, ?, ?, ?, ?)').run('stale-run', recent, 1, 'stale-lease', recent + 45000);
+    db.prepare('INSERT INTO pending (run_id, due, attempt, lease, lease_until) VALUES (?, ?, ?, ?, ?)')
+      .run('stale-run', recent, 1, 'stale-lease', recent + 45000);
     db.prepare(`INSERT INTO attempts (id, run_id, job_id, job_name, source, scheduled, started, drift, attempt, outcome)
       VALUES (?, ?, ?, ?, ?, ?, ?, 0, 1, ?)`).run('stale-attempt', 'stale-run', job.id, job.name, 'manual', recent, recent, 'running');
     db.prepare("UPDATE settings SET value = '0' WHERE key = 'cleanupAt'").run();
