@@ -267,7 +267,8 @@ form > button { justify-self: start; }
 .stat h2 a { color: inherit; }
 .stat a:hover { color: var(--accent); }
 .overview-grid { display: grid; align-items: start; gap: 1.15rem; grid-template-columns: minmax(14.5rem, 1fr) minmax(0, 1.95fr); }
-.overview-support { display: grid; min-width: 0; gap: inherit; }
+.overview-column, .overview-support { display: grid; min-width: 0; gap: inherit; align-content: start; }
+.monitoring-panel .details { grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr)); }
 .activity-head { align-items: flex-start; }
 .activity-head p { margin-top: .16rem; }
 .chart { --chart-height: 11.5rem; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .75rem; margin-top: .45rem; }
@@ -525,6 +526,8 @@ summary { cursor: pointer; font-weight: 650; }
 .trend-values { padding: 0; list-style: none; }
 .trend-values li { display: flex; justify-content: space-between; gap: .5rem; padding-block: .3rem; border-bottom: 1px solid var(--border); }
 .operations-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; align-items: start; }
+.operations-column { display: grid; min-width: 0; gap: inherit; align-content: start; }
+.operations-wide { grid-column: 1 / -1; min-width: 0; }
 .operations-list li { align-items: start; }
 .operations-list li > div { min-width: 0; overflow-wrap: anywhere; }
 .operations-list li > .badge { justify-self: start; }

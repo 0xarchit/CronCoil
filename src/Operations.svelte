@@ -183,6 +183,7 @@
 {#if loadIssue}<p class="error" role="alert">{loadIssue}<button type="button" onclick={() => refresh(true)}>Retry</button></p>{/if}
 {#if !workspace && fetching}<PageSkeleton title="Loading operations" layout="rows"/>{/if}
 {#if workspace}<div class="operations-grid">
+    <div class="operations-column">
     <Panel title="Incidents" description="Monitored jobs open an incident at their failure threshold and resolve at their recovery threshold. Heartbeat monitors open one when overdue and resolve on the next ping.">
       {@render issue('incidents')}
       {#if incidentsIssue}<p class="error" role="alert">{retryOlderIncidents ? 'Could not load older incidents' : 'Incident history unavailable'} · {incidentsIssue}
@@ -209,23 +210,6 @@
         {#if nextCursor}<div class="actions"><button type="button" disabled={fetching || loadingIncidents || !!pending}
           onclick={() => loadIncidents(incidentView, true)}>Load older {incidentView} incidents</button></div>{/if}
       {/if}
-    </Panel>
-
-    <Panel title="Monitoring policy" description="Private incidents, alert events and public status thresholds are configured independently.">
-      <h3>Jobs</h3>
-      {#if jobsIssue}<p class="error" role="alert">Job policy unavailable: {jobsIssue}<button type="button" onclick={() => refresh(true)}>Retry jobs</button></p>
-      {:else if monitoredJobs.length}<ul class="plain-list operations-list">{#each monitoredJobs as job (job.id)}
-        <li><div><strong>{job.name}</strong><small>Incident after {job.monitor.failureThreshold} failure{job.monitor.failureThreshold === 1 ? '' : 's'} · resolves after {job.monitor.recoveryThreshold} success{job.monitor.recoveryThreshold === 1 ? '' : 'es'} · {monitorSources[job.monitor.source] ?? job.monitor.source}</small>
-          <small>Alerts: {job.notificationMode === 'off' ? 'off' : job.notificationMode === 'custom' ? 'custom events: ' + job.events.join(', ') : 'workspace defaults'}</small></div></li>
-      {/each}</ul>{:else}<p class="help">No jobs are monitored for private incidents.</p>{/if}
-      <h3>Heartbeat monitors</h3>
-      {#if workspace.heartbeats.length}<ul class="plain-list operations-list">{#each workspace.heartbeats as monitor (monitor.id)}
-        <li><div><strong>{monitor.name}</strong><small>{monitor.interval} min interval · {monitor.grace} min grace · {monitor.notificationMode === 'custom' ? 'custom destinations' : monitor.notificationMode === 'off' ? 'notifications off' : 'workspace defaults'}</small>
-          <small>Alert events: {monitor.effectiveEvents?.length ? monitor.effectiveEvents.join(', ') : 'none'}</small>
-          {#if monitor.notificationWarning}<small class="field-error">{monitor.notificationWarning}</small>{/if}
-          {#if monitor.pendingRecovery}<small>{monitor.state === 'paused' ? 'Failure alert on hold while paused' : 'Failure alert pending after maintenance'}</small>{/if}</div>
-          <StatusBadge label={monitor.state} tone={monitor.state === 'healthy' ? 'success' : monitor.state === 'overdue' ? 'failure' : 'paused'}/></li>
-      {/each}</ul>{:else}<p class="help">No heartbeat monitors configured.</p>{/if}
     </Panel>
 
     <Panel title="Maintenance" description="Checks keep running during a window. CronCoil suppresses alerts for the selected monitors and reassesses failures when the window ends.">
@@ -261,6 +245,25 @@
         </form>
       </details>
     </Panel>
+    </div>
+
+    <div class="operations-column">
+    <Panel title="Monitoring policy" description="Private incidents, alert events and public status thresholds are configured independently.">
+      <h3>Jobs</h3>
+      {#if jobsIssue}<p class="error" role="alert">Job policy unavailable: {jobsIssue}<button type="button" onclick={() => refresh(true)}>Retry jobs</button></p>
+      {:else if monitoredJobs.length}<ul class="plain-list operations-list">{#each monitoredJobs as job (job.id)}
+        <li><div><strong>{job.name}</strong><small>Incident after {job.monitor.failureThreshold} failure{job.monitor.failureThreshold === 1 ? '' : 's'} · resolves after {job.monitor.recoveryThreshold} success{job.monitor.recoveryThreshold === 1 ? '' : 'es'} · {monitorSources[job.monitor.source] ?? job.monitor.source}</small>
+          <small>Alerts: {job.notificationMode === 'off' ? 'off' : job.notificationMode === 'custom' ? 'custom events: ' + job.events.join(', ') : 'workspace defaults'}</small></div></li>
+      {/each}</ul>{:else}<p class="help">No jobs are monitored for private incidents.</p>{/if}
+      <h3>Heartbeat monitors</h3>
+      {#if workspace.heartbeats.length}<ul class="plain-list operations-list">{#each workspace.heartbeats as monitor (monitor.id)}
+        <li><div><strong>{monitor.name}</strong><small>{monitor.interval} min interval · {monitor.grace} min grace · {monitor.notificationMode === 'custom' ? 'custom destinations' : monitor.notificationMode === 'off' ? 'notifications off' : 'workspace defaults'}</small>
+          <small>Alert events: {monitor.effectiveEvents?.length ? monitor.effectiveEvents.join(', ') : 'none'}</small>
+          {#if monitor.notificationWarning}<small class="field-error">{monitor.notificationWarning}</small>{/if}
+          {#if monitor.pendingRecovery}<small>{monitor.state === 'paused' ? 'Failure alert on hold while paused' : 'Failure alert pending after maintenance'}</small>{/if}</div>
+          <StatusBadge label={monitor.state} tone={monitor.state === 'healthy' ? 'success' : monitor.state === 'overdue' ? 'failure' : 'paused'}/></li>
+      {/each}</ul>{:else}<p class="help">No heartbeat monitors configured.</p>{/if}
+    </Panel>
 
     <Panel title="Alert deliveries" description="Recent notification delivery states from monitoring alerts. Pending deliveries remain until delivered, superseded, or removed.">
       {#if workspace.deliveries}
@@ -280,12 +283,15 @@
       {:else}<p class="help">Delivery summary is unavailable. Refresh operations to try again.</p>{/if}
       <div class="actions"><a class="button" href="/settings">Delivery history in Settings</a></div>
     </Panel>
+    </div>
 
+    <div class="operations-wide">
     <Panel title="Transition history" description="Ordered failure and recovery transitions recorded for jobs and heartbeat monitors.">
       {#if workspace.transitions?.length}<ul class="plain-list operations-list">{#each workspace.transitions as transition (transition.id)}
         <li><div><strong>{transition.detail ?? transition.subject}</strong><small>{transition.kind} · {transition.event} · sequence {transition.sequence ?? transition.id}</small></div>
           <small>{when(transition.at, timezone)}</small></li>
       {/each}</ul>{:else}<p class="help">No monitor transitions recorded yet.</p>{/if}
     </Panel>
+    </div>
   </div>
 {/if}

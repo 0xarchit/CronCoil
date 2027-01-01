@@ -86,6 +86,7 @@
 </div>
 
 <div class="overview-grid">
+  <div class="overview-column">
     <section class="panel section attention-panel">
       <div class="section-heading"><div><h2>Recent failures</h2><p class="help">From the latest retained attempts</p></div><a class="subtle-link" href="/logs?outcome=unsuccessful">View logs <ArrowUpRight size={14}/></a></div>
       {#if !data.recent.length}
@@ -100,6 +101,21 @@
         {/each}</ul>
       {/if}
     </section>
+  <section class="panel section upcoming-panel">
+    <div class="section-heading"><div><h2>Upcoming runs</h2><p class="help">{timezone}</p></div><a href="/jobs" class="subtle-link">View jobs <ArrowUpRight size={14}/></a></div>
+    {#if data.queue}
+      <p class="help" role="status">Daily attempts used: {data.queue.budget.attemptsToday} of {data.queue.budget.dailyAttempts}{#if data.queue.queued} · {data.queue.queued} queued{/if}{#if data.queue.deferred} · {data.queue.deferred} deferred until {when(data.queue.nextEligibleAt, timezone)}{/if}.</p>
+    {/if}
+    {#if !data.upcoming.length}<p class="help compact-empty">No upcoming runs.</p>{/if}
+    <ul class="plain-list run-list">{#each data.upcoming as job (job.id)}
+      <li><div class="run-summary"><a class="run-title" href={'/jobs/' + job.id}><Clock3 size={15}/><span>{job.name}</span></a>
+        {#if job.kind}<small class="run-kind">{runKinds[job.kind]}</small>{/if}</div>
+        <div class="run-time"><time datetime={new Date(job.next).toISOString()}>{when(job.next, timezone)}</time>
+          {#if now}<small>{startsIn(job.next, now)}</small>{/if}</div></li>
+    {/each}</ul>
+  </section>
+  </div>
+  <div class="overview-support">
   <section class="panel section activity-panel">
     <div class="section-heading activity-head">
       <div><h2>Execution activity</h2><p class="help">Last {rangeLabel}{retention < (range === '30d' ? 30 : 7) && range !== '24h' ? ' · ' + retention + '-day retention' : ''}</p>
@@ -137,20 +153,6 @@
       <div class="empty chart-empty"><span class="empty-icon"><Activity size={22}/></span><p>Execution activity appears after your first run.</p></div>
     {/if}
   </section>
-  <section class="panel section upcoming-panel">
-    <div class="section-heading"><div><h2>Upcoming runs</h2><p class="help">{timezone}</p></div><a href="/jobs" class="subtle-link">View jobs <ArrowUpRight size={14}/></a></div>
-    {#if data.queue}
-      <p class="help" role="status">Daily attempts used: {data.queue.budget.attemptsToday} of {data.queue.budget.dailyAttempts}{#if data.queue.queued} · {data.queue.queued} queued{/if}{#if data.queue.deferred} · {data.queue.deferred} deferred until {when(data.queue.nextEligibleAt, timezone)}{/if}.</p>
-    {/if}
-    {#if !data.upcoming.length}<p class="help compact-empty">No upcoming runs.</p>{/if}
-    <ul class="plain-list run-list">{#each data.upcoming as job (job.id)}
-      <li><div class="run-summary"><a class="run-title" href={'/jobs/' + job.id}><Clock3 size={15}/><span>{job.name}</span></a>
-        {#if job.kind}<small class="run-kind">{runKinds[job.kind]}</small>{/if}</div>
-        <div class="run-time"><time datetime={new Date(job.next).toISOString()}>{when(job.next, timezone)}</time>
-          {#if now}<small>{startsIn(job.next, now)}</small>{/if}</div></li>
-    {/each}</ul>
-  </section>
-  <div class="overview-support">
   {#if data.monitoring}
     <section class="panel section monitoring-panel">
       <div class="section-heading"><div><h2>Monitoring</h2><p class="help">Private incidents, heartbeats, and maintenance</p></div>
