@@ -14,6 +14,12 @@ The backup contains both `CRONCOIL_OWNER_TOKEN` and `CRONCOIL_ENCRYPTION_KEY`. S
 
 If a deploy or update stops while a Worker is pending verification, restore the printed credentials backup before rerunning the command. If the backup is missing or does not parse as a valid owner token and 32-byte base64 encryption key, the CLI reports the exact path and refuses to announce recovery. With no copy of the backup, those credentials cannot be recovered; remove the pending Worker or deploy again with a new Worker name. If a Worker already has a completed installation, use a new name rather than replacing it.
 
+## Archived attempt logs
+
+During deploy or update, the CLI asks whether to archive expired attempt logs in Workers KV. If enabled, it creates a namespace named `croncoil-WORKER-log-archive` when needed and binds it as `CRONCOIL_LOG_ARCHIVE`. The answer is saved as `logArchive` in the CLI user config (`~/.config/croncoil/config.json`, or `%LOCALAPPDATA%\CronCoil\config.json` on Windows) and becomes the default for later prompts and unattended runs. The per-Worker config record also stores the namespace ID.
+
+Use `--archive-kv` to enable or `--no-archive-kv` to disable without a prompt. Existing `CRONCOIL_LOG_ARCHIVE` bindings are preserved on update. To enable the archive on a Worker already on the selected release, run `update --archive-kv`.
+
 ## Reset the dashboard login token
 
 ```sh

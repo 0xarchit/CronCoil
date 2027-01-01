@@ -210,7 +210,8 @@ export async function authenticate(env, interactive, notify = () => {}) {
   });
 }
 
-export async function deployWithWrangler({ account, name, uuid, keys, bundle, token, env, dryRun = false }) {
+export async function deployWithWrangler({ account, name, uuid, keys, bundle, token, env, dryRun = false,
+  logArchive }) {
   await withTemp(async cwd => {
     await writeFile(join(cwd, 'index.js'), bundle.module);
     for (const asset of bundle.assets) {
@@ -223,6 +224,7 @@ export async function deployWithWrangler({ account, name, uuid, keys, bundle, to
       workers_dev: true, preview_urls: false,
       ...(bundle.statusEdgeCache && { exports: statusCacheExports }),
       vars: { CRONCOIL_INSTALL_ID: uuid, CRONCOIL_RELEASE: bundle.version },
+      ...(logArchive?.namespaceId && { kv_namespaces: [{ binding: 'CRONCOIL_LOG_ARCHIVE', id: logArchive.namespaceId }] }),
       assets: { directory: './assets', binding: 'ASSETS', ...assetRouting },
       durable_objects: { bindings: [{ name: 'SCHEDULER', class_name: 'Scheduler' }] },
       migrations: [{ tag: 'v1', new_sqlite_classes: ['Scheduler'] }],
@@ -284,12 +286,18 @@ function staleLockReason(info) {
 export function localState(env) {
   const root = process.platform === 'win32' ? join(env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'), 'CronCoil') :
     join(env.XDG_CONFIG_HOME ?? join(homedir(), '.config'), 'croncoil');
+  const configPath = join(root, 'config.json');
   async function read(path) {
     try { return JSON.parse(await readFile(path, 'utf8')); }
     catch (error) { if (error.code === 'ENOENT') return null; throw error; }
   }
   return {
     readRecord: (account, worker) => read(join(root, account, worker + '.json')),
+    readConfig: () => read(configPath),
+    async saveConfig(value) {
+      await mkdir(root, { recursive: true, mode: 0o700 });
+      await writeAtomically(configPath, value);
+    },
     async lock(account, worker, run) {
       const directory = join(root, account);
       await mkdir(directory, { recursive: true, mode: 0o700 });

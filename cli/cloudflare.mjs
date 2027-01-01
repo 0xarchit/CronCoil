@@ -75,6 +75,11 @@ export function cloudflare(token, fetcher = fetch) {
     throw new Error('Cloudflare list pagination exceeded ' + maxPages + ' pages');
   }
   const workers = id => list(accountsPath(id) + '/workers/scripts');
+  const kvNamespacesPath = id => accountsPath(id) + '/storage/kv/namespaces';
+  const kvNamespaces = id => list(kvNamespacesPath(id));
+  const createKvNamespace = (id, title) => result(kvNamespacesPath(id), {
+    method: 'POST', body: { title },
+  });
   const versionsPath = (id, name) => accountsPath(id) + '/workers/workers/' + encodeURIComponent(name) + '/versions';
   function exportMap(data) {
     const exports = data?.exports ?? data?.resources?.exports;
@@ -149,10 +154,13 @@ export function cloudflare(token, fetcher = fetch) {
     throw new Error('Asset upload did not complete');
   }
 
-  async function stage(id, worker, baseline, bundle) {
+  async function stage(id, worker, baseline, bundle, additions = []) {
     const jwt = await upAssets(id, worker.id, bundle.assets);
     const bindings = Object.keys(baseline.bindings).filter(name => name !== 'CRONCOIL_RELEASE' && name !== 'ASSETS')
       .map(name => ({ name, type: 'inherit', version_id: baseline.versionId }));
+    for (const binding of additions) {
+      if (!bindings.some(item => item.name === binding.name)) bindings.push(binding);
+    }
     bindings.push({ name: 'CRONCOIL_RELEASE', type: 'plain_text', text: bundle.version }, { name: 'ASSETS', type: 'assets' });
     const candidate = await result(versionsPath(id, worker.id), {
       method: 'POST',
@@ -178,7 +186,8 @@ export function cloudflare(token, fetcher = fetch) {
   const putOwnerToken = (id, name, token) => result(workerPath(id, name) + '/secrets', {
     method: 'PUT', body: { name: 'CRONCOIL_OWNER_TOKEN', type: 'secret_text', text: token },
   });
-  return { accounts: () => list('/accounts'), workers, active, dashboard, previewUrls, version, stage, promote, putOwnerToken };
+  return { accounts: () => list('/accounts'), workers, active, dashboard, previewUrls, version, stage, promote, putOwnerToken,
+    kvNamespaces, createKvNamespace };
 }
 
 function normalizedExports(exports) {

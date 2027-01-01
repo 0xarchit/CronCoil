@@ -22,17 +22,22 @@ const bundle = { schema: 1, version: release, compatibilityDate: '2026-11-27', m
 const metadata = { schema: 1, version: release, minCli: '0.2.2', minSource: original, rollbackCompatible: true };
 const asset = (name, content) => ({ name, size: Buffer.byteLength(content), state: 'uploaded', digest: 'sha256:' + digest(content) });
 const plain = text => ({ type: 'plain_text', text });
-const bindings = (version, install = uuid) => ({
+const bindings = (version, install = uuid, kvNamespace) => ({
   CRONCOIL_INSTALL_ID: plain(install), CRONCOIL_RELEASE: plain(version), ASSETS: { type: 'assets' },
   SCHEDULER: { type: 'durable_object_namespace', class_name: 'Scheduler', namespace_id: 'object-namespace' },
   CRONCOIL_OWNER_TOKEN: { type: 'secret_text' }, CRONCOIL_ENCRYPTION_KEY: { type: 'secret_text' },
   CRONCOIL_PROXY_RELAY_TOKEN: { type: 'secret_text' },
+  ...(kvNamespace && { CRONCOIL_LOG_ARCHIVE: { type: 'kv_namespace', namespace_id: kvNamespace } }),
 });
 
 function fixture(opts = {}) {
   const blob = JSON.stringify({ ...bundle, statusEdgeCache: opts.statusEdgeCache });
   const writes = [], lines = [], probes = [], assetHashes = [], records = new Map(), backups = new Map(), quarantined = [];
   const ownerBackups = new Map();
+  const namespaces = new Map([[account, [...(opts.kvNamespaces ?? [])]], [other, []]]);
+  let config = structuredClone(opts.config ?? {});
+  let createdNamespaces = 0;
+  let firstArchive;
   let liveOwnerToken;
   const workers = new Map([[account, [{ id: 'croncoil', tag: 'tag-a' }]], [other, [{ id: 'croncoil', tag: 'tag-b' }]]]);
   if (opts.empty) workers.set(account, []);
@@ -50,6 +55,8 @@ function fixture(opts = {}) {
   const stagedExports = new Map();
   const state = {
     readRecord: async (id, name) => records.get(id + name),
+    readConfig: async () => structuredClone(config),
+    saveConfig: async value => { config = structuredClone(value); },
     lock: async (id, name, scope) => scope({
       backup: 'local-backup.json', readRecord: async () => records.get(id + name),
       readBackup: async () => {
@@ -166,6 +173,16 @@ function fixture(opts = {}) {
         assetHashes.push(Object.values(JSON.parse(init.body).manifest)[0].hash);
         return yes({ jwt: 'asset-jwt', buckets: [assetHashes.slice(-1)] });
       }
+      if (/^\/accounts\/[^/]+\/storage\/kv\/namespaces$/.test(path)) {
+        if (init.method === 'GET') return yes(namespaces.get(id));
+        if (init.method === 'POST') {
+          const title = JSON.parse(init.body).title;
+          assert.equal(typeof title, 'string');
+          const namespace = { id: 'kv-namespace-' + (++createdNamespaces), title };
+          namespaces.get(id).push(namespace);
+          return yes(namespace);
+        }
+      }
       if (path.endsWith('/versions') && init.method === 'POST') {
         assert.ok(path.includes('/workers/workers/'));
         const payload = JSON.parse(init.body);
@@ -176,7 +193,12 @@ function fixture(opts = {}) {
         assert.deepEqual(payload.bindings.find(item => item.name === 'CRONCOIL_ENCRYPTION_KEY'),
           { type: 'inherit', name: 'CRONCOIL_ENCRYPTION_KEY', version_id: 'baseline' });
         const version = stageCounter++ ? candidate.replace('7f9de777', '7f9de778') : candidate;
-        const next = bindings(release);
+        const next = bindings(release, uuidOnWorker, opts.archiveNamespaceId);
+        for (const item of payload.bindings) {
+          if (item.name === 'CRONCOIL_LOG_ARCHIVE' && item.type === 'kv_namespace' && item.namespace_id) {
+            next.CRONCOIL_LOG_ARCHIVE = { type: 'kv_namespace', namespace_id: item.namespace_id };
+          }
+        }
         if (opts.bindingChanged) next.SCHEDULER.namespace_id = 'other-namespace';
         staged.set(version, next);
         if (payload.exports) stagedExports.set(version, payload.exports);
@@ -186,7 +208,8 @@ function fixture(opts = {}) {
       if (/\/versions\/[^/]+$/.test(path)) {
         if (path.includes('/unbound-worker/')) return yes({ compatibility_flags: [] });
         const version = path.split('/').at(-1);
-        const source = staged.get(version) ?? bindings(version === 'first' ? release : original, uuidOnWorker);
+        const source = staged.get(version) ?? bindings(version === 'first' ? release : opts.baselineRelease ?? original,
+          uuidOnWorker, version === 'first' ? firstArchive : opts.archiveNamespaceId);
         if (opts.unmanaged) delete source.CRONCOIL_INSTALL_ID;
         return yes({
           bindings: Object.entries(source).map(([name, value]) => ({ name, ...value })),
@@ -213,14 +236,15 @@ function fixture(opts = {}) {
       assert.equal(opts.bundle.version, release);
       assert.equal(Buffer.from(opts.keys.CRONCOIL_ENCRYPTION_KEY, 'base64').length, 32);
       writes.push('wrangler deploy');
+      if (opts.logArchive?.namespaceId) firstArchive = opts.logArchive.namespaceId;
       workers.get(account).push({ id: opts.name, tag: 'new-tag' });
       uuidOnWorker = opts.uuid;
       current = 'first';
       if (dependencies.failFirstDeploy) throw new Error('Deploy response lost');
     },
   };
-  return { dependencies, writes, lines, probes, records, backups, quarantined, ownerBackups,
-    active: () => current, setActive: (version, id = deployment) => { current = version; deployment = id; } };
+  return { dependencies, writes, lines, probes, records, backups, quarantined, ownerBackups, namespaces,
+    config: () => config, active: () => current, setActive: (version, id = deployment) => { current = version; deployment = id; } };
 }
 
 const byAccount = ['--account', account, '--worker', 'croncoil'];
@@ -314,6 +338,118 @@ test('interactive deploy copies only the owner token after verification, includi
       ? 'Copy CRONCOIL_OWNER_TOKEN from the credentials backup to sign in.'
       : 'Dashboard login token copied to clipboard.');
   }
+});
+
+test('interactive deploy asks for the KV archive, saves the choice, and binds the created namespace', async () => {
+  const mock = fixture({ empty: true });
+  const prompts = [];
+  Object.assign(mock.dependencies.io, {
+    interactive: true,
+    ask: async prompt => {
+      prompts.push(prompt);
+      return prompt.includes('Workers KV') ? 'y' : 'y';
+    },
+  });
+  await run(['deploy', ...byAccount], mock.dependencies);
+  assert.match(prompts[0], /Enable archived attempt logs in Workers KV\? \[y\/N\]/);
+  assert.match(prompts[1], /Continue\? \[y\/N\]/);
+  assert.deepEqual(mock.namespaces.get(account), [
+    { id: 'kv-namespace-1', title: 'croncoil-croncoil-log-archive' },
+  ]);
+  assert.ok(mock.writes.includes('/accounts/' + account + '/storage/kv/namespaces'));
+  assert.ok(mock.writes.includes('wrangler deploy'));
+  assert.deepEqual(mock.config(), { logArchive: true, version: 1 });
+  assert.deepEqual(mock.records.get(account + 'croncoil').logArchive, {
+    enabled: true, namespaceId: 'kv-namespace-1', namespaceTitle: 'croncoil-croncoil-log-archive',
+  });
+  assert.match(mock.lines.join('\n'), /Archived attempt logs use Workers KV namespace croncoil-croncoil-log-archive/);
+});
+
+test('saved archive preference drives later prompts and unattended deploys', async () => {
+  for (const scenario of ['interactive default', 'saved unattended']) {
+    const mock = fixture({ empty: true, config: { version: 1, logArchive: true } });
+    if (scenario === 'interactive default') {
+      const prompts = [];
+      Object.assign(mock.dependencies.io, {
+        interactive: true,
+        ask: async prompt => {
+          prompts.push(prompt);
+          return prompt.includes('Workers KV') ? '' : 'y';
+        },
+      });
+      await run(['deploy', ...byAccount], mock.dependencies);
+      assert.match(prompts[0], /\[Y\/n\]/);
+    } else {
+      await run(deploy, mock.dependencies);
+    }
+    assert.equal(mock.namespaces.get(account).length, 1);
+    assert.equal(mock.records.get(account + 'croncoil').logArchive.enabled, true);
+  }
+
+  const disabled = fixture({ empty: true, config: { version: 1, logArchive: true } });
+  await run([...deploy, '--no-archive-kv'], disabled.dependencies);
+  assert.deepEqual(disabled.namespaces.get(account), []);
+  assert.ok(!disabled.writes.includes('/accounts/' + account + '/storage/kv/namespaces'));
+  assert.deepEqual(disabled.config(), { logArchive: false, version: 1 });
+  assert.deepEqual(disabled.records.get(account + 'croncoil').logArchive, { enabled: false });
+});
+
+test('update asks to enable the KV archive, creates a namespace, and records the binding', async () => {
+  const mock = fixture();
+  const prompts = [];
+  Object.assign(mock.dependencies.io, {
+    interactive: true,
+    ask: async prompt => {
+      prompts.push(prompt);
+      return prompt.includes('Workers KV') ? 'y' : 'y';
+    },
+  });
+  await run(['update', ...byAccount, '--expect-worker-tag', 'tag-a'], mock.dependencies);
+  assert.match(prompts[0], /Enable archived attempt logs in Workers KV\?/);
+  assert.match(prompts[1], /Continue\?/);
+  assert.deepEqual(mock.namespaces.get(account), [
+    { id: 'kv-namespace-1', title: 'croncoil-croncoil-log-archive' },
+  ]);
+  assert.ok(mock.writes.includes('/accounts/' + account + '/storage/kv/namespaces'));
+  assert.equal(mock.active(), candidate);
+  assert.deepEqual(mock.config(), { logArchive: true, version: 1 });
+  assert.deepEqual(mock.records.get(account + 'croncoil').logArchive, {
+    enabled: true, namespaceId: 'kv-namespace-1', namespaceTitle: 'croncoil-croncoil-log-archive',
+  });
+  assert.match(mock.lines.join('\n'), /Archived attempt logs use Workers KV namespace croncoil-croncoil-log-archive/);
+});
+
+test('update preserves an existing KV archive binding without creating another namespace', async () => {
+  const mock = fixture({ archiveNamespaceId: 'existing-kv' });
+  await run(update, mock.dependencies);
+  assert.deepEqual(mock.namespaces.get(account), []);
+  assert.ok(!mock.writes.includes('/accounts/' + account + '/storage/kv/namespaces'));
+  assert.equal(mock.writes.length, 4);
+  assert.equal(mock.active(), candidate);
+  assert.deepEqual(mock.records.get(account + 'croncoil').logArchive, { enabled: true, namespaceId: 'existing-kv' });
+  assert.deepEqual(mock.config(), { logArchive: true, version: 1 });
+});
+
+test('archive flags reject conflicting and token-reset usage', async () => {
+  const mock = fixture();
+  await assert.rejects(run([...deploy, '--archive-kv', '--no-archive-kv'], mock.dependencies),
+    /only one of --archive-kv and --no-archive-kv/);
+  await assert.rejects(run([...reset, '--archive-kv'], mock.dependencies),
+    /Token resets do not change the log archive setting/);
+  assert.deepEqual(mock.writes, []);
+});
+
+test('update can enable the KV archive on a Worker already on the selected release', async () => {
+  const mock = fixture({ baselineRelease: release });
+  await run([...update, '--archive-kv'], mock.dependencies);
+  assert.equal(mock.active(), candidate);
+  assert.deepEqual(mock.namespaces.get(account), [
+    { id: 'kv-namespace-1', title: 'croncoil-croncoil-log-archive' },
+  ]);
+  assert.deepEqual(mock.records.get(account + 'croncoil').logArchive, {
+    enabled: true, namespaceId: 'kv-namespace-1', namespaceTitle: 'croncoil-croncoil-log-archive',
+  });
+  assert.match(mock.lines.join('\n'), /Updated to 0\.3\.0/);
 });
 
 test('packed update uses the sign-in credential, preserves bindings, and reconciles a lost promotion reply', async () => {
@@ -638,6 +774,19 @@ test('local state writes backups and records atomically with owner-only files an
   });
   assert.equal(await fileExists(lockPath), false);
   assert.deepEqual(await state.readRecord(id, 'croncoil'), { version: 2 });
+});
+
+test('local state stores user config atomically with owner-only permissions', async t => {
+  const { root, env } = await tempRoot(t);
+  const state = localState(env);
+  assert.equal(await state.readConfig(), null);
+  await state.saveConfig({ version: 1, logArchive: true });
+  assert.deepEqual(await state.readConfig(), { version: 1, logArchive: true });
+  await state.saveConfig({ version: 1, logArchive: false });
+  assert.deepEqual(await state.readConfig(), { version: 1, logArchive: false });
+  const path = join(root, process.platform === 'win32' ? 'CronCoil' : 'croncoil', 'config.json');
+  assert.equal(await fileExists(path), true);
+  if (process.platform !== 'win32') assert.equal((await stat(path)).mode & 0o077, 0);
 });
 
 test('stale locks are recovered only for dead local owners with valid metadata', async t => {

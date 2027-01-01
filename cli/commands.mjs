@@ -44,6 +44,8 @@ const help = [
   '  --expect-worker-tag TAG       Pin the Worker identity for unattended updates and token resets.',
   '  --yes                         Confirm with explicit account and Worker options.',
   '  --release VERSION             Choose a published Worker version, e.g. 0.2.3.',
+  '  --archive-kv                  Archive expired attempt logs in Workers KV when deploying or updating.',
+  '  --no-archive-kv               Disable archived attempt logs when deploying or updating.',
   '  --version                     Print the CLI version.',
   '',
   links,
@@ -76,6 +78,84 @@ async function confirm(io, yes) {
   if (yes) return;
   if (!io.interactive) throw new Error('Confirmation requires a terminal or explicit --yes options');
   if ((await io.ask('Continue? [y/N] ')).toLowerCase() !== 'y') throw new Error('Cancelled');
+}
+
+const logArchiveTitle = name => 'croncoil-' + name + '-log-archive';
+function logArchiveBinding(bindings) {
+  const binding = bindings?.CRONCOIL_LOG_ARCHIVE;
+  if (binding?.type !== 'kv_namespace') return null;
+  const namespaceId = binding.namespace_id ?? binding.id;
+  return typeof namespaceId === 'string' && namespaceId ? { namespaceId } : null;
+}
+function logArchiveRecord(archive) {
+  return archive?.namespaceId
+    ? { enabled: true, namespaceId: archive.namespaceId, ...(archive.namespaceTitle && { namespaceTitle: archive.namespaceTitle }) }
+    : { enabled: false };
+}
+async function readUserConfig(state) {
+  try {
+    const value = state.readConfig ? await state.readConfig() : null;
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  } catch { return {}; }
+}
+async function saveUserConfig(state, changes) {
+  if (!state.saveConfig) return;
+  await state.saveConfig({ ...(await readUserConfig(state)), ...changes, version: 1 });
+}
+function yesNoAnswer(answer, fallback, label) {
+  const value = String(answer ?? '').trim().toLowerCase();
+  if (!value) return fallback;
+  if (value === 'y' || value === 'yes') return true;
+  if (value === 'n' || value === 'no') return false;
+  throw new Error('Answer y or n for ' + label);
+}
+async function chooseLogArchive({ state, io, options, name, bound }) {
+  if (options['archive-kv'] && options['no-archive-kv']) {
+    throw new Error('Use only one of --archive-kv and --no-archive-kv');
+  }
+  if (bound) {
+    if (options['no-archive-kv']) {
+      throw new Error('This Worker already has a log archive KV binding; the CLI preserves existing bindings.');
+    }
+    await saveUserConfig(state, { logArchive: true });
+    return { enabled: true, namespaceId: bound.namespaceId, bound: true };
+  }
+  const config = await readUserConfig(state);
+  const defaultYes = config.logArchive === true;
+  let enabled;
+  if (options['archive-kv']) enabled = true;
+  else if (options['no-archive-kv']) enabled = false;
+  else if (options['dry-run']) enabled = defaultYes;
+  else if (io.interactive && !options.yes) {
+    enabled = yesNoAnswer(
+      await io.ask('Enable archived attempt logs in Workers KV? [' + (defaultYes ? 'Y/n' : 'y/N') + '] '),
+      defaultYes, 'archived attempt logs');
+  } else enabled = defaultYes;
+  if (!options['dry-run']) await saveUserConfig(state, { logArchive: enabled });
+  return { enabled, bound: false, namespaceTitle: logArchiveTitle(name) };
+}
+async function resolveLogArchiveNamespace(api, io, account, name, archive) {
+  if (!archive.enabled || archive.bound) return archive;
+  return io.stage('Preparing the Workers KV namespace for archived attempt logs.', async () => {
+    const title = archive.namespaceTitle ?? logArchiveTitle(name);
+    const existing = (await api.kvNamespaces(account)).find(item => item?.title === title && typeof item.id === 'string' && item.id);
+    if (existing) return { ...archive, namespaceId: existing.id, namespaceTitle: title };
+    const created = await api.createKvNamespace(account, title);
+    if (typeof created?.id !== 'string' || !created.id) throw new Error('Cloudflare did not return a KV namespace ID');
+    return { ...archive, namespaceId: created.id, namespaceTitle: created.title ?? title };
+  });
+}
+function archiveBindings(archive) {
+  return archive.enabled && !archive.bound
+    ? [{ name: 'CRONCOIL_LOG_ARCHIVE', type: 'kv_namespace', namespace_id: archive.namespaceId }]
+    : [];
+}
+function checkArchiveBinding(bindings, archive, message) {
+  if (!archive?.enabled) return;
+  const bound = logArchiveBinding(bindings);
+  if (!bound || (archive.namespaceId && bound.namespaceId !== archive.namespaceId)) {
+    throw new Error(message);
+  }
 }
 
 function accessHeaders(env) {
@@ -253,6 +333,12 @@ async function deploy(options, ctx) {
         throw new Error('Worker name is occupied. Choose a different name or use update.');
       }
       checkBindings(active.bindings);
+      const activeArchive = logArchiveBinding(active.bindings);
+      if (record.logArchive?.enabled && (!activeArchive ||
+          (record.logArchive.namespaceId && activeArchive.namespaceId !== record.logArchive.namespaceId))) {
+        throw new Error('Pending deployment is missing the log archive KV binding.');
+      }
+      const archiveRecord = record.logArchive ?? (activeArchive ? logArchiveRecord({ enabled: true, ...activeArchive }) : undefined);
       await io.stage('Verifying the pending Worker dashboard.', async () => {
         if (await probe(io, url, active.release, { headers: accessHeaders(ctx.env),
           checkScheduler: active.release === release.version && release.schedulerHealth }) !== 'ready') {
@@ -264,12 +350,13 @@ async function deploy(options, ctx) {
         throw new Error('Pending deployment exists, but its credentials backup is missing or invalid at ' +
           journal.backup + '. ' + backupManualInstructions(journal.backup));
       }
-      await journal.saveRecord({ uuid: active.uuid, tag: occupied.tag, url });
+      await journal.saveRecord({ uuid: active.uuid, tag: occupied.tag, url, ...(archiveRecord && { logArchive: archiveRecord }) });
       for (const line of pendingDeploymentLines(active.release, release.version, url)) io.print(line);
       await reportCredentials(io, options, journal);
       return;
     }
     if (record && !record.pending) throw new Error('A previous installation used this name. Choose a new Worker name.');
+    const archiveChoice = await chooseLogArchive({ state, io, options, name });
     await confirm(io, options.yes);
     const bundle = await io.stage('Downloading and verifying CronCoil ' + release.version + '.', getBundle);
     const uuid = record?.uuid ?? randomUUID();
@@ -290,11 +377,14 @@ async function deploy(options, ctx) {
       }
       keys = backupState.keys;
     }
-    await journal.saveRecord({ pending: true, uuid, url });
+    const archive = await resolveLogArchiveNamespace(api, io, account.id, name, archiveChoice);
+    const archiveRecord = logArchiveRecord(archive);
+    await journal.saveRecord({ pending: true, uuid, url, logArchive: archiveRecord });
     io.print('Save these credentials in your password manager: ' + journal.backup);
     if (await lookup()) throw new Error('Worker name became occupied before deployment');
     await io.stage('Deploying the Worker, assets, and scheduler with Wrangler.', () =>
-      deployWorker({ account: account.id, name, uuid, keys, bundle, token: ctx.token, env: ctx.env }));
+      deployWorker({ account: account.id, name, uuid, keys, bundle, token: ctx.token, env: ctx.env,
+        ...(archive.namespaceId && { logArchive: { namespaceId: archive.namespaceId, namespaceTitle: archive.namespaceTitle } }) }));
     const created = await io.stage('Checking the deployed Worker and dashboard.', async () => {
       const worker = await lookup();
       const active = worker && await api.active(account.id, worker);
@@ -304,6 +394,7 @@ async function deploy(options, ctx) {
         throw new Error('Deployment was submitted. Run deploy again with the same account and name to verify it.');
       }
       checkBindings(active.bindings);
+      checkArchiveBinding(active.bindings, archiveRecord, 'Deployed Worker is missing the log archive KV binding.');
       return worker;
     });
     const verified = await loadBackup(journal);
@@ -311,7 +402,8 @@ async function deploy(options, ctx) {
       throw new Error('Deployment is active, but its credentials backup is missing or invalid at ' + journal.backup + '. ' +
         backupManualInstructions(journal.backup));
     }
-    await journal.saveRecord({ uuid, tag: created.tag, url });
+    await journal.saveRecord({ uuid, tag: created.tag, url, logArchive: archiveRecord });
+    if (archiveRecord.enabled) io.print('Archived attempt logs use Workers KV namespace ' + archive.namespaceTitle + '.');
     io.print('Deployed: ' + url + '/login');
     await reportCredentials(io, options, journal);
   });
@@ -345,7 +437,8 @@ export async function verifyPending({ api, account, io, journal, worker, baselin
   }
   if (live === 'ready' && ownsRecordedDeployment) {
     await journal.saveRecord({ uuid: saved.uuid, tag: saved.tag, url, previous: saved.previous,
-      candidate, promoted: saved.promoted, verifiedAt: Date.now() });
+      candidate, promoted: saved.promoted, verifiedAt: Date.now(),
+      ...(saved.logArchive && { logArchive: saved.logArchive }) });
     io.print('Verified ' + expectedRelease + ': ' + url);
     return;
   }
@@ -363,7 +456,8 @@ export async function verifyPending({ api, account, io, journal, worker, baselin
       const rollback = await switchVersion(api, account.id, worker, saved.previous, saved.promoted);
       const restored = await current(api, account.id, worker.id, worker.tag);
       if (rollback.confirmed && restored?.versionId === saved.previous && restored.deploymentId === rollback.deploymentId) {
-        await journal.saveRecord({ uuid: saved.uuid, tag: saved.tag, url, previous: saved.previous, candidate, rolledBackAt: Date.now() });
+        await journal.saveRecord({ uuid: saved.uuid, tag: saved.tag, url, previous: saved.previous, candidate, rolledBackAt: Date.now(),
+          ...(saved.baselineLogArchive && { logArchive: saved.baselineLogArchive }) });
         throw new Error('Live update could not be verified: ' +
           (live === 'incompatible' ? 'the candidate is incompatible' : 'candidate health check failed') +
           '. Restored ' + (saved.previousRelease ?? saved.previous) + '.');
@@ -432,6 +526,8 @@ async function update(options, ctx) {
   if (baseline?.split) throw new Error('Resolve split production traffic before updating');
   if (!baseline?.managed || !installId.test(baseline.uuid)) throw new Error('This Worker is not a managed CronCoil CLI installation');
   checkBindings(baseline.bindings);
+  const boundArchive = logArchiveBinding(baseline.bindings);
+  const baselineLogArchive = boundArchive ? logArchiveRecord({ enabled: true, ...boundArchive }) : { enabled: false };
   const record = await state.readRecord(account.id, worker.id);
   requireKnownIdentity(record, worker, baseline);
   const headers = accessHeaders(ctx.env);
@@ -466,10 +562,21 @@ async function update(options, ctx) {
     }
   }
   if (versionOrder > 0 && options.release) throw new Error('Selected release is older than the installed Worker (' + baseline.release + ')');
-  if (versionOrder >= 0) {
+  if (versionOrder > 0) {
     showTarget(io, account, worker, release.version, baseline.release);
     io.print(worker.id + ' is already on ' + baseline.release + '.');
     return;
+  }
+  if (versionOrder === 0) {
+    const config = await readUserConfig(state);
+    const mayEnable = !boundArchive && !options['dry-run'] &&
+      (options['archive-kv'] || (!options['no-archive-kv'] && config.logArchive === true) ||
+        (io.interactive && !options.yes));
+    if (!mayEnable) {
+      showTarget(io, account, worker, release.version, baseline.release);
+      io.print(worker.id + ' is already on ' + baseline.release + '.');
+      return;
+    }
   }
   if (compare(baseline.release, release.minSource) < 0) throw new Error('This release does not support updating from ' + baseline.release);
   const url = await api.dashboard(account.id, worker.id);
@@ -480,17 +587,26 @@ async function update(options, ctx) {
   }
   await state.lock(account.id, worker.id, async journal => {
     requireKnownIdentity(await journal.readRecord(), worker, baseline);
+    const archiveChoice = await chooseLogArchive({ state, io, options, name: worker.id, bound: boundArchive });
+    if (versionOrder === 0 && !archiveChoice.enabled) {
+      io.print(worker.id + ' is already on ' + baseline.release + '.');
+      return;
+    }
     await confirm(io, options.yes);
     const bundle = await io.stage('Downloading and verifying CronCoil ' + release.version + '.', getBundle);
+    const archive = await resolveLogArchiveNamespace(api, io, account.id, worker.id, archiveChoice);
+    const archiveRecord = logArchiveRecord(archive);
     async function requireBaseline() {
       const latest = await current(api, account.id, worker.id, worker.tag);
       if (latest?.deploymentId !== baseline.deploymentId || latest.versionId !== baseline.versionId ||
           latest.uuid !== baseline.uuid) throw new Error('Active deployment changed. Run update again to review the new baseline.');
     }
     await requireBaseline();
-    const candidate = await io.stage('Uploading a candidate version while the current version stays live.', () => api.stage(account.id, worker, baseline, bundle));
+    const candidate = await io.stage('Uploading a candidate version while the current version stays live.',
+      () => api.stage(account.id, worker, baseline, bundle, archiveBindings(archive)));
     const { bindings, flags, exports } = await api.version(account.id, worker.id, candidate);
     checkBindings(bindings, baseline);
+    checkArchiveBinding(bindings, archiveRecord, 'Candidate is missing the log archive KV binding');
     checkCandidateExports(exports, bundle);
     if (bindings.CRONCOIL_RELEASE?.text !== release.version ||
         JSON.stringify([...flags].sort()) !== JSON.stringify([...baseline.flags].sort())) {
@@ -516,6 +632,7 @@ async function update(options, ctx) {
       baselineDeployment: baseline.deploymentId,
       candidate, candidateRelease: release.version,
       schedulerHealth: release.schedulerHealth, rollbackCompatible: release.rollbackCompatible,
+      logArchive: archiveRecord, baselineLogArchive,
       pendingVerification: true,
     };
     await journal.saveRecord(pendingRecord);
@@ -542,7 +659,9 @@ async function update(options, ctx) {
     const active = await current(api, account.id, worker.id, worker.tag);
     if (live === 'ready' && active?.versionId === candidate && active.uuid === baseline.uuid &&
         active.deploymentId === promoted) {
-      await journal.saveRecord({ uuid: baseline.uuid, tag: worker.tag, url, previous: baseline.versionId, candidate, verifiedAt: Date.now() });
+      await journal.saveRecord({ uuid: baseline.uuid, tag: worker.tag, url, previous: baseline.versionId, candidate,
+        verifiedAt: Date.now(), logArchive: archiveRecord });
+      if (archiveRecord.enabled && !archive.bound) io.print('Archived attempt logs use Workers KV namespace ' + archive.namespaceTitle + '.');
       io.print('Updated to ' + release.version + ': ' + url);
       return;
     }
@@ -558,7 +677,8 @@ async function update(options, ctx) {
       const rollback = await switchVersion(api, account.id, worker, baseline.versionId, promoted);
       const restored = await current(api, account.id, worker.id, worker.tag);
       if (rollback.confirmed && restored?.versionId === baseline.versionId && restored.deploymentId === rollback.deploymentId) {
-        await journal.saveRecord({ uuid: baseline.uuid, tag: worker.tag, url, previous: baseline.versionId, candidate, rolledBackAt: Date.now() });
+        await journal.saveRecord({ uuid: baseline.uuid, tag: worker.tag, url, previous: baseline.versionId, candidate,
+          rolledBackAt: Date.now(), logArchive: baselineLogArchive });
         throw new Error('Live update could not be verified: ' +
           (live === 'incompatible' ? 'the candidate is incompatible' : 'candidate health check failed') +
           '. Restored ' + baseline.release + '.');
@@ -677,6 +797,7 @@ export async function run(args, overrides = {}) {
   const { values: options, positionals } = parseArgs({ args, allowPositionals: true, options: {
     account: { type: 'string' }, worker: { type: 'string' }, 'expect-worker-tag': { type: 'string' },
     release: { type: 'string' }, 'dry-run': { type: 'boolean' }, yes: { type: 'boolean' },
+    'archive-kv': { type: 'boolean' }, 'no-archive-kv': { type: 'boolean' },
     help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
   } });
   const io = { ...output(), ...overrides.io };
@@ -692,6 +813,12 @@ export async function run(args, overrides = {}) {
   if (options.worker !== undefined && !workerName.test(options.worker)) throw new Error('Invalid Worker name');
   if (command === 'reset-token' && (!options.worker || options.release !== undefined)) {
     throw new Error('Use reset-token --worker NAME. Token resets do not take a release version.');
+  }
+  if (options['archive-kv'] && options['no-archive-kv']) {
+    throw new Error('Use only one of --archive-kv and --no-archive-kv');
+  }
+  if (command === 'reset-token' && (options['archive-kv'] || options['no-archive-kv'])) {
+    throw new Error('Token resets do not change the log archive setting.');
   }
   if ((options.yes || !io.interactive) && !options['dry-run'] &&
       (!options.account || !options.worker || !options.yes || (command !== 'deploy' && !options['expect-worker-tag']))) {
