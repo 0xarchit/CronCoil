@@ -585,8 +585,8 @@
       {/if}
       <details>
         <summary>Headers, query and proxy</summary>
-        <label>HTTP proxy name (optional)<input bind:value={proxy} maxlength="64" placeholder="Leave blank for a direct request"/>
-          <small>Use a proxy name configured on your installation’s HTTP proxy relay.</small>
+        <label>HTTP proxy (optional)<input bind:value={proxy} maxlength="512" placeholder="http://user:pass@host:port, host:port:user:pass, or relay name"/>
+          <small>Enter an HTTP proxy URL (<code>http://user:pass@host:port</code> or <code>host:port:user:pass</code>), or a named proxy configured on your HTTP proxy relay.</small>
           {#if replacementOrigin && !carryDestination && savedProxy() && proxy.trim() === savedProxy()}
             <small>The saved proxy will be cleared for this destination.</small>
           {/if}</label>

@@ -1,5 +1,6 @@
 import { defaultRequest, effectiveRetryWrites, requestTimeoutBounds, requestTimingInRange, writeRequestMethod, type Notification, type RequestConfig, type WebhookEventPayload } from '../src/model';
 import { assertions } from './engine';
+import { directProxyFetch, isNamedProxy, parseDirectProxy } from './direct-proxy';
 import { approvedFetch, boundedBody, DestinationError, DnsUnavailable } from './outbound';
 import { statusRanges } from './validation';
 import { base64 } from './crypto';
@@ -110,7 +111,10 @@ export async function executeHttp(config: RequestConfig, run: string, hosts: str
   let status: number | null = null;
   try {
     const url = new URL(config.url);
-    if (config.proxy && !relay) return failed('HTTP proxy relay is not configured', false);
+    const namedProxy = !!config.proxy && isNamedProxy(config.proxy);
+    if (namedProxy && !relay) return failed('HTTP proxy relay is not configured', false);
+    const relayProxy = namedProxy && relay ? { ...relay, name: config.proxy! } : undefined;
+    const directProxy = config.proxy && !namedProxy ? parseDirectProxy(config.proxy, own) : undefined;
     const credentialFree = !config.headers.length && !config.query.length && !url.search &&
       config.auth.type === 'none' && config.body.type === 'none' && !config.proxy;
     for (const [key, val] of config.query) url.searchParams.append(key, val);
@@ -125,7 +129,7 @@ export async function executeHttp(config: RequestConfig, run: string, hosts: str
     if (config.body.type !== 'none' && !headers.has('content-type')) headers.set('content-type', types[config.body.type]);
     const { response, redirected } = await approvedFetch(url, { method: config.method, headers, body, signal: controller.signal,
       ...(config.wake ? { cache: 'no-store' as const } : {}) },
-      config.follow, hosts, own, config.proxy && relay ? { ...relay, name: config.proxy } : undefined);
+      config.follow, hosts, own, relayProxy, directProxy ? (u, i) => directProxyFetch(u, i, directProxy) : undefined);
     status = response.status;
     const accepted = statusRanges(config.expected).some(([low, high]) => status! >= low && status! <= high);
     let error: string | null = accepted ? null : 'Unexpected HTTP status';

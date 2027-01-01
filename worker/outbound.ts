@@ -85,7 +85,7 @@ export function publicAddress(address: string): boolean {
     (parsed.toByteArray()[0] & 0xe0) === 0x20);
 }
 
-async function verifyDns(host: string, signal: AbortSignal) {
+export async function verifyDns(host: string, signal: AbortSignal) {
   let addresses = 0;
   for (const type of [1, 28]) {
     const answer = await fetch('https://cloudflare-dns.com/dns-query?name=' + encodeURIComponent(host) + '&type=' + type,
@@ -135,17 +135,18 @@ export async function approvedFetch(
   input: string | URL, init: RequestInit & { signal: AbortSignal }, follow: boolean,
   hosts: string[], own: string,
   proxy?: { name: string; endpoint: string; token: string },
+  transport?: (url: URL, init: RequestInit & { signal: AbortSignal }) => Promise<Response>,
 ) {
   let url = destination(input, hosts, own);
   const endpoint = proxy && destination(proxy.endpoint, hosts, own);
   for (let hop = 0; ; hop++) {
-    await verifyDns((endpoint ?? url).hostname, init.signal);
+    if (!transport) await verifyDns((endpoint ?? url).hostname, init.signal);
     const response = proxy && endpoint ? await fetch(endpoint.href, {
       method: 'POST', redirect: 'manual', signal: init.signal,
       headers: { authorization: `Bearer ${proxy.token}`, 'content-type': 'application/json' },
       body: JSON.stringify({ proxy: proxy.name, url: url.href, method: init.method,
         headers: [...new Headers(init.headers)], body: init.body }),
-    }) : await fetch(url.href, { ...init, redirect: 'manual' });
+    }) : transport ? await transport(url, init) : await fetch(url.href, { ...init, redirect: 'manual' });
     if (proxy && response.headers.get(RELAY_RESULT_HEADER) !== RELAY_RESULT_VALUE) {
       const category = response.headers.get(RELAY_ERROR_HEADER);
       await response.body?.cancel().catch(() => {});

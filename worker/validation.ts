@@ -4,6 +4,7 @@ import { MAX_ALLOWLIST_HOSTS } from './limits';
 import { scheduleInfo } from './engine';
 import { headerPolicyError, MAX_CONFIG_HEADERS } from './headers';
 import { destination, hostname } from './outbound';
+import { isNamedProxy, parseDirectProxy } from './direct-proxy';
 
 // Cron schedules use nominal local-calendar cadence; interval/random use elapsed time (worker/cadence.ts).
 export { meetsMinimumInterval };
@@ -109,8 +110,15 @@ export function readRequest(input: unknown, current: RequestConfig | undefined, 
     // Proxy routing belongs to the destination too; an explicitly provided proxy still wins.
     if (!('proxy' in fields)) value.proxy = null;
   }
-  const proxy = value.proxy == null ? null : string(value.proxy, 'Proxy name', 64, 1);
-  if (proxy !== null && !/^[a-z0-9][a-z0-9_-]*$/.test(proxy)) invalid('Use lowercase letters, digits, underscores or hyphens for the proxy name');
+  const rawProxy = value.proxy == null ? null : string(value.proxy, 'HTTP proxy', 512, 1);
+  let proxy: string | null = null;
+  if (rawProxy !== null) {
+    if (isNamedProxy(rawProxy)) proxy = rawProxy;
+    else {
+      try { proxy = parseDirectProxy(rawProxy, own).url.href; }
+      catch (error) { invalid(error instanceof Error ? error.message : 'Invalid HTTP proxy'); }
+    }
+  }
   const headers = list(value.headers, MAX_CONFIG_HEADERS).map(item => {
     const [rawKey, rawValue] = list(item, 2);
     const key = string(rawKey, 'Header name', 100, 1);

@@ -9,6 +9,7 @@ import { BACKUP_LIMIT, MAX_ALLOWLIST_HOSTS, MAX_ENCRYPTED_FIELD, MAX_HEARTBEATS,
 import { LogArchive } from './log-archive';
 import { Monitoring, objectId } from './monitoring';
 import { publicSlug, StatusPages } from './status-pages';
+import { isNamedProxy } from './direct-proxy';
 import { boundedBody, destination } from './outbound';
 import { Queue } from './queue';
 import { DAY, isQuarantinedSchedule, Store, type JobRow } from './storage';
@@ -273,7 +274,7 @@ export class Scheduler extends DurableObject<Env> {
     const saved = input.request !== undefined && currentPayload
       ? await decryptRequest(currentPayload, this.env.CRONCOIL_ENCRYPTION_KEY) : undefined;
     const request = input.request !== undefined ? readRequest(input.request, saved, settings.allowlist, own) : undefined;
-    if (request?.proxy && (!this.env.CRONCOIL_PROXY_RELAY_URL || !this.env.CRONCOIL_PROXY_RELAY_TOKEN)) {
+    if (request?.proxy && isNamedProxy(request.proxy) && (!this.env.CRONCOIL_PROXY_RELAY_URL || !this.env.CRONCOIL_PROXY_RELAY_TOKEN)) {
       invalid('Configure the HTTP proxy relay on this Worker before using a proxy');
     }
     if (!request && !old) invalid('Enter a request configuration');
@@ -285,7 +286,7 @@ export class Scheduler extends DurableObject<Env> {
       if (request) {
         try { destination(request.url, this.db.settings().allowlist, own); }
         catch { invalid('The destination is no longer approved'); }
-        if (request.proxy) {
+        if (request.proxy && isNamedProxy(request.proxy)) {
           try { destination(this.env.CRONCOIL_PROXY_RELAY_URL!, this.db.settings().allowlist, own); }
           catch { invalid('Approve the HTTP proxy relay HTTPS hostname in Settings'); }
         }
@@ -1386,12 +1387,12 @@ export class Scheduler extends DurableObject<Env> {
       const saved = targetJob ? await this.savedRequest(targetJob.id) : undefined;
       const settings = this.db.settings();
       const request = readRequest(input.request ?? input, saved, settings.allowlist, url.hostname);
-      if (request.proxy && (!this.env.CRONCOIL_PROXY_RELAY_URL || !this.env.CRONCOIL_PROXY_RELAY_TOKEN)) {
+      if (request.proxy && isNamedProxy(request.proxy) && (!this.env.CRONCOIL_PROXY_RELAY_URL || !this.env.CRONCOIL_PROXY_RELAY_TOKEN)) {
         invalid('Configure the HTTP proxy relay on this Worker before using a proxy');
       }
       try { destination(request.url, settings.allowlist, url.hostname); }
       catch { invalid('Approve the destination hostname in Settings before testing'); }
-      if (request.proxy) {
+      if (request.proxy && isNamedProxy(request.proxy)) {
         try { destination(this.env.CRONCOIL_PROXY_RELAY_URL!, settings.allowlist, url.hostname); }
         catch { invalid('Approve the HTTP proxy relay HTTPS hostname in Settings'); }
       }
