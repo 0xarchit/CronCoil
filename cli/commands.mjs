@@ -121,7 +121,7 @@ async function chooseLogArchive({ state, io, options, name, bound }) {
     return { enabled: true, namespaceId: bound.namespaceId, bound: true };
   }
   const config = await readUserConfig(state);
-  const defaultYes = config.logArchive === true;
+  const defaultYes = config.logArchive !== false;
   let enabled;
   if (options['archive-kv']) enabled = true;
   else if (options['no-archive-kv']) enabled = false;
@@ -570,7 +570,7 @@ async function update(options, ctx) {
   if (versionOrder === 0) {
     const config = await readUserConfig(state);
     const mayEnable = !boundArchive && !options['dry-run'] &&
-      (options['archive-kv'] || (!options['no-archive-kv'] && config.logArchive === true) ||
+      (options['archive-kv'] || (!options['no-archive-kv'] && config.logArchive !== false) ||
         (io.interactive && !options.yes));
     if (!mayEnable) {
       showTarget(io, account, worker, release.version, baseline.release);

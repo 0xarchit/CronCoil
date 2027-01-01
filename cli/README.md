@@ -16,7 +16,7 @@ If a deploy or update stops while a Worker is pending verification, restore the 
 
 ## Archived attempt logs
 
-During deploy or update, the CLI asks whether to archive expired attempt logs in Workers KV. If enabled, it creates a namespace named `croncoil-WORKER-log-archive` when needed and binds it as `CRONCOIL_LOG_ARCHIVE`. The answer is saved as `logArchive` in the CLI user config (`~/.config/croncoil/config.json`, or `%LOCALAPPDATA%\CronCoil\config.json` on Windows) and becomes the default for later prompts and unattended runs. The per-Worker config record also stores the namespace ID.
+During deploy or update, the CLI asks whether to archive expired attempt logs in Workers KV (defaulting to Yes). If enabled, it creates a namespace named `croncoil-WORKER-log-archive` when needed and binds it as `CRONCOIL_LOG_ARCHIVE`. The answer is saved as `logArchive` in the CLI user config (`~/.config/croncoil/config.json`, or `%LOCALAPPDATA%\CronCoil\config.json` on Windows) and becomes the default for later prompts and unattended runs. The per-Worker config record also stores the namespace ID.
 
 Use `--archive-kv` to enable or `--no-archive-kv` to disable without a prompt. Existing `CRONCOIL_LOG_ARCHIVE` bindings are preserved on update. To enable the archive on a Worker already on the selected release, run `update --archive-kv`.
 

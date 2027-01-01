@@ -301,7 +301,7 @@ test('packed deploy uses an empty account, journals credentials, and verifies a 
   assert.equal(mock.records.get(account + 'croncoil').pending, true);
   mock.dependencies.io.interactive = true;
   await run(deploy, mock.dependencies);
-  assert.deepEqual(mock.writes, ['wrangler deploy']);
+  assert.deepEqual(mock.writes, ['/accounts/' + account + '/storage/kv/namespaces', 'wrangler deploy']);
   assert.equal(mock.lines.at(-2), 'Credentials backup: local-backup.json');
   assert.match(mock.lines.at(-1), /star the repo/);
   assert.equal(mock.records.get(account + 'croncoil').tag, 'new-tag');
@@ -351,7 +351,7 @@ test('interactive deploy asks for the KV archive, saves the choice, and binds th
     },
   });
   await run(['deploy', ...byAccount], mock.dependencies);
-  assert.match(prompts[0], /Enable archived attempt logs in Workers KV\? \[y\/N\]/);
+  assert.match(prompts[0], /Enable archived attempt logs in Workers KV\? \[Y\/n\]/);
   assert.match(prompts[1], /Continue\? \[y\/N\]/);
   assert.deepEqual(mock.namespaces.get(account), [
     { id: 'kv-namespace-1', title: 'croncoil-croncoil-log-archive' },
@@ -385,6 +385,20 @@ test('saved archive preference drives later prompts and unattended deploys', asy
     assert.equal(mock.namespaces.get(account).length, 1);
     assert.equal(mock.records.get(account + 'croncoil').logArchive.enabled, true);
   }
+
+  const optOut = fixture({ empty: true, config: { version: 1, logArchive: false } });
+  const optOutPrompts = [];
+  Object.assign(optOut.dependencies.io, {
+    interactive: true,
+    ask: async prompt => {
+      optOutPrompts.push(prompt);
+      return prompt.includes('Workers KV') ? '' : 'y';
+    },
+  });
+  await run(['deploy', ...byAccount], optOut.dependencies);
+  assert.match(optOutPrompts[0], /\[y\/N\]/);
+  assert.deepEqual(optOut.namespaces.get(account), []);
+  assert.deepEqual(optOut.records.get(account + 'croncoil').logArchive, { enabled: false });
 
   const disabled = fixture({ empty: true, config: { version: 1, logArchive: true } });
   await run([...deploy, '--no-archive-kv'], disabled.dependencies);
@@ -458,9 +472,9 @@ test('packed update uses the sign-in credential, preserves bindings, and reconci
   assert.equal(mock.active(), candidate);
   assert.match(mock.lines.join('\n'), /candidate version while the current version stays live/);
   assert.match(mock.lines.join('\n'), /Updated to 0.3.0/);
-  assert.equal(mock.writes.length, 4);
+  assert.equal(mock.writes.length, 5);
   await run(update, mock.dependencies);
-  assert.equal(mock.writes.length, 4);
+  assert.equal(mock.writes.length, 5);
   assert.match(mock.lines.at(-2), /already on 0.3.0/);
 });
 
