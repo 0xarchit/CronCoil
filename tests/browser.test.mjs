@@ -91,9 +91,11 @@ test('dashboard operations, row actions and retained ranges work on desktop and 
     await credential.getByRole('button', { name: 'Done' }).click();
     await page.getByRole('button', { name: 'Revoke token', exact: true }).click({ timeout: 3000 });
     await page.getByRole('alertdialog').getByRole('button', { name: 'Cancel' }).click();
+    await page.getByRole('alertdialog').waitFor({ state: 'hidden' });
     assert.equal(await heartbeatPing(rotated), 204);
     await page.getByRole('button', { name: 'Revoke token', exact: true }).click();
     await page.getByRole('alertdialog').getByRole('button', { name: 'Revoke token', exact: true }).click();
+    await page.getByRole('alertdialog').waitFor({ state: 'hidden' });
     await page.getByText('Token revoked', { exact: true }).waitFor();
     assert.equal(await heartbeatPing(rotated), 401);
     await page.getByRole('button', { name: 'Generate token', exact: true }).click();
