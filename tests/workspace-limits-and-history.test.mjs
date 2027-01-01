@@ -128,6 +128,45 @@ test('optional KV archive keeps expired attempts on failure and downloads an ack
   await editDatabase(persist, db => assert.equal(db.prepare('SELECT 1 FROM attempts WHERE id = ?').get(attempt), undefined));
 });
 
+test('expired KV archive batch metadata is purged even when no attempts are due', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'log-archive-cleanup-'));
+  const alarmCount = { value: 0 };
+  const options = {
+    persist,
+    kvNamespaces: { CRONCOIL_LOG_ARCHIVE: 'test-log-archive' },
+    onAlarm: starting => { if (!starting) alarmCount.value++; },
+  };
+  let mf = await runtime(options);
+  t.after(() => mf?.dispose());
+  let api = await login(mf);
+  const settings = (await api('settings')).result;
+  await mf.dispose();
+  mf = undefined;
+
+  const now = Date.now();
+  const expiredId = 'a'.repeat(43);
+  const activeId = 'b'.repeat(43);
+  await editDatabase(persist, db => {
+    db.prepare('INSERT INTO log_archive_batches (id, created, expires, first_started, last_started, entries) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(expiredId, now - 31 * DAY, now - 1000, now - 32 * DAY, now - 32 * DAY, 3);
+    db.prepare('INSERT INTO log_archive_batches (id, created, expires, first_started, last_started, entries) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(activeId, now - DAY, now + DAY, now - 2 * DAY, now - 2 * DAY, 2);
+  });
+
+  mf = await runtime(options);
+  api = await login(mf);
+  assert.equal((await putSettings(api, { ...settings, allowlist: [receiver] })).status, 200);
+  await eventually(() => alarmCount.value > 0);
+  const batches = (await api('log-archive')).result.rows;
+  assert.deepEqual(batches.map(b => b.id), [activeId]);
+  await mf.dispose();
+  mf = undefined;
+  await editDatabase(persist, db => {
+    assert.equal(db.prepare('SELECT 1 FROM log_archive_batches WHERE id = ?').get(expiredId), undefined);
+    assert.ok(db.prepare('SELECT 1 FROM log_archive_batches WHERE id = ?').get(activeId));
+  });
+});
+
 function pad(index) { return String(index).padStart(2, '0'); }
 
 function expectedOrder(specs) {

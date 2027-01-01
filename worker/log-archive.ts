@@ -11,7 +11,7 @@ type Batch = { id: string; created: number; expires: number; first_started: numb
 export class LogArchive {
   constructor(private db: Store, private kv: KVNamespace, private prefix: string) {}
 
-  due(retention: number) {
+  private workDue(retention: number) {
     const row = this.db.one<{ finished: number }>(`SELECT a.finished FROM attempts a
       JOIN runs r ON r.id = a.run_id WHERE a.finished IS NOT NULL AND r.finished IS NOT NULL
       ORDER BY a.finished LIMIT 1`);
@@ -19,17 +19,25 @@ export class LogArchive {
     return row ? Math.max(row.finished + retention * DAY, typeof next === 'number' && Number.isFinite(next) ? next : 0) : Infinity;
   }
 
+  private cleanupDue() {
+    return this.db.one<{ at: number | null }>('SELECT MIN(expires) AS at FROM log_archive_batches')?.at ?? Infinity;
+  }
+
+  due(retention: number) {
+    return Math.min(this.workDue(retention), this.cleanupDue());
+  }
+
   reserve(now: number, retention: number) {
     if (this.due(retention) > now) return [];
-    const rows = this.db.rows<Attempt>(`SELECT a.id, a.run_id, a.job_id, substr(a.job_name, 1, 100) AS job_name,
+    const rows = this.workDue(retention) <= now ? this.db.rows<Attempt>(`SELECT a.id, a.run_id, a.job_id, substr(a.job_name, 1, 100) AS job_name,
       a.source, a.scheduled, a.started, a.finished, a.drift, a.duration, a.attempt, a.status, a.outcome,
       substr(a.preview, 1, 1024) AS preview, substr(a.error, 1, 1024) AS error,
       a.readiness, a.ready_elapsed, a.method, r.state AS run_state, r.triggered_by AS triggeredBy
       FROM attempts a JOIN runs r ON r.id = a.run_id
-      WHERE a.finished <= ? AND r.finished IS NOT NULL ORDER BY a.finished, a.id LIMIT 100`, now - retention * DAY);
+      WHERE a.finished <= ? AND r.finished IS NOT NULL ORDER BY a.finished, a.id LIMIT 100`, now - retention * DAY) : [];
     if (rows.length) this.db.set('logArchiveNext', now + interval);
     this.db.write(`DELETE FROM log_archive_batches WHERE id IN (
-      SELECT id FROM log_archive_batches WHERE expires <= ? LIMIT 100)`, now);
+      SELECT id FROM log_archive_batches WHERE expires <= ? ORDER BY expires LIMIT 100)`, now);
     return rows;
   }
 
