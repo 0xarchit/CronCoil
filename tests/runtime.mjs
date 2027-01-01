@@ -1,6 +1,7 @@
 import { readFile, mkdir, readdir } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { createServer } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare';
 
@@ -8,6 +9,37 @@ export const workerBundle = resolve('.wrangler/test-bundle');
 export const owner = 'T1u1S3-_8G0u8kzz0HV3_b33TDoQwJ_41T6tF2Z2NLs';
 export const key = Buffer.alloc(32, 41).toString('base64');
 export const receiver = 'receiver.example.com';
+
+// Chromium refuses to navigate to these ports (net/base/port_util.cc), and
+// Miniflare's random port can collide with one, failing browser tests with
+// ERR_UNSAFE_PORT. Let the OS pick a free port and skip restricted ones.
+const restrictedPorts = new Set([
+  1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79,
+  87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137,
+  139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540,
+  548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049,
+  3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679,
+  6697, 10080,
+]);
+
+function freePort() {
+  return new Promise((resolvePort, reject) => {
+    const server = createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      server.close(() => resolvePort(port));
+    });
+  });
+}
+
+async function safePort() {
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const port = await freePort();
+    if (!restrictedPorts.has(port)) return port;
+  }
+  throw new Error('Could not allocate a Chromium-safe port');
+}
 
 export async function openDatabase(persist) {
   const directory = resolve(persist, 'do', '-Scheduler');
@@ -81,7 +113,8 @@ export async function runtime({ persist, token = owner, encryptionKey = key, onF
       return new Response('Unexpected outbound request', { status: 500 });
     },
   });
-  const mf = new Miniflare({ ...options, ...(persist ? { resourcePersistencePath: persist } : {}) });
+  const port = await safePort();
+  const mf = new Miniflare({ ...options, port, ...(persist ? { resourcePersistencePath: persist } : {}) });
   await mf.ready;
   return mf;
 }
