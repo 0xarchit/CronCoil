@@ -56,6 +56,14 @@ class MeasuredScheduler extends Scheduler {
   async fetch(req) {
     const path = new URL(req.url).pathname;
     if (path === '/api/v1/fixture-storage') return Response.json(this.counters);
+    if (path === '/api/v1/fixture-build-rollups') {
+      const before = { ...this.counters };
+      if (typeof this.db.refreshRunRollup === 'function') {
+        const now = Date.now();
+        for (let day = 0; day <= 7; day++) this.db.storage.transactionSync(() => this.db.refreshRunRollup(now, 7));
+      }
+      return Response.json({ readRows: this.counters.reads - before.reads, writtenRows: this.counters.writes - before.writes });
+    }
     if (path === '/api/v1/fixture-status-refresh') {
       return Response.json(this.statusPages.publicView('benchmark-service', Date.now() + 31_000));
     }
@@ -158,6 +166,10 @@ async function workload(count, logging) {
         setAlarms: after.alarmSets - before.alarmSets, elapsedMs, data: response.result };
     };
     const analytics = values.legacy ? 'analytics?' : 'analytics?dashboard=1&usage=0&';
+    const rawActivity = values.legacy ? null : await get(analytics + 'activity=1');
+    const rollupBuild = values.legacy ? null : (await live('fixture-build-rollups')).result;
+    const rolledActivity = values.legacy ? null : await get(analytics + 'activity=1&refresh=fresh');
+    if (rawActivity && rolledActivity) assert.deepEqual(rolledActivity.data.activity, rawActivity.data.activity);
     const overview = await get(analytics);
     const background = await get(analytics);
     const job = jobs[0].id;
@@ -167,7 +179,7 @@ async function workload(count, logging) {
     const older = history.data.next ? await get('jobs/' + job + '/runs?cursor=' + history.data.next) : null;
     const logs = await get('logs');
     const filteredLogs = await get('logs?outcome=unsuccessful');
-    const activity = values.legacy ? null : await get('analytics?dashboard=1&usage=0&activity=1');
+    const activity = values.legacy ? null : await get('analytics?dashboard=1&usage=0&activity=1&refresh=fresh');
     const range = values.legacy ? null : await get('analytics?range=24h&activity=1');
     const warmRange = values.legacy ? null : await get('analytics?range=24h&activity=1');
     const snapshot = { runs: count, logging, overview, background, detail, history, older, timings, logs, filteredLogs, activity, range, warmRange };
@@ -228,7 +240,9 @@ async function workload(count, logging) {
       alarmMetrics.retryAlarm = retry.result;
       alarmMetrics.expiredAlarm = expired.result;
     }
-    return { ...versions, ...statusMetrics, ...alarmMetrics };
+    return { ...versions, ...statusMetrics, ...alarmMetrics, rollupBuild,
+      rawActivity: rawActivity && { readRows: rawActivity.readRows },
+      rolledActivity: rolledActivity && { readRows: rolledActivity.readRows } };
   } finally { await instance?.dispose(); }
 }
 
@@ -243,7 +257,7 @@ await mkdir(dirname(output), { recursive: true });
 await writeFile(output, JSON.stringify(result, null, 2) + '\n');
 
 if (!values.legacy && !values.baseline) {
-  for (const { runs, logging, filteredLogs, background, logs, idleAlarm, healthyAlarm, retryAlarm, expiredAlarm, history, statusHead, statusRefresh, warmRange, ...samples } of result) {
+  for (const { runs, logging, filteredLogs, background, logs, idleAlarm, healthyAlarm, retryAlarm, expiredAlarm, history, statusHead, statusRefresh, warmRange, rollupBuild, rawActivity, rolledActivity, ...samples } of result) {
     const fixture = `${runs} retained runs, ${logging}`;
     assert.ok(background.readRows <= 100, `${fixture}: warm Overview read ${background.readRows} rows`);
     assert.ok(logs.readRows <= 100, `${fixture}: unfiltered Logs read ${logs.readRows} rows`);
@@ -257,6 +271,7 @@ if (!values.legacy && !values.baseline) {
     assert.ok(statusRefresh.readRows <= 250, `${fixture}: public health refresh read ${statusRefresh.readRows} rows`);
     assert.ok(warmRange.readRows <= 15, `${fixture}: cached activity range read ${warmRange.readRows} rows`);
     assert.ok(samples.activity.readRows <= runs + 150, `${fixture}: cold activity read ${samples.activity.readRows} rows`);
+    if (runs) assert.ok(rolledActivity.readRows < rawActivity.readRows, `${fixture}: completed buckets must reduce cold activity reads`);
     assert.ok(idleAlarm.readRows <= 80, `${fixture}: idle alarm read ${idleAlarm.readRows} rows`);
     assert.ok(healthyAlarm.readRows <= 500, `${fixture}: three jobs read ${healthyAlarm.readRows} rows`);
     if (retryAlarm) assert.ok(retryAlarm.readRows <= 500, `${fixture}: a retry read ${retryAlarm.readRows} rows`);

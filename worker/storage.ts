@@ -171,6 +171,13 @@ const migrations: Migration[] = [
   `CREATE INDEX IF NOT EXISTS jobs_pending_failure ON jobs(id) WHERE pending_failure_id IS NOT NULL;
    CREATE INDEX IF NOT EXISTS heartbeats_pending_failure ON heartbeats(id) WHERE pending_failure_id IS NOT NULL;
    CREATE INDEX IF NOT EXISTS jobs_deleted ON jobs(id) WHERE deleted = 1;`,
+  db => {
+    db.write(`CREATE TABLE IF NOT EXISTS run_day_rollups (day INTEGER PRIMARY KEY, success INTEGER NOT NULL,
+       failures INTEGER NOT NULL, scheduled TEXT NOT NULL);
+     CREATE TRIGGER IF NOT EXISTS run_day_rollup_pruned AFTER DELETE ON runs WHEN OLD.finished IS NOT NULL BEGIN
+       DELETE FROM run_day_rollups WHERE day = (OLD.finished / ${DAY}) * ${DAY};
+     END;`);
+  },
 ];
 export type JobRow = {
   id: string; name: string; config: string; method: string; origin: string; has_auth: number;
@@ -284,6 +291,7 @@ function storedSchedule(value: unknown): Schedule | null {
 
 export class Store {
   private cleanupDeadlines = new Map<'all' | 'logs', { retention: number; deadline: number }>();
+  private rollupsChecked: { today: number; first: number } | undefined;
   constructor(readonly storage: DurableObjectStorage) {}
   rows<T>(sql: string, ...values: SqlStorageValue[]): T[] {
     const cursor = this.storage.sql.exec(sql, ...values);
@@ -431,6 +439,63 @@ export class Store {
     if (attempts <= 0) return;
     this.write(`INSERT INTO daily_attempts (day, attempts) VALUES (?, ?)
       ON CONFLICT(day) DO UPDATE SET attempts = attempts + excluded.attempts`, utcDay(now), attempts);
+  }
+
+  /** The open UTC day and the partial retention boundary always come from raw runs. */
+  refreshRunRollup(now: number, retention: number) {
+    const today = utcDay(now);
+    const first = Math.ceil((now - retention * DAY) / DAY) * DAY;
+    if (this.rollupsChecked?.today === today && this.rollupsChecked.first === first) return;
+    const oldest = this.one<{ finished: number }>('SELECT finished FROM runs WHERE finished >= ? ORDER BY finished LIMIT 1', first);
+    if (!oldest || oldest.finished >= today) { this.rollupsChecked = { today, first }; return; }
+    const covered = new Set(this.rows<{ day: number }>('SELECT day FROM run_day_rollups WHERE day >= ?', first).map(row => row.day));
+    let day = today - DAY;
+    const available = utcDay(oldest.finished);
+    while (day >= available && covered.has(day)) day -= DAY;
+    if (day < available) { this.rollupsChecked = { today, first }; return; }
+    const rows = this.rows<{ job_id: string; revision: number; source: string; state: string; total: number }>(`
+      SELECT job_id, revision, source, state, COUNT(*) AS total FROM runs
+      WHERE finished >= ? AND finished < ? AND state IN ('success', 'failure', 'interrupted')
+      GROUP BY job_id, revision, source, state`, day, day + DAY);
+    const scheduled: Record<string, { success: number; total: number; interrupted: number }> = {};
+    let success = 0, failures = 0;
+    for (const row of rows) {
+      if (row.state === 'success') success += row.total;
+      else failures += row.total;
+      if (row.source !== 'scheduled') continue;
+      const key = `${row.job_id}:${row.revision}`;
+      const summary = scheduled[key] ??= { success: 0, total: 0, interrupted: 0 };
+      if (row.state === 'interrupted') summary.interrupted += row.total;
+      else {
+        summary.total += row.total;
+        if (row.state === 'success') summary.success += row.total;
+      }
+    }
+    this.write('INSERT OR IGNORE INTO run_day_rollups VALUES (?, ?, ?, ?)', day, success, failures, JSON.stringify(scheduled));
+    this.write('DELETE FROM run_day_rollups WHERE day < ?', today - 30 * DAY);
+  }
+
+  scheduledRunHistory(id: string, revision: number, since: number, now: number) {
+    type Counts = { day: number; total: number; success: number; interrupted: number };
+    const grouped = new Map<number, Counts>();
+    const key = JSON.stringify(`${id}:${revision}`);
+    for (const row of this.rows<Counts>(`SELECT day,
+        COALESCE(json_extract(scheduled, ?), 0) AS total,
+        COALESCE(json_extract(scheduled, ?), 0) AS success,
+        COALESCE(json_extract(scheduled, ?), 0) AS interrupted
+        FROM run_day_rollups WHERE day >= ? AND day < ?`,
+      `$.${key}.total`, `$.${key}.success`, `$.${key}.interrupted`, since, utcDay(now))) grouped.set(row.day, row);
+    for (let day = utcDay(since); day <= utcDay(now); day += DAY) {
+      if (grouped.has(day)) continue;
+      const values = this.one<Omit<Counts, 'day'>>(`SELECT
+          COALESCE(SUM(state IN ('success', 'failure')), 0) AS total,
+          COALESCE(SUM(state = 'success'), 0) AS success,
+          COALESCE(SUM(state = 'interrupted'), 0) AS interrupted FROM runs
+        WHERE job_id = ? AND revision = ? AND source = 'scheduled' AND finished >= ? AND finished < ?
+          AND finished <= ? AND state IN ('success', 'failure', 'interrupted')`, id, revision, Math.max(since, day), day + DAY, now);
+      if (values) grouped.set(day, { day, ...values });
+    }
+    return grouped;
   }
   invalidateCleanup(eligibleSince = -Infinity) {
     for (const [scope, { retention, deadline }] of this.cleanupDeadlines) {
@@ -661,13 +726,16 @@ export class Store {
     };
     type Counts = { success: number | null; failures: number | null };
     const countRuns = "SUM(state = 'success') AS success, SUM(state IN ('failure','interrupted')) AS failures";
-    const grouped = includeLatency ? read<Counts & { day: number }>(`
+    const useRollups = job === undefined && width === DAY;
+    const grouped = useRollups ? read<Counts & { day: number }>(`
+      SELECT day, success, failures FROM run_day_rollups WHERE day >= ? AND day < ?`, since, utcDay(now))
+      : includeLatency ? read<Counts & { day: number }>(`
       SELECT (finished / ${width}) * ${width} AS day, ${countRuns}
       FROM runs WHERE finished >= ?${scope} GROUP BY day`, since, ...args) : [];
     const activity = Array.from({ length: buckets }, (_, i) => {
       const date = start + i * width;
       let data: Counts | undefined = grouped.find(item => item.day === date);
-      if (!includeLatency && date + width > since) {
+      if (!data && (useRollups || !includeLatency) && date + width > since) {
         // Bounded index ranges avoid SQLite's temporary GROUP BY table for the dashboard chart.
         [data] = read<Counts>(`SELECT ${countRuns} FROM runs WHERE finished >= ? AND finished < ?${scope}`,
           Math.max(date, since), date + width, ...args);

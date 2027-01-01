@@ -19,6 +19,62 @@ async function editDatabase(persist, edit) {
   try { return edit(db); } finally { db.close(); }
 }
 
+test('closed-day rollups match raw dashboard and public history and expire on legacy deletion', async t => {
+  const persist = await mkdtemp(resolve('.wrangler', 'run-rollups-'));
+  let mf = await runtime({ persist, onFetch: () => new Response(null, { status: 204 }) });
+  t.after(() => mf?.dispose());
+  let api = await login(mf);
+  assert.equal((await putSettings(api, { ...(await api('settings')).result, allowlist: [receiver], retention: 7 })).status, 200);
+  const create = (name) => api('jobs', 'POST', { name, enabled: false, request: { url: 'https://' + receiver },
+    schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 60 } } });
+  const job = (await create('Rollup service')).result;
+  const helper = (await create('Wake scheduler')).result;
+  assert.equal((await api('status-pages', 'POST', { title: 'Rollup service', slug: 'rollup-service', published: true,
+    showLatency: false, components: [{ sourceType: 'job', sourceId: job.id, label: 'Rollup service' }] })).status, 201);
+  await mf.dispose();
+  mf = undefined;
+  const yesterday = Math.floor(Date.now() / DAY) * DAY - DAY;
+  const successId = crypto.randomUUID();
+  await editDatabase(persist, db => {
+    const insert = db.prepare(`INSERT INTO runs (id, job_id, job_name, revision, source, scheduled, state, finished)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+    for (const [i, source, state, revision] of [
+      [1, 'scheduled', 'success', 1], [2, 'scheduled', 'failure', 1], [3, 'scheduled', 'interrupted', 1],
+      [4, 'manual', 'failure', 1], [5, 'scheduled', 'failure', 0],
+    ]) insert.run(i === 1 ? successId : crypto.randomUUID(), job.id, job.name, revision, source, yesterday + i, state, yesterday + i);
+  });
+  const open = async () => {
+    mf = await runtime({ persist, onFetch: () => new Response(null, { status: 204 }) });
+    return login(mf);
+  };
+  api = await open();
+  const activity = async () => (await api('analytics?range=7d&activity=1&refresh=fresh')).result.activity.find(row => row.day === new Date(yesterday).toISOString().slice(0, 10));
+  const publicMarkup = () => mf.dispatchFetch('https://croncoil.example.com/status/rollup-service').then(res => res.text());
+  const raw = await activity();
+  assert.deepEqual([raw.success, raw.failures], [1, 4]);
+  const markup = await publicMarkup();
+  assert.match(markup, /50\.00%/);
+  assert.equal((await api('jobs/' + helper.id + '/run', 'POST')).status, 202);
+  await eventually(async () => (await api('jobs/' + helper.id)).result.last === 'success');
+  assert.deepEqual(await activity(), raw);
+  await mf.dispose();
+  mf = undefined;
+  await editDatabase(persist, db => {
+    assert.ok(db.prepare('SELECT 1 FROM run_day_rollups WHERE day = ?').get(yesterday));
+  });
+  api = await open();
+  assert.match(await publicMarkup(), /50\.00%/);
+  await mf.dispose();
+  mf = undefined;
+  await editDatabase(persist, db => {
+    db.prepare('DELETE FROM runs WHERE id = ?').run(successId);
+    assert.equal(db.prepare('SELECT 1 FROM run_day_rollups WHERE day = ?').get(yesterday), undefined);
+  });
+  api = await open();
+  assert.equal((await activity()).success, 0);
+  assert.match(await publicMarkup(), /0\.00%/);
+});
+
 function pad(index) { return String(index).padStart(2, '0'); }
 
 function expectedOrder(specs) {

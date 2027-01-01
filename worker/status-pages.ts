@@ -565,15 +565,7 @@ export class StatusPages {
     const since = Math.max(start, now - retention * DAY);
     const [summary] = this.cachedRows(this.histories, `${id}:${revision}:${days}:${retention}:${anchor}`, now,
       HISTORY_TTL, () => {
-        const rows = this.db.rows<{ day: number; total: number; success: number; interrupted: number }>(`
-          SELECT CAST(finished / ${DAY} AS INTEGER) * ${DAY} AS day,
-            COALESCE(SUM(CASE WHEN state IN ('success', 'failure') THEN 1 ELSE 0 END), 0) AS total,
-            COALESCE(SUM(CASE WHEN state = 'success' THEN 1 ELSE 0 END), 0) AS success,
-            COALESCE(SUM(CASE WHEN state = 'interrupted' THEN 1 ELSE 0 END), 0) AS interrupted
-          FROM runs WHERE job_id = ? AND revision = ? AND source = 'scheduled'
-            AND finished >= ? AND finished <= ? AND state IN ('success', 'failure', 'interrupted')
-          GROUP BY CAST(finished / ${DAY} AS INTEGER)`, id, revision, since, now);
-        const byDay = new Map(rows.map(row => [row.day, row]));
+        const byDay = this.db.scheduledRunHistory(id, revision, since, now);
         const bars = Array.from({ length: days }, (_, index) => {
           const day = start + index * DAY;
           const row = byDay.get(day);
@@ -588,11 +580,14 @@ export class StatusPages {
 
   private successRate(id: string, revision: number, now: number, retention: number) {
     const since = Math.max(now - 7 * DAY, now - retention * DAY);
-    const [row] = this.cachedRows(this.rates, `${id}:${revision}:${retention}`, now, HEALTH_TTL, () => [
-      this.db.one<{ success: number; total: number }>(`SELECT COALESCE(SUM(CASE WHEN state = 'success' THEN 1 ELSE 0 END), 0) AS success,
-        COUNT(*) AS total FROM runs WHERE job_id = ? AND revision = ? AND source = 'scheduled'
-        AND finished >= ? AND finished <= ? AND state IN ('success', 'failure')`, id, revision, since, now) ?? { success: 0, total: 0 },
-    ]);
+    const [row] = this.cachedRows(this.rates, `${id}:${revision}:${retention}`, now, HEALTH_TTL, () => {
+      const summary = { success: 0, total: 0 };
+      for (const bucket of this.db.scheduledRunHistory(id, revision, since, now).values()) {
+        summary.success += bucket.success;
+        summary.total += bucket.total;
+      }
+      return [summary];
+    });
     return row.total ? row.success / row.total * 100 : null;
   }
 

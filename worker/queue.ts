@@ -511,6 +511,7 @@ export class Queue {
   }
   async alarm() {
     await this.recover(Date.now());
+    this.db.storage.transactionSync(() => this.db.refreshRunRollup(Date.now(), this.db.settings().retention));
     const active = new Set<Promise<void>>();
     let budget = EXTERNAL_BUDGET;
     let failed = false;
