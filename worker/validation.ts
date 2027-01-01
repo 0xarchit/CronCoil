@@ -223,7 +223,11 @@ export function readHostname(input: unknown) {
   catch { invalid('Enter an exact public hostname'); }
 }
 
-export function readSettings(input: unknown, saveWriteMode = defaultSettings.saveWriteMode): Settings {
+export function readSettings(
+  input: unknown,
+  saveWriteMode = defaultSettings.saveWriteMode,
+  notifyErrorLogs = defaultSettings.notifyErrorLogs,
+): Settings {
   const v = object(input);
   const timezone = string(v.timezone, 'Default timezone', 64, 1);
   readSchedule({ timezone, kind: { type: 'interval', minutes: 1 } }, Date.now());
@@ -231,8 +235,12 @@ export function readSettings(input: unknown, saveWriteMode = defaultSettings.sav
     if (typeof v.saveWriteMode !== 'boolean') invalid('Select a valid Save Write Mode setting');
     saveWriteMode = v.saveWriteMode;
   }
+  if ('notifyErrorLogs' in v) {
+    if (typeof v.notifyErrorLogs !== 'boolean') invalid('Select a valid notification error logs setting');
+    notifyErrorLogs = v.notifyErrorLogs;
+  }
   return { timezone, allowlist: [...new Set(list(v.allowlist, MAX_ALLOWLIST_HOSTS).map(readHostname))], retention: integer(v.retention, 'Retention days', 1, 30),
     maxJobs: integer(v.maxJobs, 'Maximum jobs', 1, 100), concurrency: integer(v.concurrency, 'Concurrency', 1, 5),
     dailyAttempts: integer(v.dailyAttempts, 'Daily attempt cap', 1, 5000),
-    minInterval: integer(v.minInterval, 'Minimum interval', 1, 1440), saveWriteMode };
+    minInterval: integer(v.minInterval, 'Minimum interval', 1, 1440), saveWriteMode, notifyErrorLogs };
 }

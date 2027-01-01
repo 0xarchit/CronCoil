@@ -374,6 +374,7 @@ export class Store {
       dailyAttempts: boundedInteger(stored.dailyAttempts, 1, 5000, defaultSettings.dailyAttempts),
       minInterval: boundedInteger(stored.minInterval, 1, 1440, defaultSettings.minInterval),
       saveWriteMode: typeof stored.saveWriteMode === 'boolean' ? stored.saveWriteMode : defaultSettings.saveWriteMode,
+      notifyErrorLogs: typeof stored.notifyErrorLogs === 'boolean' ? stored.notifyErrorLogs : defaultSettings.notifyErrorLogs,
       revision: boundedInteger(stored.revision, 0, Number.MAX_SAFE_INTEGER, 0),
     };
   }

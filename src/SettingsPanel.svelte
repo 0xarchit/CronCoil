@@ -23,8 +23,8 @@
   const draftKey = 'settings-panel';
   type SettingsDraft = { preferences?: Record<string, unknown>; hosts?: string; baseRevision?: number };
   function editablePreferences(value: Settings) {
-    const { timezone, minInterval, maxJobs, concurrency, dailyAttempts, retention, saveWriteMode } = value;
-    return { timezone, minInterval, maxJobs, concurrency, dailyAttempts, retention, saveWriteMode };
+    const { timezone, minInterval, maxJobs, concurrency, dailyAttempts, retention, saveWriteMode, notifyErrorLogs } = value;
+    return { timezone, minInterval, maxJobs, concurrency, dailyAttempts, retention, saveWriteMode, notifyErrorLogs };
   }
   const restored = untrack(() => {
     const saved = readDraft<SettingsDraft>(draftKey);
@@ -255,6 +255,13 @@
         <label>Log retention (days)<input type="number" min="1" max="30" bind:value={draft.retention} required/></label>
         <label class="wide check"><input type="checkbox" bind:checked={draft.saveWriteMode}/> <span>Save Write Mode</span></label>
         <p class="wide help">Recommended on Workers Free. Keeps detailed logs for failed attempts and run counts for every outcome. Turn it off to also keep successful attempts and their timings.</p>
+      </div>
+    </section>
+    <section class="settings-group" aria-labelledby="settings-notifications">
+      <h3 id="settings-notifications">Notifications</h3>
+      <div class="fields">
+        <label class="wide check"><input type="checkbox" bind:checked={draft.notifyErrorLogs}/> <span>Include error logs in notifications</span></label>
+        <p class="wide help">Appends redacted error messages and response previews (when enabled on the job) to failure alerts sent to Telegram, Discord, and webhooks.</p>
       </div>
     </section>
     <section class="settings-group" aria-labelledby="settings-security">

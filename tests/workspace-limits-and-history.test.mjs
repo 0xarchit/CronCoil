@@ -616,3 +616,48 @@ test('T9 · legacy Worker storage contracts read and write state produced by the
     return legacy && legacy.finished && !legacy.error;
   }, 10_000);
 });
+
+test('notifyErrorLogs setting appends redacted error and preview to failure notifications when enabled', async t => {
+  const sent = [];
+  const mf = await runtime({
+    onFetch: async req => {
+      const url = new URL(req.url);
+      if (url.hostname === 'api.telegram.org') {
+        sent.push(await req.json());
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response('upstream failure body', { status: 502 });
+    },
+  });
+  t.after(() => mf.dispose());
+  const api = await login(mf);
+  const initial = (await api('settings')).result;
+  assert.equal(initial.notifyErrorLogs, false);
+  assert.equal((await putSettings(api, { ...initial, allowlist: [receiver, 'api.telegram.org'] })).status, 200);
+
+  const notif = await api('notifications', 'POST', {
+    name: 'TG alerts', type: 'telegram', token: '123456:ABCDEF_test_token', chat: '987654321',
+  });
+  assert.equal(notif.status, 201);
+
+  const job = await api('jobs', 'POST', {
+    name: 'Alert job',
+    enabled: false,
+    notificationMode: 'custom',
+    notificationIds: [notif.result.id],
+    events: ['failure'],
+    request: { url: `https://${receiver}/fail`, preview: true },
+    schedule: { timezone: 'UTC', kind: { type: 'interval', minutes: 60 } },
+  });
+  assert.equal(job.status, 201);
+
+  assert.equal((await api(`jobs/${job.result.id}/run`, 'POST')).status, 202);
+  await eventually(() => sent.length >= 1);
+  assert.equal(sent[0].text, 'Alert job failed (HTTP 502)');
+
+  const latestSettings = (await api('settings')).result;
+  assert.equal((await putSettings(api, { ...latestSettings, notifyErrorLogs: true })).status, 200);
+  assert.equal((await api(`jobs/${job.result.id}/run`, 'POST')).status, 202);
+  await eventually(() => sent.length >= 2);
+  assert.match(sent[1].text, /^Alert job failed \(HTTP 502\)\nError: Unexpected HTTP status\nResponse: upstream \[redacted\]ure body$/);
+});

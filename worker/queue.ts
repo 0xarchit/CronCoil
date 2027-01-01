@@ -458,10 +458,18 @@ export class Queue {
       return false;
     }
     if (!deliverable) return false;
+    const includeErrorLogs = this.db.settings().notifyErrorLogs;
+    const errorLines: string[] = [];
+    if (includeErrorLogs) {
+      if (result.error) errorLines.push('Error: ' + result.error.slice(0, 300));
+      if (result.preview) errorLines.push('Response: ' + result.preview.slice(0, 500));
+    }
+    const errorSuffix = errorLines.length ? '\n' + errorLines.join('\n') : '';
     for (const event of events) {
       if (!policy.events.includes(event)) continue;
-      const message = event === 'recovery' ? job.name + ' recovered' : event === 'repeated' ?
+      const base = event === 'recovery' ? job.name + ' recovered' : event === 'repeated' ?
         job.name + ' has failed ' + failures + ' times in a row' : job.name + ' failed' + (result.status ? ' (HTTP ' + result.status + ')' : '');
+      const message = event === 'recovery' ? base : base + errorSuffix;
       this.monitoring.deliver(run.id, policy, event, message, now, transition.id);
     }
     return false;

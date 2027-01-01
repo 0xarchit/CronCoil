@@ -608,7 +608,7 @@ export class Scheduler extends DurableObject<Env> {
       exportedAt: now,
       settings: {
         timezone: settings.timezone, allowlist: settings.allowlist, retention: settings.retention,
-        minInterval: settings.minInterval, saveWriteMode: settings.saveWriteMode,
+        minInterval: settings.minInterval, saveWriteMode: settings.saveWriteMode, notifyErrorLogs: settings.notifyErrorLogs,
       },
       notificationDefaults: this.db.notificationDefaults(),
       jobs,
@@ -1247,7 +1247,7 @@ export class Scheduler extends DurableObject<Env> {
             }
             if (input.revision !== previous.revision) conflict('Settings changed. Reload before saving.');
           }
-          const parsed = readSettings(input, previous.saveWriteMode);
+          const parsed = readSettings(input, previous.saveWriteMode, previous.notifyErrorLogs);
           const settings = { ...parsed, revision: (previous.revision ?? 0) + 1 };
           const retentionChanged = previous.retention !== settings.retention;
           if (retentionChanged) this.db.set('cleanupAt', 0);

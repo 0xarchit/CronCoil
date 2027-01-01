@@ -62,11 +62,11 @@ export function effectiveRetryWrites(config: Pick<RequestConfig, 'method' | 'ret
 }
 export const defaultSettings = {
   timezone: 'Asia/Kolkata', allowlist: [] as string[], retention: 7, maxJobs: 100,
-  concurrency: 5, dailyAttempts: 4000, minInterval: 1, saveWriteMode: true,
+  concurrency: 5, dailyAttempts: 4000, minInterval: 1, saveWriteMode: true, notifyErrorLogs: false,
 };
 export interface Settings {
   timezone: string; allowlist: string[]; retention: number; maxJobs: number;
-  concurrency: number; dailyAttempts: number; minInterval: number; saveWriteMode: boolean;
+  concurrency: number; dailyAttempts: number; minInterval: number; saveWriteMode: boolean; notifyErrorLogs: boolean;
   revision?: number;
 }
 export interface Notification {
