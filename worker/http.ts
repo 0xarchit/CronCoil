@@ -1,6 +1,7 @@
 import { defaultRequest, effectiveRetryWrites, requestTimeoutBounds, requestTimingInRange, writeRequestMethod, type Notification, type RequestConfig, type WebhookEventPayload } from '../src/model';
 import { assertions } from './engine';
-import { directProxyFetch, isNamedProxy, parseDirectProxy } from './direct-proxy';
+import { directProxyFetch } from './direct-proxy';
+import { isNamedProxy, parseDirectProxy } from './proxy-config';
 import { approvedFetch, boundedBody, DestinationError, DnsUnavailable } from './outbound';
 import { statusRanges } from './validation';
 import { base64 } from './crypto';

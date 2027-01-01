@@ -102,7 +102,7 @@ test('R1 · corrupt persisted settings and notification defaults are clamped, no
     db.prepare(`INSERT INTO settings (key, value) VALUES ('preferences', ?)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(JSON.stringify({
       timezone: 42, allowlist: 'nope', retention: 0, maxJobs: -1, concurrency: 99,
-      dailyAttempts: 'many', minInterval: 0, saveWriteMode: 'yes', revision: 'x',
+      dailyAttempts: 'many', minInterval: 0, saveWriteMode: 'yes', notifyErrorLogs: 'yes', revision: 'x',
     }));
     db.prepare(`INSERT INTO settings (key, value) VALUES ('notificationDefaults', ?)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(JSON.stringify({
@@ -114,7 +114,7 @@ test('R1 · corrupt persisted settings and notification defaults are clamped, no
   let api = await login(mf);
   assert.deepEqual((await api('settings')).result, {
     timezone: 'Asia/Kolkata', allowlist: [], retention: 7, maxJobs: 100, concurrency: 5,
-    dailyAttempts: 4000, minInterval: 1, saveWriteMode: true, revision: 0,
+    dailyAttempts: 4000, minInterval: 1, saveWriteMode: true, notifyErrorLogs: false, revision: 0,
   });
   assert.deepEqual((await api('notifications/targets')).result.defaults,
     { notificationIds: [], events: ['failure'], threshold: 3 });

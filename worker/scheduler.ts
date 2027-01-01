@@ -9,7 +9,7 @@ import { BACKUP_LIMIT, MAX_ALLOWLIST_HOSTS, MAX_ENCRYPTED_FIELD, MAX_HEARTBEATS,
 import { LogArchive } from './log-archive';
 import { Monitoring, objectId } from './monitoring';
 import { publicSlug, StatusPages } from './status-pages';
-import { isNamedProxy } from './direct-proxy';
+import { isNamedProxy } from './proxy-config';
 import { boundedBody, destination } from './outbound';
 import { Queue } from './queue';
 import { DAY, isQuarantinedSchedule, Store, type JobRow } from './storage';

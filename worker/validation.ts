@@ -4,7 +4,7 @@ import { MAX_ALLOWLIST_HOSTS } from './limits';
 import { scheduleInfo } from './engine';
 import { headerPolicyError, MAX_CONFIG_HEADERS } from './headers';
 import { destination, hostname } from './outbound';
-import { isNamedProxy, parseDirectProxy } from './direct-proxy';
+import { isNamedProxy, parseDirectProxy } from './proxy-config';
 
 // Cron schedules use nominal local-calendar cadence; interval/random use elapsed time (worker/cadence.ts).
 export { meetsMinimumInterval };
